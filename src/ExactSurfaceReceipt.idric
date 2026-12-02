@@ -12,10 +12,10 @@ main = do
   case arguments of
     _ :: requested_domain :: requested_chart :: checked_terms :: [] => do
       let selected_renderer =
-        renderer_for
-          (domain_from_text requested_domain)
-          (chart_from_text requested_chart)
-          (proof_from_signature checked_terms)
+            renderer_for
+              (domain_from_text requested_domain)
+              (chart_from_text requested_chart)
+              (proof_from_signature checked_terms)
       putStrLn (renderer_text selected_renderer)
       putStrLn (media_status selected_renderer)
       putStrLn (interactive_status selected_renderer)
