@@ -476,7 +476,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: isomorphisms/ai-ci
-          ref: 338fef26e367364c77ac3d8cd45a570ae6cbc3b0
+          ref: a077fdc723713842d6b549eb706c260465efd37a
           path: .tools/admin-acceptance
           persist-credentials: false
       - id: ick
