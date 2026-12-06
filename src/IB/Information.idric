@@ -67,12 +67,96 @@ collapse_space_chars previous_space (value :: rest) =
       else ' ' :: collapse_space_chars True rest
     else value :: collapse_space_chars False rest
 
+-- Decode only explicit, bounded HTML character references. Unknown names
+-- and malformed numerical references remain visible, not fabricated Unicode.
+entity_digit : Char → Maybe Integer
+entity_digit digit =
+  let value : Integer = cast (ord digit) in
+  if value >= 48 && value <= 57 then Just (value - 48)
+  else if value >= 65 && value <= 70 then Just (value - 55)
+  else if value >= 97 && value <= 102 then Just (value - 87)
+  else Nothing
+
+entity_number : Integer → Integer → List Char → Maybe Integer
+entity_number base number [] =
+  if number > 0 && number <= 1114111 &&
+    not (number >= 55296 && number <= 57343)
+    then Just number else Nothing
+entity_number base number (digit :: rest) =
+  case entity_digit digit of
+    Nothing ⇒ Nothing
+    Just value ⇒
+      if value >= base || number > 1114111
+        then Nothing
+        else entity_number base (number * base + value) rest
+
+named_character : Text → Maybe Char
+named_character "amp" = Just '&'
+named_character "lt" = Just '<'
+named_character "gt" = Just '>'
+named_character "quot" = Just '"'
+named_character "apos" = Just '\''
+named_character "nbsp" = Just ' '
+named_character "copy" = Just '©'
+named_character "reg" = Just '®'
+named_character "ndash" = Just '–'
+named_character "mdash" = Just '—'
+named_character "hellip" = Just '…'
+named_character "bull" = Just '•'
+named_character "times" = Just '×'
+named_character "minus" = Just '−'
+named_character "alpha" = Just 'α'
+named_character "beta" = Just 'β'
+named_character "pi" = Just 'π'
+named_character _ = Nothing
+
+entity_character : Text → Maybe Char
+entity_character name =
+  case unpack name of
+    '#' :: 'x' :: digits ⇒ map (chr . cast) (entity_number 16 0 digits)
+    '#' :: 'X' :: digits ⇒ map (chr . cast) (entity_number 16 0 digits)
+    '#' :: digits ⇒ map (chr . cast) (entity_number 10 0 digits)
+    _ ⇒ named_character name
+
+scan_entity : Nat → List Char → List Char → Maybe (Text, List Char)
+scan_entity Z collected remaining = Nothing
+scan_entity (S fuel) collected [] = Nothing
+scan_entity (S fuel) collected (';' :: rest) = Just (pack (reverse collected), rest)
+scan_entity (S fuel) collected (value :: rest) =
+  scan_entity fuel (value :: collected) rest
+
+-- Each recursive call consumes one fuel unit even if an entity scan
+-- discards several input characters. This is total regardless of the scanner
+-- implementation, and source-length fuel suffices for every input code point.
+decode_entity_chars_fuel : Nat → List Char → List Char
+decode_entity_chars_fuel Z remaining = remaining
+decode_entity_chars_fuel (S fuel) [] = []
+decode_entity_chars_fuel (S fuel) ('&' :: rest) =
+  case scan_entity 16 [] rest of
+    Nothing ⇒ '&' :: decode_entity_chars_fuel fuel rest
+    Just (name, remaining) ⇒
+      case entity_character name of
+        Nothing ⇒ '&' :: decode_entity_chars_fuel fuel rest
+        Just value ⇒ value :: decode_entity_chars_fuel fuel remaining
+decode_entity_chars_fuel (S fuel) (value :: rest) =
+  value :: decode_entity_chars_fuel fuel rest
+
+decode_entity_chars : List Char → List Char
+decode_entity_chars chars = decode_entity_chars_fuel (length chars) chars
+
+public export
+decode_html_entities : Text → Text
+decode_html_entities value = pack (decode_entity_chars (unpack value))
+
 public export
 clean_text : Text → Text
 clean_text text =
   let collapsed = collapse_space_chars False (unpack text) in
   let left_trimmed = drop_space_chars collapsed in
   pack (reverse (drop_space_chars (reverse left_trimmed)))
+
+clean_html_text : Text → Text
+clean_html_text = clean_text . decode_html_entities
 
 finish_text_token : List Char → List HtmlToken → List HtmlToken
 finish_text_token chars tokens =
@@ -311,7 +395,7 @@ finish_open_row (Just cells) items = TableRow (reverse cells) :: items
 add_standalone_text : Text → Maybe (List Text) → List InformationItem → List InformationItem
 add_standalone_text text (Just _) items = items
 add_standalone_text text Nothing items =
-  let cleaned = clean_text text in
+  let cleaned = clean_html_text text in
   if cleaned ≟ "" then items else TextBlock cleaned :: items
 
 capture_parent : Capture → Capture
@@ -354,7 +438,7 @@ update_skip name closing (Skipping target depth) =
 collect_information : List InformationToken → SkipState → Capture → List Char →
   Maybe (List Text) → Text → List InformationItem → (Text, List InformationItem)
 collect_information [] skip capture chars row title items =
-  let text = clean_text (pack (reverse chars)) in
+  let text = clean_html_text (pack (reverse chars)) in
   let (final_title, final_items, final_row) = finish_capture capture text title items row in
   (final_title, reverse (finish_open_row final_row final_items))
 collect_information (TextToken text :: rest) (Skipping target depth) capture chars row title items =
@@ -399,14 +483,14 @@ collect_information (OpenTag name tag :: rest) skip capture chars row title item
               then case capture of
                 CaptureLink _ _ _ ⇒ collect_information rest NotSkipping capture chars row title items
                 _ ⇒
-                  let text = clean_text (pack (reverse chars)) in
+                  let text = clean_html_text (pack (reverse chars)) in
                   let (next_title, next_items, next_row) = finish_capture capture text title items row in
                   collect_information rest NotSkipping
                     (CaptureLink (attribute_or_empty "href" tag) False capture)
                     [] next_row next_title next_items
               else if name ≟ "img"
                 then let next_capture = mark_link_image capture in
-                  let text = clean_text (pack (reverse chars)) in
+                  let text = clean_html_text (pack (reverse chars)) in
                   let (next_title, next_items, next_row) = finish_capture next_capture text title items row in
                   collect_information rest NotSkipping next_capture [] next_row next_title
                     (add_image (capture_link capture) tag next_items)
@@ -423,7 +507,7 @@ collect_information (CloseTag name :: rest) skip capture chars row title items =
             else collect_information rest NotSkipping NoCapture [] row title items
         _ ⇒
           if name ≟ capture_target capture
-            then let text = clean_text (pack (reverse chars)) in
+            then let text = clean_html_text (pack (reverse chars)) in
               let (next_title, next_items, next_row) = finish_capture capture text title items row in
               collect_information rest NotSkipping (capture_parent capture) [] next_row next_title next_items
             else collect_information rest NotSkipping capture chars row title items

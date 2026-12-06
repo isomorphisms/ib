@@ -1,0 +1,309 @@
+module IB.LocalPageScript
+
+import Data.Text
+import Data.List
+import Fieldmouse.Page_scripts
+
+%default covering
+
+data PagePart = SourceText Text | ElementText Text Text | InlineScript Text
+
+data DocumentWrapper = Fragment | BeforeHead | AfterHead | WithBody
+
+record OpeningTag where
+  constructor Opened
+  name : Text
+  attributes : List (Text, Maybe Text)
+  self_closing : Bool
+
+html_space : Char → Bool
+html_space character = elem character [' ', '\t', '\n', '\r', '\f']
+
+ascii_letter : Char → Bool
+ascii_letter character = (character >= 'a' && character <= 'z') ||
+  (character >= 'A' && character <= 'Z')
+
+name_character : Char → Bool
+name_character character = ascii_letter character ||
+  (character >= '0' && character <= '9') || elem character ['-', '_', ':', '.']
+
+take_tag_body : Maybe Char → List Char → List Char → Either Text (List Char, List Char)
+take_tag_body _ _ [] = Left "Unterminated HTML tag"
+take_tag_body (Just quote) reversed (character :: rest) =
+  take_tag_body (if character ≟ quote then Nothing else Just quote) (character :: reversed) rest
+take_tag_body Nothing reversed ('>' :: rest) = Right (reverse reversed, rest)
+take_tag_body Nothing _ ('<' :: _) = Left "Unexpected opening angle bracket inside an HTML tag"
+take_tag_body Nothing reversed (character :: rest) =
+  let quote = if elem character ['\'', '"'] then Just character else Nothing in
+  take_tag_body quote (character :: reversed) rest
+
+skip_comment : List Char → Either Text (List Char)
+skip_comment [] = Left "Unterminated HTML comment"
+skip_comment ('-' :: '-' :: '>' :: rest) = Right rest
+skip_comment ('-' :: '-' :: _) = Left "Unsupported HTML comment syntax"
+skip_comment (_ :: rest) = skip_comment rest
+
+unquoted_attribute_character : Char → Bool
+unquoted_attribute_character character = not (html_space character) &&
+  not (elem character ['\'', '"', '=', '<', '>', '`', '/'])
+
+attribute_value : List Char → Either Text (Text, List Char)
+attribute_value [] = Left "Missing HTML attribute value"
+attribute_value characters@(first :: later) =
+  if elem first ['\'', '"'] then
+    let (value, remainder) = break (≟ first) later in
+    case remainder of
+      [] ⇒ Left "Unterminated quoted HTML attribute"
+      _ :: rest ⇒
+        if any (\character ⇒ elem character ['<', '>']) value
+          then Left "Angle brackets in HTML attributes must be escaped"
+          else Right (pack value, rest)
+  else
+    let (value, rest) = span unquoted_attribute_character characters in
+    if null value then Left "Unsupported HTML attribute value" else Right (pack value, rest)
+
+parse_attributes : List (Text, Maybe Text) → List Char → Either Text (List (Text, Maybe Text), Bool)
+parse_attributes attributes [] = Right (reverse attributes, False)
+parse_attributes attributes ['/'] = Right (reverse attributes, True)
+parse_attributes attributes characters@(first :: _) =
+  if not (html_space first) then Left "Expected whitespace between HTML attributes" else
+    case dropWhile html_space characters of
+      [] ⇒ Right (reverse attributes, False)
+      ['/'] ⇒ Right (reverse attributes, True)
+      rest ⇒ do
+        let (name, after_name) = span name_character rest
+        let key = toLower (pack name)
+        if null name || any (\attribute ⇒ fst attribute ≟ key) attributes
+          then Left "Invalid or duplicate HTML attribute" else Right ()
+        if take 2 (unpack key) ≟ ['o', 'n']
+          then Left "Inline event handler attributes are unsupported" else Right ()
+        case dropWhile html_space after_name of
+          '=' :: after_equals ⇒ do
+            (value, after_value) ← attribute_value (dropWhile html_space after_equals)
+            parse_attributes ((key, Just value) :: attributes) after_value
+          _ ⇒ parse_attributes ((key, Nothing) :: attributes) after_name
+
+parse_opening : List Char → Either Text OpeningTag
+parse_opening [] = Left "Empty HTML tag"
+parse_opening characters@(first :: _) = do
+  if not (ascii_letter first) then Left "Unsupported HTML tag" else Right ()
+  let (name, remainder) = span name_character characters
+  (attributes, self_closing) ← parse_attributes [] remainder
+  Right (Opened (toLower (pack name)) attributes self_closing)
+
+parse_closing : List Char → Either Text Text
+parse_closing characters =
+  let (name, remainder) = span name_character characters in
+  if null name || not (all html_space remainder) then Left "Malformed HTML closing tag"
+  else Right (toLower (pack name))
+
+-- Script data is raw text. In particular, a less-than sign in JavaScript is
+-- not the beginning of an ordinary HTML tag. Only this element's closing tag
+-- can stop the scan, including case-insensitive spelling and trailing space.
+take_raw_text : Text → List Char → List Char → Either Text (Text, Text, List Char)
+take_raw_text name _ [] = Left ("Unterminated raw-text HTML element: " ++ name)
+take_raw_text name reversed ('<' :: '!' :: '-' :: '-' :: rest) =
+  if name ≟ "script" then Left "Legacy HTML comment syntax in a script is unsupported"
+  else take_raw_text name ('-' :: '-' :: '!' :: '<' :: reversed) rest
+take_raw_text name reversed ('<' :: '/' :: after_slash) =
+  let (candidate, following) = span name_character after_slash in
+  if toLower (pack candidate) ≟ name then
+    case dropWhile html_space following of
+      '>' :: rest ⇒
+        let whitespace = takeWhile html_space following in
+        Right (pack (reverse reversed), "</" ++ pack (candidate ++ whitespace) ++ ">", rest)
+      _ ⇒ Left ("Malformed raw-text closing tag: " ++ name)
+  else take_raw_text name ('/' :: '<' :: reversed) after_slash
+take_raw_text name reversed (character :: rest) = take_raw_text name (character :: reversed) rest
+
+void_element : Text → Bool
+void_element name = elem name ["br", "hr", "meta"]
+
+phrasing_element : Text → Bool
+phrasing_element name = elem name ["a", "b", "br", "code", "em", "i", "mark", "small", "span",
+  "strong", "sub", "sup"]
+
+text_block_element : Text → Bool
+text_block_element name = elem name ["h1", "h2", "h3", "h4", "h5", "h6", "p", "pre"]
+
+section_element : Text → Bool
+section_element name = elem name ["article", "aside", "blockquote", "div", "footer", "header", "main",
+  "nav", "section"]
+
+flow_element : Text → Bool
+flow_element name = phrasing_element name || text_block_element name || section_element name ||
+  elem name ["hr", "script"]
+
+leading_source : PagePart → Bool
+leading_source (SourceText text) = all html_space (unpack text) || toLower text ≟ "<!doctype html>"
+leading_source _ = False
+
+opening_context : DocumentWrapper → List Text → List PagePart → Text → Either Text DocumentWrapper
+opening_context Fragment [] earlier "html" =
+  if all leading_source earlier then Right BeforeHead else Left "HTML document wrapper must come first"
+opening_context BeforeHead ["html"] _ "head" = Right AfterHead
+opening_context BeforeHead ["html"] _ "body" = Right WithBody
+opening_context AfterHead ["html"] _ "body" = Right WithBody
+opening_context Fragment [] _ name =
+  if flow_element name then Right Fragment else Left ("Unsupported top-level HTML element: " ++ name)
+opening_context wrapper (parent :: ancestors) _ name =
+  let supported = if parent ≟ "head" then elem name ["meta", "script", "style", "title"]
+                  else if parent ≟ "body" || section_element parent then flow_element name
+                  else (text_block_element parent || phrasing_element parent) && phrasing_element name in
+  if supported && not (name ≟ "a" && elem "a" (parent :: ancestors))
+    then Right wrapper else Left ("Unsupported HTML element in " ++ parent ++ ": " ++ name)
+opening_context _ [] _ _ = Left "Unexpected element outside the HTML document wrapper"
+
+closing_context : DocumentWrapper → Text → Either Text ()
+closing_context WithBody "html" = Right ()
+closing_context _ "html" = Left "HTML document wrapper requires a body"
+closing_context _ _ = Right ()
+
+text_context : List Text → List Char → Either Text ()
+text_context (parent :: _) characters =
+  if elem parent ["html", "head"] && not (all html_space characters)
+    then Left ("Unexpected text in HTML element: " ++ parent) else Right ()
+text_context [] _ = Right ()
+
+classic_script_attributes : List (Text, Maybe Text) → Bool
+classic_script_attributes [] = True
+classic_script_attributes [("type", Just mime)] =
+  elem (toLower mime) ["text/javascript", "application/javascript"]
+classic_script_attributes _ = False
+
+target_id : List (Text, Maybe Text) → Either Text (Maybe Text)
+target_id [] = Right Nothing
+target_id (("id", Just value) :: _) =
+  let characters = unpack value in
+  if null characters || length characters > 256 || not (all name_character characters)
+    then Left "Unsupported HTML element id" else Right (Just value)
+target_id (("id", Nothing) :: _) = Left "HTML id requires a value"
+target_id (_ :: rest) = target_id rest
+
+take_target_text : Text → List Char → Either Text (Text, Text, List Char)
+take_target_text name characters =
+  let (content, closing) = break (≟ '<') characters in
+  case closing of
+    '<' :: '/' :: after_slash ⇒ do
+      (tag, rest) ← take_tag_body Nothing [] after_slash
+      closing_name ← parse_closing tag
+      if closing_name ≟ name then Right (pack content, "</" ++ pack tag ++ ">", rest)
+        else Left "Mismatched closing tag on an HTML element with an id"
+    _ ⇒ Left "HTML elements with an id must contain only plain text"
+
+scan_page : DocumentWrapper → List Text → List Text → List PagePart → List Char → Either Text (List PagePart)
+scan_page _ [] _ reversed [] = Right (reverse reversed)
+scan_page _ _ _ _ [] = Left "HTML contains an unclosed element"
+scan_page wrapper parents ids reversed ('<' :: '!' :: '-' :: '-' :: later) = do
+  rest ← skip_comment later
+  -- Comments are invisible and the native text extractor has no comment state.
+  scan_page wrapper parents ids reversed rest
+scan_page wrapper parents ids reversed ('<' :: '/' :: later) = do
+  (tag, rest) ← take_tag_body Nothing [] later
+  name ← parse_closing tag
+  case parents of
+    parent :: ancestors ⇒ if name ≟ parent
+      then do
+        closing_context wrapper name
+        scan_page wrapper ancestors ids (SourceText ("</" ++ pack tag ++ ">") :: reversed) rest
+      else Left "HTML contains mismatched closing tags"
+    [] ⇒ Left "HTML contains an unmatched closing tag"
+scan_page wrapper parents ids reversed ('<' :: later) = do
+  (body, rest) ← take_tag_body Nothing [] later
+  let markup = "<" ++ pack body ++ ">"
+  if toLower (pack body) ≟ "!doctype html"
+    then case (wrapper, parents) of
+      (Fragment, []) ⇒
+        if all leading_blank reversed
+          then scan_page wrapper parents ids (SourceText markup :: reversed) rest
+          else Left "HTML doctype must come first"
+      _ ⇒ Left "Unexpected HTML doctype"
+    else do
+      tag ← parse_opening body
+      next_wrapper ← opening_context wrapper parents reversed tag.name
+      if tag.self_closing && not (void_element tag.name) then Left "Only void HTML elements can self-close" else Right ()
+      element_id ← target_id tag.attributes
+      case tag.name of
+        "script" ⇒ do
+          if not (classic_script_attributes tag.attributes) then Left "Only inline classic scripts are supported" else Right ()
+          (script, _, remaining) ← take_raw_text "script" [] rest
+          scan_page next_wrapper parents ids (InlineScript script :: reversed) remaining
+        "style" ⇒ case element_id of
+          Just _ ⇒ Left "Raw-text HTML elements cannot supply script targets"
+          Nothing ⇒ do
+            (_, _, remaining) ← take_raw_text "style" [] rest
+            scan_page next_wrapper parents ids reversed remaining
+        "title" ⇒ case element_id of
+          Just _ ⇒ Left "Raw-text HTML elements cannot supply script targets"
+          Nothing ⇒ do
+            (content, ending, remaining) ← take_raw_text "title" [] rest
+            if elem '<' (unpack content) then Left "Angle brackets in the title must be escaped"
+              else scan_page next_wrapper parents ids (SourceText (markup ++ content ++ ending) :: reversed) remaining
+        _ ⇒ case element_id of
+          Nothing ⇒
+            if void_element tag.name then scan_page next_wrapper parents ids (SourceText markup :: reversed) rest
+              else if length parents >= 64 then Left "Local HTML nesting limit exceeded"
+                else scan_page next_wrapper (tag.name :: parents) ids (SourceText markup :: reversed) rest
+          Just identifier ⇒ do
+            if void_element tag.name || elem tag.name ["html", "head", "body"]
+              then Left "This HTML element cannot supply a script target" else Right ()
+            if length ids >= 128 || elem identifier ids then Left "Duplicate or excessive HTML ids" else Right ()
+            (content, ending, remaining) ← take_target_text tag.name rest
+            scan_page next_wrapper parents (identifier :: ids)
+              (SourceText ending :: ElementText identifier content :: SourceText markup :: reversed) remaining
+  where
+  leading_blank : PagePart → Bool
+  leading_blank (SourceText text) = all html_space (unpack text)
+  leading_blank _ = False
+scan_page wrapper parents ids reversed characters = do
+  let (content, rest) = break (≟ '<') characters
+  let context = case (wrapper, parents) of
+        (Fragment, _) ⇒ parents
+        (_, []) ⇒ ["html"]
+        _ ⇒ parents
+  text_context context content
+  scan_page wrapper parents ids (SourceText (pack content) :: reversed) rest
+
+escape_text_character : Char → Text
+escape_text_character '&' = "&amp;"
+escape_text_character '<' = "&lt;"
+escape_text_character '>' = "&gt;"
+escape_text_character character = pack [character]
+
+render_part : List (Text, Text) → PagePart → Text
+render_part _ (SourceText text) = text
+render_part _ (InlineScript _) = ""
+render_part edits (ElementText identifier fallback) =
+  case lookup identifier edits of
+    Nothing ⇒ fallback
+    Just text ⇒ concat (map escape_text_character (unpack text))
+
+before_script_ids : List PagePart → List Text
+before_script_ids [] = []
+before_script_ids (InlineScript _ :: _) = []
+before_script_ids (ElementText identifier _ :: rest) = identifier :: before_script_ids rest
+before_script_ids (SourceText _ :: rest) = before_script_ids rest
+
+inline_scripts : List PagePart → List Text
+inline_scripts [] = []
+inline_scripts (InlineScript script :: rest) = script :: inline_scripts rest
+inline_scripts (_ :: rest) = inline_scripts rest
+
+-- The caller explicitly selects this local document. The original is never
+-- changed. A parser or script refusal yields no partially edited HTML.
+export
+prepare_local_page : Text → Either Text Text
+prepare_local_page source = do
+  let characters = unpack source
+  if length characters > 32768 || any (\character ⇒ ord character ≟ 0) characters
+    then Left "Local HTML exceeds the input limit or contains a NUL" else Right ()
+  parts ← scan_page Fragment [] [] [] characters
+  case inline_scripts parts of
+    [script] ⇒ do
+      edits ← evaluate_page_script (before_script_ids parts) script
+      let edit_characters = map (unpack . snd) edits
+      if sum (map length edit_characters) > 8192 ||
+        any (any (\character ⇒ ord character ≟ 0)) edit_characters
+        then Left "Script output exceeds the edit limit or contains a NUL"
+        else Right (concat (map (render_part edits) parts))
+    _ ⇒ Left "Expected exactly one inline classic script"
