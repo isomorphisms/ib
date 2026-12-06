@@ -1,0 +1,50 @@
+module FieldmouseLocalHtmlCommand
+
+import Data.Buffer
+import Data.Text
+import IB.Information
+import IB.LocalPageScript
+import IB.RecoveredInformation
+import System
+import System.File
+
+%default covering
+
+source_byte_limit : Int
+source_byte_limit = 65536
+
+read_local_html : String → IO (Either String String)
+read_local_html path =
+  withFile path Read (\_ ⇒ pure "could not open the selected file") $ \file ⇒ do
+    sized ← fileSize file
+    case sized of
+      Left _ ⇒ pure (Left "could not determine the file size")
+      Right count ⇒
+        if count < 0 || count > source_byte_limit then
+          pure (Left "local HTML exceeds the 64 KiB limit")
+        else do
+          body ← fGetChars file (count + 1)
+          pure (case body of
+            Left _ ⇒ Left "could not read the selected file"
+            Right html ⇒ if stringByteLength html ≟ count then Right html
+              else Left "file size changed or the file could not be read as UTF-8 text")
+
+display_page : Bool → String → IO ()
+display_page run_scripts path = do
+  original ← read_local_html path
+  let prepared = original >>= if run_scripts then prepare_local_page else Right
+  case prepared of
+    Left reason ⇒ die ("ib-local-html: " ++ reason)
+    Right html ⇒ do
+      let view = information_from_log path path (recover_document_log path html)
+      traverse_ putStrLn (phone_lines 4096 4096 view)
+
+main : IO ()
+main = do
+  arguments ← getArgs
+  let usage = "usage: ib-local-html [--fieldmouse] FILE"
+  case arguments of
+    [_, "--fieldmouse", path] ⇒ display_page True path
+    [_, "--fieldmouse"] ⇒ die usage
+    [_, path] ⇒ display_page False path
+    _ ⇒ die usage

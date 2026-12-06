@@ -68,6 +68,14 @@ main = do
   let shell = extract_html "https://console.test/app" "https://console.test/app" shell_only
   let article = prepaint_full_text "https://example.test/notes" "https://example.test/notes" article_body
   let plain = prepaint_text "URL list" plain_url_list
+  let entity_html = extract_html "" "" ("<title>One &amp; two</title>" ++
+        "<p>&amp;lt; &lt; &#x1f30d; &unknown; &#xD800;</p>Margin &gt;")
+  let entity_plain = prepaint_text "Literal references" "Literal &amp; and &#x26;."
+  let html_entities_decode_once = view_title entity_html ≟ "One & two" &&
+        has_exact_item_text "&lt; < 🌍 &unknown; &#xD800;" entity_html &&
+        has_exact_item_text "Margin >" entity_html
+  let plain_entities_stay_literal =
+        has_exact_item_text "Literal &amp; and &#x26;." entity_plain
   let phone = phone_lines 6 48 full
   putStrLn ("information-title=" ++ view_title full)
   putStrLn ("early-table-header=" ++ show (has_table_row ["Service", "Status"] early))
@@ -93,6 +101,8 @@ main = do
   putStrLn ("plain-first-url=" ++ show (has_link "https://example.test/one" "https://example.test/one" plain))
   putStrLn ("plain-second-url=" ++ show (has_link "http://example.test/two?q=three" "http://example.test/two?q=three" plain))
   putStrLn ("cheap-url-rejects-relative=" ++ show (cheap_http_url "/relative"))
+  putStrLn ("html-entities-decode-once=" ++ show html_entities_decode_once)
+  putStrLn ("plain-entities-stay-literal=" ++ show plain_entities_stay_literal)
 
   let article_retains_content =
         has_exact_item_text "The first paragraph is the useful first paint." article &&
@@ -107,6 +117,7 @@ main = do
         has_link "http://example.test/two?q=three" "http://example.test/two?q=three" plain &&
         not (cheap_http_url "/relative") &&
         not (cheap_http_url "https://example.test/a b")
-  if article_retains_content && plain_links_are_candidates
+  if article_retains_content && plain_links_are_candidates &&
+      html_entities_decode_once && plain_entities_stay_literal
     then pure ()
     else exitFailure
