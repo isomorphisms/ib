@@ -38,6 +38,20 @@ target_evidence = HtmlSourceEvidence "arena:destination" "7" digest digest
   "https://www.google.com/url?q=CAESDobserved_token" "https://en.wikipedia.org/wiki/Music"
   "text/html" "utf-8" "200" True True
 
+goto_url : Text
+goto_url = "https://www.google.com/goto?url=CAESDobserved_token"
+
+verification_words : Text
+verification_words = "Verifying your request</div><div>You'll be able to continue in a few seconds. Don't refresh this page."
+
+verification_page : Text
+verification_page = "<html><body><div>" ++ verification_words ++ "</div><div role='button' disabled>Continue</div></body></html>"
+
+target_for : Text → Text → HtmlEvidence
+target_for resolved body =
+  { requested_url := goto_url, resolved_url := resolved,
+    claimed_bytes := cast (length (unpack body)), reopened_bytes := cast (length (unpack body)) } target_evidence
+
 check : Text → Bool → IO ()
 check label True = putStrLn ("PASS " ++ label)
 check label False = do
@@ -85,6 +99,24 @@ main = do
         Left _ ⇒ True
         _ ⇒ False
       _ ⇒ False)
+  let challenge = target_for goto_url verification_page
+  let detects = \evidence, body ⇒ admit_google_reader_target evidence body ≟ Left google_verification_reason
+  check "a verified Google goto page reports its visible verification prompt"
+    (detects challenge verification_page)
+  check "a Google goto URL without the visible prompt does not report verification"
+    (not (detects (target_for goto_url destination_body) destination_body))
+  let hidden = "<html><body><script>" ++ verification_words ++ "</script><p>Continue</p></body></html>"
+  check "words found only inside script do not report verification"
+    (not (detects (target_for goto_url hidden) hidden))
+  check "an ordinary public document with the same words remains readable"
+    (admit_google_reader_target (target_for target_evidence.resolved_url verification_page) verification_page ≟
+      Right target_evidence.resolved_url)
+  let other_origin = "https://www.google.com.example.org/goto?url=CAESDobserved_token"
+  check "a lookalike origin cannot report Google verification"
+    (not (detects (target_for other_origin verification_page) verification_page))
+  check "a different original source or mismatching digest cannot report Google verification"
+    (not (detects ({ requested_url := query } challenge) verification_page) &&
+     not (detects ({ reopened_sha256 := "bad" } challenge) verification_page))
   check "uncommitted DOM readiness has no result admission"
     (google_snapshot_candidate_count query resolved html ≟ 1)
   check "rendered source refuses an HTTP source key"

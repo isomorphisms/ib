@@ -434,7 +434,7 @@ reader_google_target_admitted observations carrier =
 reader_google_target_readable : Text → Text → Int32
 reader_google_target_readable observations carrier =
   case (read_committed_evidence observations >>= (\evidence ⇒ admit_google_reader_target evidence carrier)) of
-    Left _ ⇒ 0
+    Left reason ⇒ if reason ≟ google_verification_reason then 2 else 0
     Right _ ⇒ 1
 
 target_reference : Text → Either Text (Number, Text)

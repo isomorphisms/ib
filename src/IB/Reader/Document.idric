@@ -48,12 +48,22 @@ admit_committed_document evidence html = do
   admitted ← decode_committed_html_source evidence html
   google_result_projection admitted
 
+export
+google_verification_reason : Text
+google_verification_reason = "google-result-verification"
+
 -- The same selected blocks the native reader can reflow. This check runs
 -- off the UI thread during new result discovery and needs no View metrics.
 export
 admit_google_reader_target : HtmlEvidence → Text → Either Text Text
 admit_google_reader_target evidence carrier = do
   retained ← verify_committed_html_representation evidence carrier
+  if unchanged_google_goto retained.requested_url retained.resolved_url then do
+    original ← decode_committed_html_source evidence carrier
+    if google_verification_prompt original.information
+      then Left google_verification_reason
+      else Left "Google did not redirect this result to a public destination"
+    else Right ()
   destination ← public_google_destination "https://www.google.com/" retained.resolved_url
   source ← admit_committed_document evidence carrier
   if any (\block ⇒ case block_text block of

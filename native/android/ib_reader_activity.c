@@ -54,7 +54,7 @@ typedef struct {
     ib_reader_source source;
     ib_reader_source_ticket ticket;
     ib_arena_source_observations observations;
-    int cancelled, is_dom, needs_browser, browser_started, browser_pending, browser_checking, browser_committing, browser_error;
+    int cancelled, is_dom, needs_browser, browser_started, browser_pending, browser_checking, browser_committing, google_verification_seen;
     unsigned browser_polls;
     int64_t browser_deadline;
     unsigned char *pending_dom;
@@ -637,6 +637,9 @@ static jstring dom_source_fields(JNIEnv *e, const reader_job *job) {
     return count > 0 && (size_t)count < sizeof(fields) ? (*e)->NewStringUTF(e, fields) : NULL;
 }
 
+static const char google_verification_message[] =
+    "Google asked for verification before opening these links. Open a known page address in Sources.";
+
 static int load_target_source(JNIEnv *e, reader_job *job, unsigned index, int discovering) {
     reader_target *target = &job->targets[index];
     const ib_dom_target_reference *reference = &job->dom.targets[index];
@@ -654,6 +657,11 @@ static int load_target_source(JNIEnv *e, reader_job *job, unsigned index, int di
     jint admitted = body && !(*e)->ExceptionCheck(e) ? (*e)->CallStaticIntMethod(e,
         application.generated, discovering ? application.target_readable : application.target_admitted, fields, body) : 0;
     if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); admitted = 0; }
+    if (discovering && admitted == 2) {
+        pthread_mutex_lock(&application.mutex);
+        job->google_verification_seen = 1;
+        pthread_mutex_unlock(&application.mutex);
+    }
     (*e)->PopLocalFrame(e, NULL);
     return admitted == 1;
 }
@@ -852,9 +860,11 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
             if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
         }
     } else if (current && activity) {
-        jstring reason = (*e)->NewStringUTF(e, job->browser_started ?
+        const char *message = job->browser_started ?
             "Google acquisition did not produce verified public results. The previous document is retained." :
-            "Acquisition or verified source readback failed. The previous document is retained.");
+            "Acquisition or verified source readback failed. The previous document is retained.";
+        if (job->google_verification_seen && !job->dom.target_count) message = google_verification_message;
+        jstring reason = (*e)->NewStringUTF(e, message);
         if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
     }
     retire_job(e, job, 1);
@@ -1171,9 +1181,11 @@ Java_org_isomorphisms_ib_GooglePollTask_run(JNIEnv *e, jobject self) {
              * scheduled poll and the timeout check. Only one may finish acquisition. */
             pthread_mutex_lock(&application.mutex);
             int expired = current_job_locked(job) && job->browser_pending;
+            int verification_seen = job->google_verification_seen;
             if (expired) job->browser_pending = 0;
             pthread_mutex_unlock(&application.mutex);
-            if (expired) browser_abort(e, job, "Google did not produce verified results within the acquisition deadline. The previous document is retained.");
+            if (expired) browser_abort(e, job, verification_seen ? google_verification_message :
+                "Google did not produce verified results within the acquisition deadline. The previous document is retained.");
         } else if (!committing) {
             if (!checking) {
                 jobject callback = task(e, job, application.google_dom);
