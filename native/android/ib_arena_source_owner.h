@@ -86,6 +86,16 @@ int ib_arena_source_owner_open_decode_input(ib_arena_source_owner *owner,
                                        ib_arena_source_observations *observations,
                                        int *read_fd);
 
+/* The same verified decoder input, with a caller's optional lower byte
+ * budget applied to the committed receipt before allocating or opening a PFD. */
+int ib_arena_source_owner_open_bounded_decode_input(ib_arena_source_owner *owner,
+                                       const char *request_id,
+                                       uint64_t retained_source_generation,
+                                       uint64_t navigation_generation, size_t max_bytes,
+                                       ib_reader_source_ticket *ticket,
+                                       ib_arena_source_observations *observations,
+                                       int *read_fd);
+
 /* Input for a separately admitted immutable representation, not HTTP reader
  * admission. Its representation owner must verify its own typed receipt. The
  * canonical range is independently reopened, bounded and hashed here, then

@@ -370,10 +370,13 @@ static void *write_source(void *argument) {
         if (count <= 0) break;
         sent += (size_t)count;
     }
-    close(writer->writer_fd);
+    int completed_fd = writer->writer_fd;
     free(writer->bytes);
     free(writer);
+    /* A reader that observes EOF can request the next retained range now.
+     * Release this transfer's slot before publishing that completion. */
     atomic_fetch_sub(&source_writers, 1U);
+    close(completed_fd);
     return NULL;
 }
 
@@ -464,7 +467,7 @@ static int open_source_snapshot(ib_arena_source_owner *owner,
                                        uint64_t navigation_generation,
                                        ib_reader_source_ticket *ticket,
                                        ib_arena_source_observations *observations,
-                                       int *read_fd, int decode_input) {
+                                       int *read_fd, int decode_input, size_t max_bytes) {
     if (observations) memset(observations, 0, sizeof(*observations));
     if (read_fd) *read_fd = -1;
     if (!owner || !read_fd || !safe_request_id(request_id) ||
@@ -488,7 +491,7 @@ static int open_source_snapshot(ib_arena_source_owner *owner,
         !S_ISDIR(info.st_mode) || info.st_uid != geteuid() ||
         (info.st_mode & 077U) != 0) goto done;
     if (read_manifest(root, request_id, retained_source_generation,
-                      &offset, &length, expected, observations, decode_input) != 0)
+                      &offset, &length, expected, observations, decode_input) != 0 || length > max_bytes)
         goto done;
     bytes = malloc(length);
     if (!bytes || read_committed_bytes(root, offset, length, bytes) != 0)
@@ -561,7 +564,7 @@ int ib_arena_source_owner_open_observed(ib_arena_source_owner *owner,
                                        ib_arena_source_observations *observations,
                                        int *read_fd) {
     return open_source_snapshot(owner, request_id, retained_source_generation,
-        navigation_generation, ticket, observations, read_fd, 0);
+        navigation_generation, ticket, observations, read_fd, 0, IB_READER_SOURCE_MAX_BYTES);
 }
 
 int ib_arena_source_owner_open_decode_input(ib_arena_source_owner *owner,
@@ -571,9 +574,21 @@ int ib_arena_source_owner_open_decode_input(ib_arena_source_owner *owner,
                                        ib_reader_source_ticket *ticket,
                                        ib_arena_source_observations *observations,
                                        int *read_fd) {
+    return ib_arena_source_owner_open_bounded_decode_input(owner, request_id,
+        retained_source_generation, navigation_generation, IB_READER_SOURCE_MAX_BYTES,
+        ticket, observations, read_fd);
+}
+
+int ib_arena_source_owner_open_bounded_decode_input(ib_arena_source_owner *owner,
+                                       const char *request_id,
+                                       uint64_t retained_source_generation,
+                                       uint64_t navigation_generation, size_t max_bytes,
+                                       ib_reader_source_ticket *ticket,
+                                       ib_arena_source_observations *observations,
+                                       int *read_fd) {
     if (!observations) { if (read_fd) *read_fd = -1; return -1; }
     return open_source_snapshot(owner, request_id, retained_source_generation,
-        navigation_generation, ticket, observations, read_fd, 1);
+        navigation_generation, ticket, observations, read_fd, 1, max_bytes);
 }
 
 int ib_arena_source_owner_open_retained(ib_arena_source_owner *owner,

@@ -42,6 +42,11 @@ result_snippets html = case fixture html of
 
 main : IO ()
 main = do
+  check "retry preserves literal plus, percent and UTF-8 in a handed-off song"
+    (search_form_terms "https://google.com/search?q=Bj%C3%B6rk+%2B+50%25+chords" ≟ "Björk + 50% chords")
+  check "typed song words and noncanonical addresses remain search terms"
+    (search_form_terms "Björk + 50% chords" ≟ "Björk + 50% chords" &&
+     search_form_terms "https://google.com/search?q=x&extra=y" ≟ "https://google.com/search?q=x&extra=y")
   let html = "<html><body><a href=\"/url?q=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FA%252FB&amp;source=web\"><h3>Music &amp; sound</h3></a></body></html>"
   check "source-bound title and once-decoded public destination" (case fixture html of
     Right source ⇒ case google_results_from_source source of

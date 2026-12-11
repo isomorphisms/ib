@@ -15,6 +15,10 @@ mkdir -p "$evidence/old-flags"
 "$evidence/flags-test" > "$evidence/flags.txt" 2>&1
 cat "$evidence/flags.txt"
 rg -x -F 'PASS exact Binder direction and framework transport flag controls' "$evidence/flags.txt"
+"$compiler" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
+  "$repository/tests/test_google_discovery.c" -o "$evidence/google-discovery-test"
+"$evidence/google-discovery-test" > "$evidence/google-discovery.txt"
+cat "$evidence/google-discovery.txt"
 sed 's/flags \& ~0x12/flags \& ~0x10/' "$repository/native/android/ib_binder_flags.h" > "$evidence/old-flags/ib_binder_flags.h"
 if cmp -s "$repository/native/android/ib_binder_flags.h" "$evidence/old-flags/ib_binder_flags.h" {
   echo 'FAIL unchanged AppOps transport mutation' >&2; exit 1
@@ -80,6 +84,13 @@ env IB_TEST_VERIFIED_ARENA_PIPE="$evidence/source-owner-test" IB_AICI_SOURCE_VER
   sh "$repository/tests/test_android_arena_source_owner_synthetic.sh" > "$evidence/source-owner.txt" 2>&1
 cat "$evidence/source-owner.txt"
 rg -F 'PASS: retained source generation stays immutable' "$evidence/source-owner.txt"
+"$compiler" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -pthread \
+  -Wl,--wrap=close,--wrap=write "$repository/native/android/ib_reader_pfd.c" \
+  "$repository/native/android/ib_arena_source_owner.c" \
+  "$repository/tests/test_android_arena_writer_quota.c" -o "$evidence/writer-quota-test"
+env IB_TEST_VERIFIED_ARENA_PIPE="$evidence/writer-quota-test" IB_AICI_SOURCE_VERIFY="$oracle" \
+  sh "$repository/tests/test_android_arena_source_owner_synthetic.sh" > "$evidence/writer-quota.txt" 2>&1
+cat "$evidence/writer-quota.txt"
 sed 's/read_manifest(root, request_id, retained_source_generation/read_manifest(root, request_id, navigation_generation/' \
   "$repository/native/android/ib_arena_source_owner.c" > "$evidence/wrong-generation-owner.c"
 if cmp -s "$repository/native/android/ib_arena_source_owner.c" "$evidence/wrong-generation-owner.c" {

@@ -1,7 +1,10 @@
 module BrowserResultsChecks
 
 import Data.Text
+import Data.List1
+import Data.Maybe
 import IB.HtmlPrepaint
+import IB.Reader.Document
 import IB.WebSearch.Results
 import System
 
@@ -35,6 +38,20 @@ target_evidence = HtmlSourceEvidence "arena:destination" "7" digest digest
   "https://www.google.com/url?q=CAESDobserved_token" "https://en.wikipedia.org/wiki/Music"
   "text/html" "utf-8" "200" True True
 
+goto_url : Text
+goto_url = "https://www.google.com/goto?url=CAESDobserved_token"
+
+verification_words : Text
+verification_words = "Verifying your request</div><div>You'll be able to continue in a few seconds. Don't refresh this page."
+
+verification_page : Text
+verification_page = "<html><body><div>" ++ verification_words ++ "</div><div role='button' disabled>Continue</div></body></html>"
+
+target_for : Text → Text → HtmlEvidence
+target_for resolved body =
+  { requested_url := goto_url, resolved_url := resolved,
+    claimed_bytes := cast (length (unpack body)), reopened_bytes := cast (length (unpack body)) } target_evidence
+
 check : Text → Bool → IO ()
 check label True = putStrLn ("PASS " ++ label)
 check label False = do
@@ -51,8 +68,65 @@ refuses_target source evidence = case verify_google_destination source (source_o
   Left _ ⇒ True
   Right _ ⇒ False
 
+candidate_page : List Text → Text
+candidate_page addresses = "<html><body>" ++ concatMap (\url ⇒
+  "<a href=\"" ++ url ++ "\"><h3>Music</h3></a>") addresses ++ "</body></html>"
+
+request_addresses : Text → List Text
+request_addresses wire = mapMaybe (\row ⇒ case forget (split (≟ '\t') row) of
+  [_, _, address] ⇒ Just address
+  _ ⇒ Nothing) (forget (split (≟ '\n') wire))
+
 main : IO ()
 main = do
+  let addresses = map (\name ⇒ "https://example.org/" ++ name)
+        ["one","two","three","four","five","six","seven","eight","nine"]
+  let page = candidate_page ("https://example.org/one" :: addresses)
+  let bytes : Integer = cast (length (unpack page))
+  let expanded = { claimed_bytes := bytes, reopened_bytes := bytes } dom_evidence
+  check "discovery keeps eight distinct source-ordered requests after the first three"
+    (case (convert_committed_browser_dom expanded page >>= google_candidate_request_wire) of
+      Right wire ⇒ request_addresses wire ≟ take 8 addresses
+      _ ⇒ False)
+  check "reader discovery accepts a retained destination with static text"
+    (admit_google_reader_target target_evidence destination_body ≟ Right target_evidence.resolved_url)
+  let script = "<html><body><script>document.write('Music')</script></body></html>"
+  let script_bytes : Integer = cast (length (unpack script))
+  let script_evidence = { claimed_bytes := script_bytes, reopened_bytes := script_bytes } target_evidence
+  check "an otherwise admitted script-only destination does not occupy a new result slot"
+    (case verify_committed_html_representation script_evidence script of
+      Right _ ⇒ case admit_google_reader_target script_evidence script of
+        Left _ ⇒ True
+        _ ⇒ False
+      _ ⇒ False)
+  let challenge = target_for goto_url verification_page
+  let detects = \evidence, body ⇒ admit_google_reader_target evidence body ≟ Left google_verification_reason
+  check "a verified Google goto page reports its visible verification prompt"
+    (detects challenge verification_page)
+  let url_redirect = "https://www.google.com/url?opi=89978449&q=CAESDobserved_token&sa=U"
+  let api29_control = { requested_url := url_redirect, resolved_url := url_redirect } challenge
+  check "an unchanged opaque Google url result can report the same verification prompt"
+    (detects api29_control verification_page)
+  check "an ordinary Google url redirect still opens its public chart"
+    (admit_google_reader_target ({ requested_url := url_redirect } (target_for target_evidence.resolved_url destination_body))
+       destination_body ≟ Right target_evidence.resolved_url)
+  let other_endpoint = "https://www.google.com/other?opi=89978449&q=CAESDobserved_token"
+  check "a different first-party endpoint cannot report verification"
+    (not (detects ({ requested_url := other_endpoint, resolved_url := other_endpoint } challenge) verification_page))
+  check "a Google goto URL without the visible prompt does not report verification"
+    (not (detects (target_for goto_url destination_body) destination_body))
+  let hidden = "<html><body><script>" ++ verification_words ++ "</script><p>Continue</p></body></html>"
+  check "words found only inside script do not report verification"
+    (not (detects (target_for goto_url hidden) hidden))
+  check "an ordinary public document with the same words remains readable"
+    (admit_google_reader_target (target_for target_evidence.resolved_url verification_page) verification_page ≟
+      Right target_evidence.resolved_url)
+  let other_origin = "https://www.google.com.example.org/goto?url=CAESDobserved_token"
+  check "a lookalike origin cannot report Google verification"
+    (not (detects (target_for other_origin verification_page) verification_page))
+  check "a different original source or mismatching digest cannot report Google verification"
+    (not (detects ({ requested_url := query } challenge) verification_page) &&
+     not (detects ({ reopened_sha256 := "bad" } challenge) verification_page))
   check "uncommitted DOM readiness has no result admission"
     (google_snapshot_candidate_count query resolved html ≟ 1)
   check "rendered source refuses an HTTP source key"
