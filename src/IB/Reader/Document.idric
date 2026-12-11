@@ -58,7 +58,7 @@ export
 admit_google_reader_target : HtmlEvidence → Text → Either Text Text
 admit_google_reader_target evidence carrier = do
   retained ← verify_committed_html_representation evidence carrier
-  if unchanged_google_goto retained.requested_url retained.resolved_url then do
+  if unchanged_google_result_redirect retained.requested_url retained.resolved_url then do
     original ← decode_committed_html_source evidence carrier
     if google_verification_prompt original.information
       then Left google_verification_reason

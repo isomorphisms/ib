@@ -281,15 +281,6 @@ contains_characters : List Char → List Char → Bool
 contains_characters wanted [] = null wanted
 contains_characters wanted text@(_ :: rest) = prefix_characters wanted text || contains_characters wanted rest
 
--- Some opaque result links return a Google page with a visible Continue
--- prompt. A link that leaves Google or a different first-party page does
--- not establish this specific result.
-export
-unchanged_google_goto : Text → Text → Bool
-unchanged_google_goto requested resolved =
-  requested ≟ resolved && (starts "https://www.google.com/goto?" resolved ||
-    starts "https://google.com/goto?" resolved)
-
 export
 google_verification_prompt : InformationView → Bool
 google_verification_prompt information =
@@ -362,6 +353,14 @@ acquisition_reference resolved href = case public_google_destination resolved hr
       then Left "Unsupported opaque Google result reference" else Right ()
     request ← navigation_request absolute
     Right (navigation_address request)
+
+-- Only an actual opaque Google result request that finishes at the very
+-- same redirect is eligible for the first-party verification notice.
+export
+unchanged_google_result_redirect : Text → Text → Bool
+unchanged_google_result_redirect requested resolved =
+  requested ≟ resolved && google_origin resolved &&
+    acquisition_reference "https://www.google.com/" resolved ≟ Right requested
 
 acquisition_candidate : Text → AnchorCandidate → Maybe GoogleAcquisitionCandidate
 acquisition_candidate resolved candidate = do

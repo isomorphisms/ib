@@ -103,6 +103,16 @@ main = do
   let detects = \evidence, body ⇒ admit_google_reader_target evidence body ≟ Left google_verification_reason
   check "a verified Google goto page reports its visible verification prompt"
     (detects challenge verification_page)
+  let url_redirect = "https://www.google.com/url?opi=89978449&q=CAESDobserved_token&sa=U"
+  let api29_control = { requested_url := url_redirect, resolved_url := url_redirect } challenge
+  check "an unchanged opaque Google url result can report the same verification prompt"
+    (detects api29_control verification_page)
+  check "an ordinary Google url redirect still opens its public chart"
+    (admit_google_reader_target ({ requested_url := url_redirect } (target_for target_evidence.resolved_url destination_body))
+       destination_body ≟ Right target_evidence.resolved_url)
+  let other_endpoint = "https://www.google.com/other?opi=89978449&q=CAESDobserved_token"
+  check "a different first-party endpoint cannot report verification"
+    (not (detects ({ requested_url := other_endpoint, resolved_url := other_endpoint } challenge) verification_page))
   check "a Google goto URL without the visible prompt does not report verification"
     (not (detects (target_for goto_url destination_body) destination_body))
   let hidden = "<html><body><script>" ++ verification_words ++ "</script><p>Continue</p></body></html>"
