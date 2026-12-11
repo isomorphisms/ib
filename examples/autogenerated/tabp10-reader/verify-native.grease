@@ -15,6 +15,10 @@ mkdir -p "$evidence/old-flags"
 "$evidence/flags-test" > "$evidence/flags.txt" 2>&1
 cat "$evidence/flags.txt"
 rg -x -F 'PASS exact Binder direction and framework transport flag controls' "$evidence/flags.txt"
+"$compiler" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
+  "$repository/tests/test_google_discovery.c" -o "$evidence/google-discovery-test"
+"$evidence/google-discovery-test" > "$evidence/google-discovery.txt"
+cat "$evidence/google-discovery.txt"
 sed 's/flags \& ~0x12/flags \& ~0x10/' "$repository/native/android/ib_binder_flags.h" > "$evidence/old-flags/ib_binder_flags.h"
 if cmp -s "$repository/native/android/ib_binder_flags.h" "$evidence/old-flags/ib_binder_flags.h" {
   echo 'FAIL unchanged AppOps transport mutation' >&2; exit 1

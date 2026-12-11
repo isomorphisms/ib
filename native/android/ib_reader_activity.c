@@ -8,6 +8,7 @@
 #include "ib_shizuku_arena_publish.h"
 #include "ib_arena_source_owner.h"
 #include "ib_browser_dom_source.h"
+#include "ib_google_discovery.h"
 #include "appendfat_arena.h"
 #include "ib_reader_index.h"
 
@@ -641,16 +642,12 @@ static int load_target_source(JNIEnv *e, reader_job *job, unsigned index, int di
     const ib_dom_target_reference *reference = &job->dom.targets[index];
     ib_reader_source_want(&target->source, job->navigation);
     int fd = -1;
-    int ok = ib_arena_source_owner_open_decode_input(&application.sources, reference->request_id,
-        job->dom.source_generation, job->navigation, &target->ticket, &target->observations, &fd) == 0;
+    size_t max_bytes = discovering ? IB_GOOGLE_DISCOVERY_MAX_BYTES : IB_READER_SOURCE_MAX_BYTES;
+    int ok = ib_arena_source_owner_open_bounded_decode_input(&application.sources, reference->request_id,
+        job->dom.source_generation, job->navigation, max_bytes, &target->ticket, &target->observations, &fd) == 0;
     if (ok) ok = ib_reader_source_accept_fd(&target->source, &target->ticket, fd) == IB_READER_PFD_ACCEPTED &&
         !strcmp(reference->requested_url, target->observations.requested_url);
     if (fd >= 0) close(fd);
-    if (ok && discovering) {
-        /* Different source anchors can resolve to the same public page. */
-        for (unsigned i = 0; i < index; ++i)
-            if (!strcmp(target->observations.resolved_url, job->targets[i].observations.resolved_url)) return 0;
-    }
     if (!ok || (*e)->PushLocalFrame(e, 8) != 0) return 0;
     jstring fields = http_source_fields(e, &target->ticket, &target->observations, &target->source);
     jstring body = fields ? http_source_body(e, &target->observations, &target->source) : NULL;
@@ -1170,7 +1167,13 @@ Java_org_isomorphisms_ib_GooglePollTask_run(JNIEnv *e, jobject self) {
         int checking = job->browser_checking, committing = job->browser_committing;
         pthread_mutex_unlock(&application.mutex);
         if (now < 0 || now >= job->browser_deadline || (!checking && job->browser_polls >= 30U)) {
-            browser_abort(e, job, "Google did not produce verified results within the acquisition deadline. The previous document is retained.");
+            /* A worker may have acquired its readable target between this
+             * scheduled poll and the timeout check. Only one may finish acquisition. */
+            pthread_mutex_lock(&application.mutex);
+            int expired = current_job_locked(job) && job->browser_pending;
+            if (expired) job->browser_pending = 0;
+            pthread_mutex_unlock(&application.mutex);
+            if (expired) browser_abort(e, job, "Google did not produce verified results within the acquisition deadline. The previous document is retained.");
         } else if (!committing) {
             if (!checking) {
                 jobject callback = task(e, job, application.google_dom);
@@ -1276,8 +1279,7 @@ Java_org_isomorphisms_ib_GoogleDomCallback_onReceiveValue(JNIEnv *e, jobject sel
     (*e)->PopLocalFrame(e, NULL);
 }
 
-/* Checked Google extraction can supply eight network attempts. Only three
- * distinct readable destinations enter the existing immutable receipt. */
+/* Checked Google extraction supplies at most eight ordered network attempts. */
 #define GOOGLE_CANDIDATE_LIMIT 8U
 
 static unsigned candidate_rows(JNIEnv *e, jstring wire, ib_dom_target_reference *references) {
@@ -1323,6 +1325,28 @@ static unsigned candidate_rows(JNIEnv *e, jstring wire, ib_dom_target_reference 
     }
     free(text);
     return valid ? count : 0;
+}
+
+typedef struct {
+    JNIEnv *env;
+    reader_job *job;
+    const ib_dom_target_reference *candidates;
+} google_discovery;
+
+static int probe_google_target(void *context, unsigned index) {
+    google_discovery *discovery = context;
+    JNIEnv *e = discovery->env;
+    reader_job *job = discovery->job;
+    int64_t now = browser_clock();
+    if (now < 0 || now >= job->browser_deadline || !browser_current(job)) return -1;
+    ib_dom_target_reference *target = &job->dom.targets[0];
+    *target = discovery->candidates[index];
+    if (random_identity(target->request_id) != 0) return -1;
+    int acquired = acquire_network_source(e, job, target->request_id, target->requested_url);
+    int readable = acquired && load_target_source(e, job, 0, 1);
+    if (!readable) ib_reader_source_clear(&job->targets[0].source);
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); return -1; }
+    return readable;
 }
 
 static void browser_snapshot_worker(JNIEnv *e, reader_job *job) {
@@ -1378,29 +1402,19 @@ static void browser_snapshot_worker(JNIEnv *e, reader_job *job) {
         ok = candidates > 0;
     }
     if (ok) {
-        unsigned accepted = 0;
-        job->dom.target_count = 0;
-        for (unsigned i = 0; i < candidates && accepted < IB_DOM_MAX_TARGETS && browser_current(job); ++i) {
-            now = browser_clock();
-            if (now < 0 || now >= job->browser_deadline) break;
-            /* Once a result is available, avoid starting another lookup
-             * near the deadline. Binding and reading can each take about
-             * one ingress timeout before this worker regains control. */
-            if (accepted && job->browser_deadline - now <= 2 * IB_INGRESS_TIMEOUT_MILLISECONDS) break;
-            job->dom.targets[accepted] = references[i];
-            ib_dom_target_reference *target = &job->dom.targets[accepted];
-            if (random_identity(target->request_id) != 0) break;
-            int acquired = acquire_network_source(e, job, target->request_id, target->requested_url);
-            if (acquired && load_target_source(e, job, accepted, 1)) ++accepted;
-            else ib_reader_source_clear(&job->targets[accepted].source);
-            if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); break; }
-        }
-        job->dom.target_count = accepted;
-        ok = accepted > 0 && browser_current(job) && browser_clock() < job->browser_deadline &&
-            ib_browser_dom_seal(&application.sources, job->navigation, &job->dom) == 0;
+        google_discovery discovery = { e, job, references };
+        job->dom.target_count = (unsigned)ib_google_first_readable(candidates, &discovery, probe_google_target);
+        pthread_mutex_lock(&application.mutex);
+        now = browser_clock();
+        ok = job->dom.target_count > 0 && current_job_locked(job) && job->browser_pending &&
+            now >= 0 && now < job->browser_deadline;
+        if (ok) job->browser_pending = 0;
+        pthread_mutex_unlock(&application.mutex);
+        /* Acquired bytes are already in this job through verified Arena PFDs.
+         * Sealing checks the DOM, parent and target again before publication. */
+        if (ok) ok = ib_browser_dom_seal(&application.sources, job->navigation, &job->dom) == 0;
     }
     free(references);
-    if (ok) ok = open_job_source(e, job);
     if ((*e)->ExceptionCheck(e)) { log_reader_exception(e); ok = 0; }
     pthread_mutex_lock(&application.mutex);
     job->browser_pending = 0;

@@ -102,6 +102,16 @@ int main(int argc, char **argv) {
     assert(ib_reader_source_accept_fd(&reader, &observed_ticket, fd) == IB_READER_PFD_ACCEPTED);
     close(fd);
     fd = -1;
+    /* Even a genuine source does not enter an over-budget speculative
+     * parse. The same intact source is available at the exact boundary. */
+    size_t source_bytes = observed_ticket.byte_count;
+    assert(ib_arena_source_owner_open_bounded_decode_input(&owner, request_id, 1, 1,
+        source_bytes - 1U, &observed_ticket, &observations, &fd) != 0 && fd == -1);
+    assert(ib_arena_source_owner_open_bounded_decode_input(&owner, request_id, 1, 1,
+        source_bytes, &observed_ticket, &observations, &fd) == 0);
+    assert(ib_reader_source_accept_fd(&reader, &observed_ticket, fd) == IB_READER_PFD_ACCEPTED);
+    close(fd);
+    fd = -1;
     /* A legacy v1 receipt has matching bytes but no observed admission. */
     assert(ib_arena_source_owner_open(&owner, "legacy", 1, NULL, &fd) != 0);
     assert(fd == -1);
