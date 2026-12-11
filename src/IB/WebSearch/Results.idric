@@ -77,6 +77,17 @@ export
 original_google_query : Text → Either Text Text
 original_google_query = query_from_request
 
+-- The Sources field also holds the generated address after a ChordReader
+-- handoff. Retrying that exact address must submit the original words once.
+export
+search_form_terms : Text → Text
+search_form_terms input =
+  if starts "https://google.com/search?q=" input then
+    case original_google_query input of
+      Right words ⇒ if google_icu_url words ≟ Just input then words else input
+      Left _ ⇒ input
+  else input
+
 export
 google_browser_location : Text → Text → Bool
 google_browser_location requested actual =
@@ -371,12 +382,21 @@ google_snapshot_candidate_count requested resolved dom =
     if refusal_information information || length candidates > 64 then -1
       else cast (length candidates)
 
+distinct_requests : List Text → List GoogleAcquisitionCandidate → List GoogleAcquisitionCandidate
+distinct_requests seen [] = []
+distinct_requests seen (candidate :: rest) =
+  if elem candidate.acquisition_url seen then distinct_requests seen rest
+    else candidate :: distinct_requests (candidate.acquisition_url :: seen) rest
+
 export
 google_candidate_request_wire : HtmlPrepaintResult → Either Text Text
 google_candidate_request_wire source = do
   candidates ← google_acquisition_candidates source
+  -- A failed fetch or an unreadable destination should not use up one of
+  -- the three places in the sealed result receipt. Bound network attempts
+  -- separately and keep the source's order and occurrence for every row.
   Right ("IBGOOGLE1\n" ++ concatMap (\candidate ⇒ cast candidate.anchor_occurrence ++ "\t" ++
-    candidate.original_href ++ "\t" ++ candidate.acquisition_url ++ "\n") (take 3 candidates))
+    candidate.original_href ++ "\t" ++ candidate.acquisition_url ++ "\n") (take 8 (distinct_requests [] candidates)))
 
 export
 record GoogleVerifiedDestination where

@@ -73,7 +73,7 @@ static struct {
     jclass generated, acquire_task, completion_task;
     jmethodID ready_callback, error_callback, history_validator;
     jclass google_client, google_dom, google_poll;
-    jmethodID dom_ready_callback, browser_needed, browser_allowed, snapshot_ready, candidate_wire, target_admitted, progress_callback;
+    jmethodID dom_ready_callback, browser_needed, browser_allowed, snapshot_ready, candidate_wire, target_admitted, target_readable, progress_callback;
     jobject browser;
     reader_job *browser_job;
     reader_job *active;
@@ -484,7 +484,9 @@ Java_org_isomorphisms_ib_ReaderBridge_attach(JNIEnv *e, jclass type, jobject act
             "reader_google_candidate_wire", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") : NULL;
         application.target_admitted = application.candidate_wire ? (*e)->GetStaticMethodID(e, generated,
             "reader_google_target_admitted", "(Ljava/lang/String;Ljava/lang/String;)I") : NULL;
-        application.progress_callback = application.target_admitted ? (*e)->GetStaticMethodID(e, generated,
+        application.target_readable = application.target_admitted ? (*e)->GetStaticMethodID(e, generated,
+            "reader_google_target_readable", "(Ljava/lang/String;Ljava/lang/String;)I") : NULL;
+        application.progress_callback = application.target_readable ? (*e)->GetStaticMethodID(e, generated,
             "reader_acquisition_progress", "(Landroid/app/Activity;Ljava/lang/String;)V") : NULL;
         jclass google_client = application.progress_callback ? (*e)->FindClass(e, "org/isomorphisms/ib/GoogleAcquisitionClient") : NULL;
         jclass google_dom = google_client ? (*e)->FindClass(e, "org/isomorphisms/ib/GoogleDomCallback") : NULL;
@@ -634,7 +636,7 @@ static jstring dom_source_fields(JNIEnv *e, const reader_job *job) {
     return count > 0 && (size_t)count < sizeof(fields) ? (*e)->NewStringUTF(e, fields) : NULL;
 }
 
-static int load_target_source(JNIEnv *e, reader_job *job, unsigned index) {
+static int load_target_source(JNIEnv *e, reader_job *job, unsigned index, int discovering) {
     reader_target *target = &job->targets[index];
     const ib_dom_target_reference *reference = &job->dom.targets[index];
     ib_reader_source_want(&target->source, job->navigation);
@@ -644,11 +646,16 @@ static int load_target_source(JNIEnv *e, reader_job *job, unsigned index) {
     if (ok) ok = ib_reader_source_accept_fd(&target->source, &target->ticket, fd) == IB_READER_PFD_ACCEPTED &&
         !strcmp(reference->requested_url, target->observations.requested_url);
     if (fd >= 0) close(fd);
+    if (ok && discovering) {
+        /* Different source anchors can resolve to the same public page. */
+        for (unsigned i = 0; i < index; ++i)
+            if (!strcmp(target->observations.resolved_url, job->targets[i].observations.resolved_url)) return 0;
+    }
     if (!ok || (*e)->PushLocalFrame(e, 8) != 0) return 0;
     jstring fields = http_source_fields(e, &target->ticket, &target->observations, &target->source);
     jstring body = fields ? http_source_body(e, &target->observations, &target->source) : NULL;
     jint admitted = body && !(*e)->ExceptionCheck(e) ? (*e)->CallStaticIntMethod(e,
-        application.generated, application.target_admitted, fields, body) : 0;
+        application.generated, discovering ? application.target_readable : application.target_admitted, fields, body) : 0;
     if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); admitted = 0; }
     (*e)->PopLocalFrame(e, NULL);
     return admitted == 1;
@@ -667,7 +674,8 @@ static int open_job_source(JNIEnv *e, reader_job *job) {
     int ok = opened == 0 && ib_reader_source_accept_fd(&job->source, &job->ticket, fd) == IB_READER_PFD_ACCEPTED;
     if (fd >= 0) close(fd);
     if (ok && job->is_dom)
-        for (unsigned i = 0; i < job->dom.target_count; ++i) if (!load_target_source(e, job, i)) { ok = 0; break; }
+        for (unsigned i = 0; i < job->dom.target_count; ++i)
+            if (!load_target_source(e, job, i, 0)) { ok = 0; break; }
     return ok;
 }
 
@@ -1268,10 +1276,14 @@ Java_org_isomorphisms_ib_GoogleDomCallback_onReceiveValue(JNIEnv *e, jobject sel
     (*e)->PopLocalFrame(e, NULL);
 }
 
-static int candidate_rows(JNIEnv *e, jstring wire, ib_browser_dom_metadata *metadata) {
+/* Checked Google extraction can supply eight network attempts. Only three
+ * distinct readable destinations enter the existing immutable receipt. */
+#define GOOGLE_CANDIDATE_LIMIT 8U
+
+static unsigned candidate_rows(JNIEnv *e, jstring wire, ib_dom_target_reference *references) {
     if (!wire || (*e)->ExceptionCheck(e)) return 0;
     jsize length = (*e)->GetStringLength(e, wire);
-    if (length < 11 || length > 16384) return 0;
+    if (length < 11 || (size_t)length > 10U + GOOGLE_CANDIDATE_LIMIT * (4096U + 13U)) return 0;
     const jchar *units = (*e)->GetStringChars(e, wire, NULL);
     if (!units) return 0;
     char *text = malloc((size_t)length + 1U);
@@ -1289,7 +1301,7 @@ static int candidate_rows(JNIEnv *e, jstring wire, ib_browser_dom_metadata *meta
     while (valid && *row) {
         char *first = strchr(row, '\t'), *end = strchr(row, '\n');
         char *second = first ? strchr(first + 1, '\t') : NULL;
-        if (count >= IB_DOM_MAX_TARGETS || !first || !second || !end || first >= second || second >= end ||
+        if (count >= GOOGLE_CANDIDATE_LIMIT || !first || !second || !end || first >= second || second >= end ||
             memchr(second + 1, '\t', (size_t)(end - second - 1))) { valid = 0; break; }
         *first = 0; *second = 0; *end = 0;
         uint64_t occurrence = 0;
@@ -1298,10 +1310,10 @@ static int candidate_rows(JNIEnv *e, jstring wire, ib_browser_dom_metadata *meta
             if (*p < '0' || *p > '9' || occurrence > (UINT32_MAX - (unsigned)(*p - '0')) / 10U) { valid = 0; break; }
             occurrence = occurrence * 10U + (unsigned)(*p - '0');
         }
-        ib_dom_target_reference *target = &metadata->targets[count];
+        ib_dom_target_reference *target = &references[count];
         size_t href = strlen(first + 1), requested = strlen(second + 1);
         if (!valid || !href || href >= sizeof(target->original_href) || !requested || requested >= sizeof(target->requested_url)) { valid = 0; break; }
-        for (unsigned i = 0; i < count; ++i) if (metadata->targets[i].occurrence == occurrence) valid = 0;
+        for (unsigned i = 0; i < count; ++i) if (references[i].occurrence == occurrence) valid = 0;
         if (!valid) break;
         target->occurrence = (uint32_t)occurrence;
         memcpy(target->original_href, first + 1, href + 1U);
@@ -1310,8 +1322,7 @@ static int candidate_rows(JNIEnv *e, jstring wire, ib_browser_dom_metadata *meta
         row = end + 1;
     }
     free(text);
-    metadata->target_count = valid ? count : 0;
-    return valid && count > 0;
+    return valid ? count : 0;
 }
 
 static void browser_snapshot_worker(JNIEnv *e, reader_job *job) {
@@ -1346,6 +1357,8 @@ static void browser_snapshot_worker(JNIEnv *e, reader_job *job) {
             ib_browser_dom_append(&application.sources, job->navigation, &job->dom, bytes, count) == 0;
     }
     free(bytes);
+    ib_dom_target_reference *references = NULL;
+    unsigned candidates = 0;
     if (ok) {
         ib_reader_source_clear(&job->source);
         ib_reader_source_want(&job->source, job->navigation);
@@ -1360,21 +1373,25 @@ static void browser_snapshot_worker(JNIEnv *e, reader_job *job) {
         jstring reopened = fields ? source_text(e, job->source.bytes, job->source.byte_count, 1) : NULL;
         jstring wire = reopened && !(*e)->ExceptionCheck(e) ? (*e)->CallStaticObjectMethod(e,
             application.generated, application.candidate_wire, fields, reopened) : NULL;
-        ok = wire && !(*e)->ExceptionCheck(e) && candidate_rows(e, wire, &job->dom);
+        if (wire && !(*e)->ExceptionCheck(e)) references = calloc(GOOGLE_CANDIDATE_LIMIT, sizeof(*references));
+        if (references) candidates = candidate_rows(e, wire, references);
+        ok = candidates > 0;
     }
     if (ok) {
-        unsigned candidates = job->dom.target_count, accepted = 0;
-        ib_dom_target_reference references[IB_DOM_MAX_TARGETS];
-        memcpy(references, job->dom.targets, sizeof(references));
+        unsigned accepted = 0;
         job->dom.target_count = 0;
-        for (unsigned i = 0; i < candidates && browser_current(job); ++i) {
+        for (unsigned i = 0; i < candidates && accepted < IB_DOM_MAX_TARGETS && browser_current(job); ++i) {
             now = browser_clock();
             if (now < 0 || now >= job->browser_deadline) break;
+            /* Once a result is available, avoid starting another lookup
+             * near the deadline. Binding and reading can each take about
+             * one ingress timeout before this worker regains control. */
+            if (accepted && job->browser_deadline - now <= 2 * IB_INGRESS_TIMEOUT_MILLISECONDS) break;
             job->dom.targets[accepted] = references[i];
             ib_dom_target_reference *target = &job->dom.targets[accepted];
             if (random_identity(target->request_id) != 0) break;
             int acquired = acquire_network_source(e, job, target->request_id, target->requested_url);
-            if (acquired && load_target_source(e, job, accepted)) ++accepted;
+            if (acquired && load_target_source(e, job, accepted, 1)) ++accepted;
             else ib_reader_source_clear(&job->targets[accepted].source);
             if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); break; }
         }
@@ -1382,6 +1399,7 @@ static void browser_snapshot_worker(JNIEnv *e, reader_job *job) {
         ok = accepted > 0 && browser_current(job) && browser_clock() < job->browser_deadline &&
             ib_browser_dom_seal(&application.sources, job->navigation, &job->dom) == 0;
     }
+    free(references);
     if (ok) ok = open_job_source(e, job);
     if ((*e)->ExceptionCheck(e)) { log_reader_exception(e); ok = 0; }
     pthread_mutex_lock(&application.mutex);

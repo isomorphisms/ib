@@ -1,7 +1,10 @@
 module BrowserResultsChecks
 
 import Data.Text
+import Data.List1
+import Data.Maybe
 import IB.HtmlPrepaint
+import IB.Reader.Document
 import IB.WebSearch.Results
 import System
 
@@ -51,8 +54,37 @@ refuses_target source evidence = case verify_google_destination source (source_o
   Left _ ⇒ True
   Right _ ⇒ False
 
+candidate_page : List Text → Text
+candidate_page addresses = "<html><body>" ++ concatMap (\url ⇒
+  "<a href=\"" ++ url ++ "\"><h3>Music</h3></a>") addresses ++ "</body></html>"
+
+request_addresses : Text → List Text
+request_addresses wire = mapMaybe (\row ⇒ case forget (split (≟ '\t') row) of
+  [_, _, address] ⇒ Just address
+  _ ⇒ Nothing) (forget (split (≟ '\n') wire))
+
 main : IO ()
 main = do
+  let addresses = map (\name ⇒ "https://example.org/" ++ name)
+        ["one","two","three","four","five","six","seven","eight","nine"]
+  let page = candidate_page ("https://example.org/one" :: addresses)
+  let bytes : Integer = cast (length (unpack page))
+  let expanded = { claimed_bytes := bytes, reopened_bytes := bytes } dom_evidence
+  check "discovery keeps eight distinct source-ordered requests after the first three"
+    (case (convert_committed_browser_dom expanded page >>= google_candidate_request_wire) of
+      Right wire ⇒ request_addresses wire ≟ take 8 addresses
+      _ ⇒ False)
+  check "reader discovery accepts a retained destination with static text"
+    (admit_google_reader_target target_evidence destination_body ≟ Right target_evidence.resolved_url)
+  let script = "<html><body><script>document.write('Music')</script></body></html>"
+  let script_bytes : Integer = cast (length (unpack script))
+  let script_evidence = { claimed_bytes := script_bytes, reopened_bytes := script_bytes } target_evidence
+  check "an otherwise admitted script-only destination does not occupy a new result slot"
+    (case verify_committed_html_representation script_evidence script of
+      Right _ ⇒ case admit_google_reader_target script_evidence script of
+        Left _ ⇒ True
+        _ ⇒ False
+      _ ⇒ False)
   check "uncommitted DOM readiness has no result admission"
     (google_snapshot_candidate_count query resolved html ≟ 1)
   check "rendered source refuses an HTTP source key"

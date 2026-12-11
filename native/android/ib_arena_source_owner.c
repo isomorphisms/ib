@@ -370,10 +370,13 @@ static void *write_source(void *argument) {
         if (count <= 0) break;
         sent += (size_t)count;
     }
-    close(writer->writer_fd);
+    int completed_fd = writer->writer_fd;
     free(writer->bytes);
     free(writer);
+    /* A reader that observes EOF can request the next retained range now.
+     * Release this transfer's slot before publishing that completion. */
     atomic_fetch_sub(&source_writers, 1U);
+    close(completed_fd);
     return NULL;
 }
 

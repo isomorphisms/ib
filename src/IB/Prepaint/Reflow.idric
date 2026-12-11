@@ -37,6 +37,7 @@ record HtmlPrepaintLayout where
   source_result : HtmlPrepaintResult
   revision_layout : PrepaintLayout
 
+export
 block_text : InformationBlock → Maybe Text
 block_text (Heading _ text) = Just text
 block_text (TextBlock text) = Just text

@@ -430,6 +430,13 @@ reader_google_target_admitted observations carrier =
       Left _ ⇒ 0
       Right _ ⇒ 1
 
+%export "dex:reader_google_target_readable"
+reader_google_target_readable : Text → Text → Int32
+reader_google_target_readable observations carrier =
+  case (read_committed_evidence observations >>= (\evidence ⇒ admit_google_reader_target evidence carrier)) of
+    Left _ ⇒ 0
+    Right _ ⇒ 1
+
 target_reference : Text → Either Text (Number, Text)
 target_reference fields = case forget (split (≟ '\t') fields) of
   [number, href] ⇒
@@ -608,6 +615,19 @@ navigate_to activity text = do
 reader_follow_link : ActivityReference → Text → IO ()
 reader_follow_link = navigate_to
 
+search_from_sources : ActivityReference → Text → IO ()
+search_from_sources activity address = do
+  capability ← primIO current_acquisition_capability
+  if capability ≟ 3 then navigate_to activity address
+    else do
+      intent ← primIO (incoming_intent activity)
+      consume_initial_request activity intent
+      panel ← primIO (find_reader_view activity sources_panel)
+      primIO (set_reader_view_visibility panel 0)
+      write_view_text activity reader_status (if capability ≟ 2
+        then "Tap Authorize Shizuku, allow IB, then tap Search Google to retry."
+        else capability_message capability ++ " Tap Search Google to retry.")
+
 move_history : ActivityReference → Bool → IO ()
 move_history activity backward = do
   intent ← primIO (incoming_intent activity)
@@ -638,7 +658,7 @@ process_fresh_reader_request activity intent = do
         Left reason ⇒ reader_acquisition_failed activity reason
         Right address ⇒ do
           write_view_text activity reader_input address
-          navigate_to activity address
+          search_from_sources activity address
     else do
       raw_text ← primIO (incoming_text intent "android.intent.extra.TEXT")
       empty ← primIO (raw_text_is_empty raw_text)
@@ -743,10 +763,10 @@ receive_reader_action activity clicked = do
       else if identity ≟ search_button
         then do
           text ← read_view_text activity reader_input
-          requested ← checked_query_address text
+          requested ← checked_query_address (search_form_terms text)
           case requested of
             Left reason ⇒ reader_acquisition_failed activity reason
-            Right address ⇒ navigate_to activity address
+            Right address ⇒ search_from_sources activity address
         else if identity ≟ permission_button
           then do
             _ ← primIO request_acquisition_permission
