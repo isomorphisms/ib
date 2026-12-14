@@ -23,6 +23,8 @@ static const char *policy, *path;
 static char arena_path[4096];
 static int root;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t service = PTHREAD_MUTEX_INITIALIZER;
+static pthread_barrier_t queued;
 static pthread_barrier_t gate;
 static ib_ingress_arena publisher;
 static unsigned serial;
@@ -98,6 +100,11 @@ static void rendezvous(void) {
     assert(result == 0 || result == PTHREAD_BARRIER_SERIAL_THREAD);
 }
 
+static void service_busy(void) {
+    int result = pthread_barrier_wait(&queued);
+    assert(result == 0 || result == PTHREAD_BARRIER_SERIAL_THREAD);
+}
+
 static ib_reader_checkpoint checkpoint(void) {
     ib_reader_checkpoint work;
     assert(ib_reader_checkpoint_read(root, &work) == 0);
@@ -127,6 +134,7 @@ static void dispatch(void *context, const ib_reader_checkpoint *work) {
     assert(ib_ingress_init(&session, publish_locked, &publisher) == 0);
     session.publication_lock = &lock;
     assert(ib_ingress_arm(&session, work->result, work->generation, work->url, 2000) == 0);
+    assert(ib_ingress_claim_worker(&service, &session.cancelled, service_busy) == 0);
     int fd = -1;
     assert(ib_ingress_begin(&session, 2000, work->result, work->generation, &fd) == 0);
     if (f->interruption == DIE_BEFORE_RESPONSE) raise(SIGKILL);
@@ -156,6 +164,7 @@ static void dispatch(void *context, const ib_reader_checkpoint *work) {
     ib_ingress_revoke(&session);
     assert(ib_ingress_finish(&session, 2000, work->result, work->generation, 0) != 0);
     ib_ingress_dispose(&session);
+    assert(pthread_mutex_unlock(&service) == 0);
 }
 
 static void *run(void *context) {
@@ -302,8 +311,13 @@ static void cancel_and_retry(void) {
     pthread_mutex_unlock(&lock);
     flight retry = plan(4); /* still held, before the old call returns */
     offline();
-    run(&retry);
+    pthread_t replacement;
+    assert(pthread_create(&replacement, NULL, run, &retry) == 0);
+    service_busy(); /* New attempt is durable, the cancelled RPC still owns the slot. */
+    ib_reader_checkpoint admitted = checkpoint();
+    assert(!strcmp(admitted.task, retry.work.task) && admitted.attempts == 1);
     release(thread);
+    assert(pthread_join(replacement, NULL) == 0);
     assert(old.outcome == IB_WORK_STALE && old.requests == 1);
     assert(ib_reader_set_phase(root, &old.work, "committed") == -1);
     assert(!ib_reader_may_present(11, 11, 3, 4));
@@ -392,6 +406,7 @@ int main(int argc, char **argv) {
     assert(appendfat_arena_create(arena_path, 4194304U) == 0);
     assert(ib_ingress_arena_init(&publisher, path) == 0);
     assert(pthread_barrier_init(&gate, NULL, 2) == 0);
+    assert(pthread_barrier_init(&queued, NULL, 2) == 0);
     flight first = plan(1);
     run(&first);
     acknowledge(&first, 1, 1);
@@ -414,6 +429,7 @@ int main(int argc, char **argv) {
     assert(exhausted.outcome == IB_WORK_MANUAL && exhausted.requests == 2);
     offline();
     puts("PASS worker loss permits one bounded retry, exhausted task remains manual across reopen");
+    assert(pthread_barrier_destroy(&queued) == 0);
     assert(pthread_barrier_destroy(&gate) == 0 && close(root) == 0);
     puts("PASS host investigation driver, Idric worker policy, canonical Arena v2, PFD bytes and history");
     puts("NOT_RUN Android Activity, Shizuku, Binder, network ICU and physical devices");

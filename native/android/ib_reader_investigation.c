@@ -68,6 +68,8 @@ static int pause_read(int root, ib_reader_checkpoint *work, int waiting) {
     return waiting ? IB_WORK_WAIT : IB_WORK_MANUAL;
 }
 
+enum { OBSERVE_AUTHORITY = 4, DISPATCH_ATTEMPT = 5 };
+
 static int advance(const ib_reader_driver *driver, ib_reader_checkpoint *work, int authority) {
     ib_reader_checkpoint current;
     int root = driver->root;
@@ -84,7 +86,7 @@ static int advance(const ib_reader_driver *driver, ib_reader_checkpoint *work, i
      * create a second source identity to get around its permanent claim. */
     if (receipt != 0 || !strcmp(work->phase, "committed") ||
         presence(root, "locks", work->result, 1) != 0) return pause_read(root, work, 0);
-    if (authority < 0) return 4; /* need a fresh, unlocked provider observation */
+    if (authority < 0) return OBSERVE_AUTHORITY;
     int next = driver->next(driver->context, work, authority);
     if (next <= 0) return pause_read(root, work, next == 0);
     if (!authority || (uint32_t)next != work->attempts + 1U ||
@@ -95,7 +97,7 @@ static int advance(const ib_reader_driver *driver, ib_reader_checkpoint *work, i
     current.attempts = (uint32_t)next;
     if (ib_reader_checkpoint_write(root, &current)) return IB_WORK_ERROR;
     *work = current;
-    return 5; /* dispatch the persisted attempt */
+    return DISPATCH_ATTEMPT;
 }
 
 int ib_reader_run(const ib_reader_driver *driver, ib_reader_checkpoint *work) {
@@ -104,8 +106,8 @@ int ib_reader_run(const ib_reader_driver *driver, ib_reader_checkpoint *work) {
         pthread_mutex_lock(driver->lock);
         int step = advance(driver, work, authorized);
         pthread_mutex_unlock(driver->lock);
-        if (step == 4) authorized = driver->authorized(driver->context) == 1;
-        else if (step == 5) {
+        if (step == OBSERVE_AUTHORITY) authorized = driver->authorized(driver->context) == 1;
+        else if (step == DISPATCH_ATTEMPT) {
             driver->dispatch(driver->context, work);
             /* The callback returns only after permanently revoking its
              * ingress. Reconcile even when the reply was lost. */

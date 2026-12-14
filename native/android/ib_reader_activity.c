@@ -52,7 +52,7 @@ typedef struct {
     uint64_t epoch;
     int retained, result;
     ib_reader_checkpoint work;
-    int outcome;
+    int outcome, recovering;
     char id[IB_READER_REQUEST_ID_CAP + 1U], url[2049];
     ib_reader_index index;
     ib_reader_source source;
@@ -102,6 +102,13 @@ static void attachment_changed(JNIEnv *e);
 
 static int root_fd(void) {
     return open(application.root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+}
+
+/* One stable derivative key for an investigation's browser snapshot. The
+ * immutable HTTP parent keeps its own result identity. */
+static void dom_identity(const ib_reader_checkpoint *work, char out[65]) {
+    ib_reader_sha256_hex((const unsigned char *)work->task, 48, out);
+    out[48] = 0;
 }
 
 static jmethodID method(JNIEnv *e, const char *type, const char *name, const char *signature) {
@@ -446,6 +453,7 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
         random_identity(job->work.task) == 0;
     if (saved) {
         job->work = *saved;
+        job->recovering = 1;
         strcpy(job->url, saved->url);
         strcpy(job->id, saved->result);
         job->source_generation = saved->generation;
@@ -507,8 +515,11 @@ static int recover_read(JNIEnv *e, int restore) {
         /* Crash between publishing IBH and updating IBWORK1. The selected
          * occurrence must not be appended again. */
         ib_reader_index index;
+        char derivative[65];
+        dom_identity(&work, derivative);
         if (!ib_reader_index_read(root, 0, &index) && !index.previous &&
-            !strcmp(index.source_id, work.result) && index.source_generation == work.generation &&
+            (!strcmp(index.source_id, work.result) || !strcmp(index.source_id, derivative)) &&
+            index.source_generation == work.generation &&
             checked_retained_history(e, index.source_id, index.source_generation, index.journal))
             loaded = ib_reader_set_phase(root, &work, "presented");
     }
@@ -894,6 +905,22 @@ static int open_job_source(JNIEnv *e, reader_job *job) {
     return ok;
 }
 
+static int use_sealed_dom(reader_job *job) {
+    char derivative[65], name[80];
+    dom_identity(&job->work, derivative);
+    snprintf(name, sizeof(name), "%s.dom.tsv", derivative);
+    int root = root_fd();
+    int receipts = root >= 0 ? openat(root, "receipts", O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW) : -1;
+    if (root >= 0) close(root);
+    if (receipts < 0) return -1;
+    struct stat info;
+    int status = fstatat(receipts, name, &info, AT_SYMLINK_NOFOLLOW);
+    int selected = status == 0 ? 1 : errno == ENOENT ? 0 : -1;
+    close(receipts);
+    if (selected == 1) strcpy(job->id, derivative);
+    return selected;
+}
+
 /* The main Looper outlives Activity replacement. A gap between owners must
  * never drop the completion or clear a newer owner's recovery request. */
 static int post_main(JNIEnv *e, jobject runnable) {
@@ -960,9 +987,15 @@ Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
         job->outcome = run_investigation(e, job);
         acquired = job->outcome == IB_WORK_READY;
     }
-    job->result = acquired && open_job_source(e, job) ? 0 : -1;
-    if (!job->retained && job->result == 0 &&
-        (job->is_dom || strcmp(job->observations.requested_url, job->work.url))) job->result = -1;
+    int derivative = acquired && job->recovering ? use_sealed_dom(job) : 0;
+    job->result = acquired && derivative >= 0 && open_job_source(e, job) ? 0 : -1;
+    if (!job->retained && job->result == 0) {
+        if (derivative != job->is_dom || (job->is_dom ?
+                strcmp(job->dom.requested_url, job->work.url) ||
+                strcmp(job->dom.parent_id, job->work.result) ||
+                job->dom.parent_generation != job->work.generation :
+                strcmp(job->observations.requested_url, job->work.url))) job->result = -1;
+    }
     if (job->retained == 1 && job->result != 0 && !job->index.previous && last_source(job, 1) == 0 &&
         checked_retained_history(e, job->id, job->source_generation, job->index.journal) && open_job_source(e, job))
         job->result = 0;
@@ -974,6 +1007,20 @@ Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
         jstring body = fields ? http_source_body(e, &job->observations, &job->source) : NULL;
         job->needs_browser = body && !(*e)->ExceptionCheck(e) ?
             (*e)->CallStaticIntMethod(e, application.generated, application.browser_needed, fields, body) : 0;
+        if (job->needs_browser == 1 && !(*e)->ExceptionCheck(e)) {
+            reader_execution execution = {e, job};
+            if (!observe_authority(&execution)) {
+                /* An HTTP receipt is not authority to start live browser
+                 * discovery after an offline restart. Keep its parent. */
+                pthread_mutex_lock(&application.mutex);
+                int root = root_fd();
+                job->outcome = current_work_locked(job) && root >= 0 &&
+                    !ib_reader_set_phase(root, &job->work, "waiting") ? IB_WORK_WAIT : IB_WORK_ERROR;
+                if (root >= 0) close(root);
+                pthread_mutex_unlock(&application.mutex);
+                job->result = -1;
+            }
+        }
     }
     if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); job->result = -1; }
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "committed source acquired=%d result=%d bytes=%zu navigation=%u source_generation=%u rendered_dom=%d",
@@ -1104,7 +1151,8 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
             if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
             if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
         }
-    } else if (current && activity && !job->retained && job->outcome == IB_WORK_WAIT) {
+    } else if (current && activity && !job->retained &&
+               (job->outcome == IB_WORK_WAIT || (job->recovering && job->outcome == IB_WORK_MANUAL))) {
         /* Restore the previous source without losing the pending task. */
         pthread_mutex_lock(&application.mutex);
         application.restore_after_retirement = 1;
@@ -1118,7 +1166,11 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
         jstring reason = (*e)->NewStringUTF(e, message);
         if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
     }
+    /* Refused network documents are terminal. On a cold recovery the
+     * replacement still needs the earlier readable page beneath the notice. */
+    int fallback = current && job && job->recovering && !strcmp(job->work.phase, "refused");
     retire_job(e, job, 1);
+    if (fallback) (void)enqueue(e, NULL, 1, NULL, 0, NULL);
     if (anchor) AIBinder_decStrong(anchor);
     (*e)->PopLocalFrame(e, NULL);
 }
@@ -1642,8 +1694,8 @@ static void browser_snapshot_worker(JNIEnv *e, reader_job *job) {
         job->browser_committing = 1;
         pthread_mutex_unlock(&application.mutex);
         memcpy(job->dom.resolved_url, actual, sizeof(actual));
-        ok = random_identity(job->dom.request_id) == 0 &&
-            ib_browser_dom_append(&application.sources, job->navigation, &job->dom, bytes, count) == 0;
+        dom_identity(&job->work, job->dom.request_id);
+        ok = ib_browser_dom_append(&application.sources, job->navigation, &job->dom, bytes, count) == 0;
     }
     free(bytes);
     ib_dom_target_reference *references = NULL;
@@ -1674,10 +1726,10 @@ static void browser_snapshot_worker(JNIEnv *e, reader_job *job) {
         ok = job->dom.target_count > 0 && current_job_locked(job) && job->browser_pending &&
             now >= 0 && now < job->browser_deadline;
         if (ok) job->browser_pending = 0;
-        pthread_mutex_unlock(&application.mutex);
         /* Acquired bytes are already in this job through verified Arena PFDs.
          * Sealing checks the DOM, parent and target again before publication. */
         if (ok) ok = ib_browser_dom_seal(&application.sources, job->navigation, &job->dom) == 0;
+        pthread_mutex_unlock(&application.mutex);
     }
     free(references);
     if ((*e)->ExceptionCheck(e)) { log_reader_exception(e); ok = 0; }

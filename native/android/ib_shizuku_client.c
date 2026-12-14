@@ -3,6 +3,7 @@
 #include "ib_shizuku_client.h"
 #include "ib_binder_flags.h"
 #include "ib_shizuku_worker.h"
+#include "ib_shizuku_arena_ingress.h"
 #include <android/log.h>
 
 #include <errno.h>
@@ -917,8 +918,7 @@ int ib_shizuku_worker_acquire(JNIEnv *e, jobject context, jobject ingress,
     /* Queue only on the acquisition thread. Retiring the UI slot does not
      * mean the preceding user-service removal RPC has finished. */
     if (!e || !context || !ingress || !request_id || !generation || generation > INT64_MAX ||
-        !cancelled || pthread_mutex_lock(&worker_request_mutex) != 0) return -1;
-    if (atomic_load(cancelled)) { pthread_mutex_unlock(&worker_request_mutex); return -1; }
+        ib_ingress_claim_worker(&worker_request_mutex, cancelled, NULL) != 0) return -1;
     if ((*e)->PushLocalFrame(e, 128) != 0) { pthread_mutex_unlock(&worker_request_mutex); return -1; }
     uid_t uid = (uid_t)-1;
     uint64_t epoch = 0;

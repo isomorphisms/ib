@@ -18,6 +18,20 @@
 #define INGEST_POLL_SLICE_MS 250
 #define INGEST_BUFFER_CAP (IB_INGRESS_STREAM_MAX_BYTES + 1U)
 
+int ib_ingress_claim_worker(pthread_mutex_t *slot, const atomic_bool *cancelled,
+                             void (*queued)(void)) {
+    if (!slot || !cancelled || atomic_load(cancelled)) return -1;
+    int result = pthread_mutex_trylock(slot);
+    if (result == EBUSY) {
+        if (queued) queued();
+        result = pthread_mutex_lock(slot);
+    }
+    if (result != 0) return -1;
+    if (!atomic_load(cancelled)) return 0;
+    pthread_mutex_unlock(slot);
+    return -1;
+}
+
 static int64_t monotonic_milliseconds(void) {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
