@@ -55,7 +55,10 @@ static void send_cursor(int root, unsigned navigation, int expected) {
     snprintf(item.source_id, sizeof(item.source_id), "source-%u", navigation);
     item.source_generation = navigation;
     snprintf(item.journal, sizeof(item.journal), "IBH1\n0\nsource-%u\t%u\n", navigation, navigation);
-    assert(ib_reader_submit_cursor(root, &item, navigation, 31, notice) == expected);
+    char visit[] = "River song\tfixture.org\t  C     G7";
+    assert(ib_reader_submit_cursor(root, &item, navigation, 31, notice,
+        navigation == 2 || navigation == 10 ? visit : "") == expected);
+    memset(visit, 'x', sizeof(visit));
     memset(&item, 0, sizeof(item));
 }
 
@@ -85,7 +88,10 @@ int main(void) {
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&gate);
     ib_reader_wait_for_cursors();
-    assert(!ib_reader_queued_cursor(&seen) && notices == 8 && fsyncs == 30);
+    assert(!ib_reader_queued_cursor(&seen) && notices == 8 && fsyncs == 32);
+    ib_visit_page page;
+    assert(!ib_visit_find(root, "river", 0, &page) && page.count == 1);
+    assert(strstr(page.rows, "source-2\t2\tRiver song\tfixture.org\t  C     G7"));
     for (unsigned i = 0; i < 8; ++i) assert(ordered[i] == i + 1 && saved[i]);
     assert(ib_reader_index_read(root, 0, &seen) == 0 && seen.source_generation == 8);
     assert(ib_reader_index_read(root, 1, &seen) == 0 && seen.source_generation == 7);
@@ -102,6 +108,8 @@ int main(void) {
     assert(notices == 10 && saved[9] && ordered[9] == 11);
     assert(ib_reader_index_read(root, 1, &seen) == 0 && seen.source_generation == 8);
     assert(ib_reader_index_read(root, 0, &seen) == 0 && seen.source_generation == 11);
+    assert(!ib_visit_find(root, "", 0, &page) && page.count == 1);
+    assert(!unlinkat(root, "reader-visits", 0));
     assert(!unlinkat(root, "last-source", 0) && !unlinkat(root, "last-source.previous", 0));
     assert(!close(root) && !rmdir(directory));
     puts("PASS ordered retained navigation, blocked sync, overflow, fault and recovery");

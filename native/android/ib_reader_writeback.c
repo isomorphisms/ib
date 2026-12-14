@@ -2,6 +2,7 @@
 #include "ib_reader_writeback.h"
 #include <fcntl.h>
 #include <pthread.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -15,6 +16,7 @@ typedef struct {
     uint64_t epoch;
     int directory;
     ib_reader_written notice;
+    char visit[IB_VISIT_FIELDS + 1U];
 } cursor;
 
 static struct {
@@ -39,6 +41,8 @@ static void *write_cursors(void *unused) {
         pthread_mutex_unlock(&writes.lock);
         int64_t started = micros();
         int durable = ib_reader_index_publish(entry->directory, &entry->index) == 0;
+        if (durable && entry->visit[0])
+            durable = ib_visit_append(entry->directory, &entry->index, entry->visit) == 0;
         int64_t finished = micros();
         close(entry->directory);
         if (entry->notice) entry->notice(entry->navigation, entry->epoch,
@@ -53,8 +57,10 @@ static void *write_cursors(void *unused) {
 }
 
 int ib_reader_submit_cursor(int root, const ib_reader_index *index,
-                            uint32_t navigation, uint64_t epoch, ib_reader_written notice) {
-    if (root < 0 || !index || !navigation || !epoch) return -1;
+                            uint32_t navigation, uint64_t epoch, ib_reader_written notice,
+                            const char *new_visit) {
+    if (root < 0 || !index || !navigation || !epoch || !new_visit ||
+        strnlen(new_visit, IB_VISIT_FIELDS + 1U) > IB_VISIT_FIELDS) return -1;
     int directory = fcntl(root, F_DUPFD_CLOEXEC, 0);
     if (directory < 0) return -1;
     pthread_mutex_lock(&writes.lock);
@@ -71,7 +77,8 @@ int ib_reader_submit_cursor(int root, const ib_reader_index *index,
     }
     if (ok) {
         unsigned slot = (writes.head + writes.count) % CURSOR_SLOTS;
-        writes.items[slot] = (cursor){ *index, navigation, epoch, directory, notice };
+        writes.items[slot] = (cursor){ *index, navigation, epoch, directory, notice, {0} };
+        strcpy(writes.items[slot].visit, new_visit);
         ++writes.count;
     }
     pthread_mutex_unlock(&writes.lock);

@@ -426,26 +426,24 @@ Java_org_isomorphisms_ib_ReaderBridge_acknowledge(JNIEnv *e, jclass type, jstrin
         index.source_generation = job->source_generation;
         index.previous = job->index.previous;
         int root = root_fd();
-        /* A retained cursor is already checked against the admitted source.
-         * Submit immutable metadata only. IBWORK1 is not part of this write.
-         * New acquisition checkpoints still require synchronous ordering. */
-        ok = root >= 0 && (job->retained ?
-            ib_reader_submit_cursor(root, &index, job->navigation, job->epoch, cursor_written) :
-            ib_reader_index_publish(root, &index)) == 0;
-        if (ok && !job->retained)
-            ok = ib_reader_set_phase(root, &job->work, "presented") == 0;
+        char bytes[IB_VISIT_FIELDS + 1U] = {0};
+        ok = root >= 0;
         if (ok && (!job->retained || job->verified_visit) && fields && (*e)->GetStringLength(e, fields)) {
             size_t size ← 0;
             unsigned char *utf8 ← browser_utf8(e, fields, &size);
-            char bytes[IB_VISIT_FIELDS + 1U];
-            ok ← utf8 && size <= IB_VISIT_FIELDS;
-            if (ok) {
-                memcpy(bytes, utf8, size);
-                bytes[size] ← 0;
-                ok ← ib_visit_append(root, &index, bytes) == 0;
-            }
+            ok ← utf8 && size <= IB_VISIT_FIELDS && !memchr(utf8, 0, size);
+            if (ok) memcpy(bytes, utf8, size);
             free(utf8);
         }
+        /* A verified destination is both a retained read and a new visit.
+         * The same ordered writer owns its cursor and its optional visit.
+         * Back, Forward and reflow carry no new archive entry. */
+        if (ok && job->retained)
+            ok = ib_reader_submit_cursor(root, &index, job->navigation, job->epoch, cursor_written, bytes) == 0;
+        else if (ok)
+            ok = ib_reader_index_publish(root, &index) == 0 &&
+                 ib_reader_set_phase(root, &job->work, "presented") == 0 &&
+                 (!bytes[0] || ib_visit_append(root, &index, bytes) == 0);
         if (root >= 0) close(root);
     }
     pthread_mutex_unlock(&application.mutex);
@@ -2052,6 +2050,9 @@ Java_org_isomorphisms_ib_ReaderBridge_findVisits(JNIEnv *e, jclass ignored, jobj
 }
 
 static void scan_visits(JNIEnv *e, jobject job, const visit_access *access) {
+    /* The scan runs on its own worker. Include the just-opened destination
+     * even if the user tapped History before its queued write completed. */
+    ib_reader_wait_for_cursors();
     jstring text ← (*e)->GetObjectField(e, job, access->query);
     jstring cursor ← (*e)->GetObjectField(e, job, access->cursor);
     char number[16], query[513] ← {0};
