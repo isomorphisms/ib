@@ -46,6 +46,16 @@ rg -F 'Assertion' "$evidence/old-flags.txt" | rg -F 'ib_binder_synchronous(2)'
 "$evidence/index-test" > "$evidence/index.txt" 2>&1
 cat "$evidence/index.txt"
 rg -x -F 'PASS actual reader index durability faults and previous-head recovery' "$evidence/index.txt"
+"$compiler" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -pthread \
+  -I "$repository/native/android" "$repository/native/android/ib_reader_pfd.c" \
+  "$repository/native/android/ib_reader_index.c" "$repository/native/android/ib_reader_writeback.c" \
+  "$repository/tests/test_reader_writeback.c" -Wl,--wrap=fsync -o "$evidence/writeback-test"
+"$evidence/writeback-test" > "$evidence/writeback.txt"
+cat "$evidence/writeback.txt"
+rg -x -F 'PASS ordered retained navigation, blocked sync, overflow, fault and recovery' "$evidence/writeback.txt"
+sha256sum "$compiler" "$repository/native/android/ib_reader_writeback.c" \
+  "$repository/native/android/ib_reader_writeback.h" "$repository/tests/test_reader_writeback.c" \
+  "$evidence/writeback-test" > "$evidence/writeback.sha256"
 sed 's/if (memcmp(actual, bytes + prefix, 64)) return -1;/if (memcmp(actual, bytes + prefix, 64)) (void)0;/' \
   "$repository/native/android/ib_reader_index.c" > "$evidence/index-digest-mutant.c"
 if cmp -s "$repository/native/android/ib_reader_index.c" "$evidence/index-digest-mutant.c" {

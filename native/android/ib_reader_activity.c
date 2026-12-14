@@ -11,6 +11,7 @@
 #include "ib_google_discovery.h"
 #include "appendfat_arena.h"
 #include "ib_reader_index.h"
+#include "ib_reader_writeback.h"
 #include "ib_reader_investigation.h"
 #include "ib_reader_activity.h"
 #include "ib_longview.h"
@@ -49,6 +50,7 @@ typedef struct {
 
 typedef struct {
     atomic_uint references;
+    int64_t requested_us;
     uint32_t navigation, source_generation;
     uint64_t epoch;
     int retained, result;
@@ -77,6 +79,10 @@ static struct {
     jobject context;
     jweak activity;
     jclass generated, acquire_task, completion_task;
+    JavaVM *vm;
+    jclass authority_task;
+    uint32_t failed_write;
+    uint64_t failed_epoch;
     jmethodID ready_callback, error_callback, history_validator;
     jmethodID next_attempt, accept_receipt, work_status;
     jclass google_client, google_dom, google_poll;
@@ -100,6 +106,13 @@ static void browser_snapshot_worker(JNIEnv *e, reader_job *job);
 static jstring source_text(JNIEnv *e, const unsigned char *bytes, size_t count, int utf8);
 static int recover_read(JNIEnv *e, int restore);
 static void attachment_changed(JNIEnv *e);
+static void cursor_written(uint32_t navigation, uint64_t epoch, int durable, int64_t elapsed);
+
+static int64_t reader_micros(void) {
+    struct timespec now;
+    return !clock_gettime(CLOCK_MONOTONIC, &now) ?
+        (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000 : -1;
+}
 
 static int root_fd(void) {
     return open(application.root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
@@ -346,9 +359,12 @@ static int checked_retained_history(JNIEnv *e, const char *id, uint32_t generati
 /* The index stores opaque Idriç history references only; Arena owns source
  * identity, admission and all original bytes. */
 static int last_source(reader_job *job, unsigned first) {
-    int root = open(application.root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
-    int result = root >= 0 ? ib_reader_index_read(root, first, &job->index) : -1;
-    if (root >= 0) close(root);
+    int result = 0;
+    if (first || !ib_reader_queued_cursor(&job->index)) {
+        int root = root_fd();
+        result = root >= 0 ? ib_reader_index_read(root, first, &job->index) : -1;
+        if (root >= 0) close(root);
+    }
     if (result == 0) {
         strcpy(job->id, job->index.source_id);
         job->source_generation = job->index.source_generation;
@@ -376,6 +392,9 @@ JNIEXPORT jstring JNICALL
 Java_org_isomorphisms_ib_ReaderBridge_history(JNIEnv *e, jclass type) {
     (void)type;
     ib_reader_index index;
+    /* A checked view can navigate again before its cursor reaches storage.
+     * Never fall back to a stale disk cursor during that window. */
+    if (ib_reader_queued_cursor(&index)) return (*e)->NewStringUTF(e, index.journal);
     int root = open(application.root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
     int result = root >= 0 ? ib_reader_index_read(root, 0, &index) : -1;
     if (result == 0 && !checked_retained_history(e, index.source_id, index.source_generation, index.journal)) {
@@ -403,7 +422,12 @@ Java_org_isomorphisms_ib_ReaderBridge_acknowledge(JNIEnv *e, jclass type, jstrin
         index.source_generation = job->source_generation;
         index.previous = job->index.previous;
         int root = root_fd();
-        ok = root >= 0 && ib_reader_index_publish(root, &index) == 0;
+        /* A retained cursor is already checked against the admitted source.
+         * Submit immutable metadata only. IBWORK1 is not part of this write.
+         * New acquisition checkpoints still require synchronous ordering. */
+        ok = root >= 0 && (job->retained ?
+            ib_reader_submit_cursor(root, &index, job->navigation, job->epoch, cursor_written) :
+            ib_reader_index_publish(root, &index)) == 0;
         if (ok && !job->retained)
             ok = ib_reader_set_phase(root, &job->work, "presented") == 0;
         if (root >= 0) close(root);
@@ -444,6 +468,7 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
     reader_job *job = calloc(1, sizeof(*job));
     if (!job) return -1;
     atomic_init(&job->references, 1);
+    job->requested_us = reader_micros();
     ib_reader_source_init(&job->source);
     for (unsigned i = 0; i < IB_DOM_MAX_TARGETS; ++i) ib_reader_source_init(&job->targets[i].source);
     job->retained = retained;
@@ -644,8 +669,10 @@ Java_org_isomorphisms_ib_ReaderBridge_attach(JNIEnv *e, jclass type, jobject act
         jclass google_client = application.progress_callback ? (*e)->FindClass(e, "org/isomorphisms/ib/GoogleAcquisitionClient") : NULL;
         jclass google_dom = google_client ? (*e)->FindClass(e, "org/isomorphisms/ib/GoogleDomCallback") : NULL;
         jclass google_poll = google_dom ? (*e)->FindClass(e, "org/isomorphisms/ib/GooglePollTask") : NULL;
-        ok = ok && google_poll && !(*e)->ExceptionCheck(e);
+        jclass authority = google_poll ? (*e)->FindClass(e, "org/isomorphisms/ib/ReaderAuthorityTask") : NULL;
+        ok = ok && authority && !(*e)->ExceptionCheck(e) && !(*e)->GetJavaVM(e, &application.vm);
         if (ok) {
+            application.authority_task = (*e)->NewGlobalRef(e, authority);
             application.context = (*e)->NewGlobalRef(e, context);
             application.generated = (*e)->NewGlobalRef(e, generated);
             application.acquire_task = (*e)->NewGlobalRef(e, acquire);
@@ -653,7 +680,7 @@ Java_org_isomorphisms_ib_ReaderBridge_attach(JNIEnv *e, jclass type, jobject act
             application.google_client = (*e)->NewGlobalRef(e, google_client);
             application.google_dom = (*e)->NewGlobalRef(e, google_dom);
             application.google_poll = (*e)->NewGlobalRef(e, google_poll);
-            ok = application.context && application.generated && application.acquire_task && application.completion_task &&
+            ok = application.authority_task && application.context && application.generated && application.acquire_task && application.completion_task &&
                 application.google_client && application.google_dom && application.google_poll && !(*e)->ExceptionCheck(e);
         }
         if (ok) {
@@ -937,10 +964,32 @@ static int post_main(JNIEnv *e, jobject runnable) {
 }
 
 static void attachment_changed(JNIEnv *e) {
-    jclass type = (*e)->FindClass(e, "org/isomorphisms/ib/ReaderAuthorityTask");
+    jclass type = application.authority_task;
     jmethodID init = type ? (*e)->GetMethodID(e, type, "<init>", "()V") : NULL;
     if (init) (void)post_main(e, (*e)->NewObject(e, type, init));
     if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+}
+
+/* No JNI or activity handles are retained by the writer. Post an error via
+ * the existing main-Looper task only for the presentation that failed. */
+static void cursor_written(uint32_t navigation, uint64_t epoch, int durable, int64_t elapsed) {
+    __android_log_print(ANDROID_LOG_INFO, "IBReader",
+        "retained storage navigation=%u durable=%d storage_us=%" PRId64, navigation, durable, elapsed);
+    if (durable) return;
+    pthread_mutex_lock(&application.mutex);
+    int current = application.navigation == navigation && application.activity_epoch == epoch;
+    if (current) {
+        application.failed_write = navigation;
+        application.failed_epoch = epoch;
+    }
+    pthread_mutex_unlock(&application.mutex);
+    if (!current) return;
+    JNIEnv *e = NULL;
+    JavaVM *vm = application.vm;
+    if (vm && (*vm)->AttachCurrentThread(vm, &e, NULL) == JNI_OK) {
+        attachment_changed(e);
+        (*vm)->DetachCurrentThread(vm);
+    }
 }
 
 JNIEXPORT void JNICALL
@@ -950,8 +999,17 @@ Java_org_isomorphisms_ib_ReaderAuthorityTask_run(JNIEnv *e, jobject self) {
     int busy = application.active != NULL;
     if (busy && application.active->retained) application.refresh_after_retirement = 1;
     jobject activity = !busy && application.activity ? (*e)->NewLocalRef(e, application.activity) : NULL;
+    int failed = application.failed_write && application.failed_write == application.navigation &&
+        application.failed_epoch == application.activity_epoch;
+    application.failed_write = 0;
     pthread_mutex_unlock(&application.mutex);
-    if (activity && !ib_longview_surface_visible(e, activity)) (void)recover_read(e, 0);
+    if (activity && !ib_longview_surface_visible(e, activity)) {
+        if (failed) {
+            jstring reason = (*e)->NewStringUTF(e, "The displayed history position could not be saved.");
+            if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
+        }
+        (void)recover_read(e, 0);
+    }
 }
 
 static void post_job_completion(JNIEnv *e, reader_job *job) {
@@ -985,6 +1043,9 @@ Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
     int acquired = current && job->retained ?
         checked_retained_history(e, job->id, job->source_generation, job->index.journal) : 0;
     if (current && !job->retained) {
+        /* No later admission can publish a fresh index until older retained
+         * acknowledgements are complete. This is the worker, not the UI. */
+        ib_reader_wait_for_cursors();
         job->outcome = run_investigation(e, job);
         acquired = job->outcome == IB_WORK_READY;
     }
@@ -1140,11 +1201,16 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
         jstring id = body ? (*e)->NewStringUTF(e, job->id) : NULL;
         jstring journal = id ? (*e)->NewStringUTF(e, job->index.journal) : NULL;
         if (journal) {
+            int64_t callback_us = reader_micros();
             __android_log_print(ANDROID_LOG_INFO, "IBReader", "checked renderer callback begin navigation=%u source_generation=%u", job->navigation, job->source_generation);
             (*e)->CallStaticVoidMethod(e, application.generated,
                 job->is_dom ? application.dom_ready_callback : application.ready_callback,
                 activity, evidence, body, id, (jint)job->navigation, journal, (jint)job->retained);
             __android_log_print(ANDROID_LOG_INFO, "IBReader", "checked renderer callback returned exception=%d", (*e)->ExceptionCheck(e));
+            int64_t finished_us = reader_micros();
+            __android_log_print(ANDROID_LOG_INFO, "IBReader",
+                "reader timing navigation=%u retained=%d callback_us=%" PRId64 " request_to_return_us=%" PRId64,
+                job->navigation, job->retained, finished_us - callback_us, finished_us - job->requested_us);
         }
         if (!journal || (*e)->ExceptionCheck(e)) {
             log_reader_exception(e);
