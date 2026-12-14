@@ -897,9 +897,13 @@ Java_org_isomorphisms_ib_ShizukuWorkerConnection_onTransact(JNIEnv *e, jobject s
 }
 
 int ib_shizuku_worker_acquire(JNIEnv *e, jobject context, jobject ingress,
-    const char *request_id, uint64_t generation, uint64_t authorized_epoch) {
+    const char *request_id, uint64_t generation, uint64_t authorized_epoch,
+    const atomic_bool *cancelled) {
+    /* Queue only on the acquisition thread. Retiring the UI slot does not
+     * mean the preceding user-service removal RPC has finished. */
     if (!e || !context || !ingress || !request_id || !generation || generation > INT64_MAX ||
-        pthread_mutex_trylock(&worker_request_mutex) != 0) return -1;
+        !cancelled || pthread_mutex_lock(&worker_request_mutex) != 0) return -1;
+    if (atomic_load(cancelled)) { pthread_mutex_unlock(&worker_request_mutex); return -1; }
     if ((*e)->PushLocalFrame(e, 128) != 0) { pthread_mutex_unlock(&worker_request_mutex); return -1; }
     uid_t uid = (uid_t)-1;
     uint64_t epoch = 0;

@@ -387,6 +387,19 @@ document_refusal_message observations reason =
 reader_next_attempt : Text → Text → Text → Int32 → Int32 → Int32
 reader_next_attempt = reader_attempt
 
+%export "dex:reader_investigation_status"
+reader_investigation_status : ActivityReference → Int32 → IO ()
+reader_investigation_status activity state = do
+  view ← primIO (find_reader_view activity 2130903063)
+  let message = if state ≟ 3 then "Waiting for Shizuku. The unfinished read is saved."
+                else if state ≟ 4 then "Resuming the unfinished read…"
+                else if state ≟ 5 then "Read paused. Automatic retries stopped. Cancel to start another read."
+                else if state ≟ 6 then "Waiting for the cancelled request to finish closing…"
+                else if state ≟ 7 then "The saved read could not be verified."
+                else ""
+  write_view_text activity 2130903063 message
+  primIO (set_reader_view_visibility view (if message ≟ "" then 8 else 0))
+
 %export "dex:reader_accept_receipt"
 reader_accept_receipt : Text → Text → Text → Text → Text → Text → Int32 → Int32
 reader_accept_receipt = accept_reader_receipt
@@ -699,9 +712,7 @@ resume_reader activity = do
   refresh_acquisition_capability activity
   resumed ← primIO (resume_reader_host activity)
   if resumed ≟ 0 then pure ()
-    else if resumed ≟ 3 then write_view_text activity reader_status "Waiting for Shizuku. The unfinished read is saved."
-    else if resumed ≟ 4 then write_view_text activity reader_status "Resuming the unfinished read…"
-    else if resumed ≟ 5 then write_view_text activity reader_status "Read paused. Automatic retries stopped. Cancel to start another read."
+    else if resumed >= 3 then reader_investigation_status activity resumed
     else if resumed ≟ 1
       then write_view_text activity reader_status "Reopening the last committed readable document…"
       else if resumed ≟ 2
@@ -799,8 +810,10 @@ receive_reader_action activity clicked = do
               else if identity ≟ forward_button then move_history activity False
                 else if identity ≟ cancel_button then do
                   cancelled ← primIO (cancel_acquisition activity)
+                  if cancelled ≟ 1 then reader_investigation_status activity 0 else pure ()
                   write_view_text activity reader_status
                     (if cancelled ≟ 1 then "Search cancelled; the previous document is retained."
+                     else if cancelled < 0 then "Could not save cancellation. Check the pending read before continuing."
                      else "No acquisition is running.")
                   else pure ()
 

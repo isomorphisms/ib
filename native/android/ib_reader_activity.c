@@ -11,6 +11,7 @@
 #include "ib_google_discovery.h"
 #include "appendfat_arena.h"
 #include "ib_reader_index.h"
+#include "ib_reader_investigation.h"
 
 #include <android/binder_ibinder_jni.h>
 #include <android/binder_status.h>
@@ -49,6 +50,8 @@ typedef struct {
     uint32_t navigation, source_generation;
     uint64_t epoch;
     int retained, result;
+    ib_reader_checkpoint work;
+    int outcome;
     char id[IB_READER_REQUEST_ID_CAP + 1U], url[2049];
     ib_reader_index index;
     ib_reader_source source;
@@ -73,6 +76,7 @@ static struct {
     jweak activity;
     jclass generated, acquire_task, completion_task;
     jmethodID ready_callback, error_callback, history_validator;
+    jmethodID next_attempt, accept_receipt, work_status;
     jclass google_client, google_dom, google_poll;
     jmethodID dom_ready_callback, browser_needed, browser_allowed, snapshot_ready, candidate_wire, target_admitted, target_readable, progress_callback;
     jobject browser;
@@ -81,6 +85,7 @@ static struct {
     ib_ingress_capability *capability;
     uint64_t capability_epoch, activity_epoch;
     int restore_after_retirement;
+    unsigned transfers;
     ib_ingress_arena arena;
     ib_arena_source_owner sources;
 } application = { .mutex = PTHREAD_MUTEX_INITIALIZER };
@@ -90,6 +95,11 @@ static void browser_cancel_owner(JNIEnv *e, reader_job *job);
 static int browser_begin(JNIEnv *e, reader_job *job, jobject activity);
 static void browser_snapshot_worker(JNIEnv *e, reader_job *job);
 static jstring source_text(JNIEnv *e, const unsigned char *bytes, size_t count, int utf8);
+static int recover_read(JNIEnv *e, int restore);
+
+static int root_fd(void) {
+    return open(application.root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+}
 
 static jmethodID method(JNIEnv *e, const char *type, const char *name, const char *signature) {
     if ((*e)->ExceptionCheck(e)) return NULL;
@@ -113,7 +123,7 @@ static int ascii(JNIEnv *e, jstring text, char *out, size_t capacity) {
     return ok;
 }
 
-static int random_identity(char out[IB_READER_REQUEST_ID_CAP + 1U]) {
+static int random_identity(char *out) {
     unsigned char bytes[24];
     size_t used = 0;
     while (used < sizeof(bytes)) {
@@ -237,9 +247,29 @@ static void authority_revoked(void *owner, uint64_t through) {
 
 /* Called with application.mutex held. Provider authorization and Activity
  * ownership are separate generations; neither substitutes for the other. */
+static int current_work_locked(const reader_job *job) {
+    return job && !job->cancelled && application.active == job && application.navigation == job->navigation;
+}
+
 static int current_job_locked(const reader_job *job) {
-    return job && !job->cancelled && application.active == job && application.navigation == job->navigation &&
-        application.activity && job->epoch == application.activity_epoch;
+    return current_work_locked(job) && application.activity &&
+        ib_reader_may_present(job->epoch, application.activity_epoch, job->navigation, application.navigation);
+}
+
+int ib_reader_activity_current(JNIEnv *e, jobject activity) {
+    pthread_mutex_lock(&application.mutex);
+    int current = activity && application.activity && (*e)->IsSameObject(e, activity, application.activity);
+    pthread_mutex_unlock(&application.mutex);
+    return current;
+}
+
+static void work_status(JNIEnv *e, int status) {
+    pthread_mutex_lock(&application.mutex);
+    jobject activity = application.activity ? (*e)->NewLocalRef(e, application.activity) : NULL;
+    pthread_mutex_unlock(&application.mutex);
+    if (activity && !(*e)->ExceptionCheck(e))
+        (*e)->CallStaticVoidMethod(e, application.generated, application.work_status, activity, (jint)status);
+    if (activity) (*e)->DeleteLocalRef(e, activity);
 }
 
 static int bind_activity(JNIEnv *e, jobject activity) {
@@ -263,8 +293,8 @@ static int bind_activity(JNIEnv *e, jobject activity) {
     application.activity = weak;
     ++application.activity_epoch;
     application.restore_after_retirement = application.active != NULL;
-    if (application.capability)
-        ib_ingress_revoke(ib_ingress_capability_session(application.capability));
+    /* Retire the presentation only. The worker can still commit its
+     * immutable receipt without any attached Activity. */
     pthread_mutex_unlock(&application.mutex);
     if (previous) (*e)->DeleteWeakGlobalRef(e, previous);
     return 1;
@@ -361,25 +391,35 @@ Java_org_isomorphisms_ib_ReaderBridge_acknowledge(JNIEnv *e, jclass type, jstrin
         strcpy(index.source_id, job->id);
         index.source_generation = job->source_generation;
         index.previous = job->index.previous;
-        int root = open(application.root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+        int root = root_fd();
         ok = root >= 0 && ib_reader_index_publish(root, &index) == 0;
+        if (ok && !job->retained)
+            ok = ib_reader_set_phase(root, &job->work, "presented") == 0;
         if (root >= 0) close(root);
     }
     pthread_mutex_unlock(&application.mutex);
     return ok ? 0 : -1;
 }
 
-static int enqueue(JNIEnv *e, jstring url_text, int retained, jstring id, jint generation, jstring journal) {
+static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, jint generation,
+                        jstring journal, const ib_reader_checkpoint *saved) {
     reader_job *job = calloc(1, sizeof(*job));
     if (!job) return -1;
     atomic_init(&job->references, 1);
     ib_reader_source_init(&job->source);
     for (unsigned i = 0; i < IB_DOM_MAX_TARGETS; ++i) ib_reader_source_init(&job->targets[i].source);
     job->retained = retained;
-    int ok = retained == 1 ? last_source(job, 0) == 0 : retained == 2 ?
+    int ok = saved ? 1 : retained == 1 ? last_source(job, 0) == 0 : retained == 2 ?
         generation > 0 && ascii(e, id, job->id, sizeof(job->id)) &&
         journal_text(e, journal, job->index.journal) :
-        ascii(e, url_text, job->url, sizeof(job->url)) && random_identity(job->id) == 0;
+        ascii(e, url_text, job->url, sizeof(job->url)) && random_identity(job->id) == 0 &&
+        random_identity(job->work.task) == 0;
+    if (saved) {
+        job->work = *saved;
+        strcpy(job->url, saved->url);
+        strcpy(job->id, saved->result);
+        job->source_generation = saved->generation;
+    }
     if (retained == 2) job->source_generation = (uint32_t)generation;
     pthread_mutex_lock(&application.mutex);
     ok = ok && application.ready && application.activity && !application.active &&
@@ -387,19 +427,81 @@ static int enqueue(JNIEnv *e, jstring url_text, int retained, jstring id, jint g
     if (ok) {
         job->navigation = ++application.navigation;
         job->epoch = application.activity_epoch;
-        if (!retained) job->source_generation = job->navigation;
+        if (!retained && !saved) {
+            job->work.generation = job->source_generation = job->navigation;
+            strcpy(job->work.result, job->id);
+            strcpy(job->work.url, job->url);
+            strcpy(job->work.phase, "planned");
+            strcpy(job->work.attempt, "-");
+            int root = root_fd();
+            ok = root >= 0 && ib_reader_plan(root, &job->work) == 0;
+            if (root >= 0) close(root);
+        }
+    }
+    int queued = !retained && application.transfers != 0;
+    if (ok) {
         application.active = job;
         ib_arena_source_owner_want(&application.sources, job->navigation);
         ib_reader_source_want(&job->source, job->navigation);
     }
     pthread_mutex_unlock(&application.mutex);
-    if (ok && start_job(e, job) == 0) return 0;
+    if (ok && start_job(e, job) == 0) {
+        if (!retained) work_status(e, queued ? 6 : saved ? 4 : 0);
+        return 0;
+    }
     pthread_mutex_lock(&application.mutex);
     if (application.active == job) application.active = NULL;
     pthread_mutex_unlock(&application.mutex);
     job_release(job);
     if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
     return -1;
+}
+
+static int enqueue(JNIEnv *e, jstring url_text, int retained, jstring id, jint generation, jstring journal) {
+    return enqueue_read(e, url_text, retained, id, generation, journal, NULL);
+}
+
+/* Only the UI thread selects work. The reader may browse its verified local
+ * history even when the unfinished GET cannot acquire a fresh capability. */
+static int recover_read(JNIEnv *e, int restore) {
+    ib_reader_checkpoint work;
+    pthread_mutex_lock(&application.mutex);
+    if (application.active || !application.activity) {
+        int busy = application.active && !application.active->retained;
+        pthread_mutex_unlock(&application.mutex);
+        return busy ? 4 : 0;
+    }
+    int root = root_fd();
+    int loaded = ib_reader_checkpoint_read(root, &work);
+    if (!loaded && ib_reader_pending(&work)) {
+        /* Crash between publishing IBH and updating IBWORK1. The selected
+         * occurrence must not be appended again. */
+        ib_reader_index index;
+        if (!ib_reader_index_read(root, 0, &index) && !index.previous &&
+            !strcmp(index.source_id, work.result) && index.source_generation == work.generation &&
+            checked_retained_history(e, index.source_id, index.source_generation, index.journal))
+            loaded = ib_reader_set_phase(root, &work, "presented");
+    }
+    if (root >= 0) close(root);
+    pthread_mutex_unlock(&application.mutex);
+    int status = loaded < 0 ? 7 : 0;
+    if (!loaded && ib_reader_pending(&work)) {
+        if (!strcmp(work.phase, "manual")) status = 5;
+        else {
+            uid_t uid;
+            uint64_t epoch;
+            if (!strcmp(work.phase, "waiting") &&
+                (ib_shizuku_client_authorization(e, &uid, &epoch) != IB_SHIZUKU_AUTHORIZED || uid != 2000))
+                status = 3;
+            else return !enqueue_read(e, NULL, 0, NULL, 0, NULL, &work) ? 4 : 7;
+        }
+    }
+    if (restore) {
+        int restored = enqueue(e, NULL, 1, NULL, 0, NULL) == 0;
+        if (!status) return restored ? 1 : 2;
+    }
+    if (status) work_status(e, status);
+    return status;
 }
 
 /* One application-owned reference is retired exactly once, including stale
@@ -415,7 +517,7 @@ static void retire_job(JNIEnv *e, reader_job *job, int ui_thread) {
     }
     pthread_mutex_unlock(&application.mutex);
     if (owned) job_release(job);
-    if (restore && !(*e)->ExceptionCheck(e) && enqueue(e, NULL, 1, NULL, 0, NULL) != 0) {
+    if (restore && ui_thread && !(*e)->ExceptionCheck(e) && recover_read(e, 1) == 2) {
         __android_log_print(ANDROID_LOG_INFO, "IBReader", "Activity return has no committed source to restore");
         if (ui_thread) {
             pthread_mutex_lock(&application.mutex);
@@ -473,7 +575,13 @@ Java_org_isomorphisms_ib_ReaderBridge_attach(JNIEnv *e, jclass type, jobject act
         application.history_validator = application.error_callback ?
             (*e)->GetStaticMethodID(e, generated, "reader_retained_history_valid",
                 "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I") : NULL;
-        application.dom_ready_callback = application.history_validator ? (*e)->GetStaticMethodID(e, generated,
+        application.next_attempt = application.history_validator ? (*e)->GetStaticMethodID(e, generated,
+            "reader_next_attempt", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;II)I") : NULL;
+        application.accept_receipt = application.next_attempt ? (*e)->GetStaticMethodID(e, generated,
+            "reader_accept_receipt", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)I") : NULL;
+        application.work_status = application.accept_receipt ? (*e)->GetStaticMethodID(e, generated,
+            "reader_investigation_status", "(Landroid/app/Activity;I)V") : NULL;
+        application.dom_ready_callback = application.work_status ? (*e)->GetStaticMethodID(e, generated,
             "reader_dom_acquisition_ready", "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;I)V") : NULL;
         application.browser_needed = application.dom_ready_callback ? (*e)->GetStaticMethodID(e, generated,
             "reader_google_browser_needed", "(Ljava/lang/String;Ljava/lang/String;)I") : NULL;
@@ -527,21 +635,18 @@ Java_org_isomorphisms_ib_ReaderBridge_attach(JNIEnv *e, jclass type, jobject act
     return ok ? 0 : -1;
 }
 
-/* Framework onResume reclaims an existing Activity without registering another
- * layout listener or granting a provider capability. Only a changed owner
- * reopens committed state; returning from a permission dialog is a no-op. */
+/* Recheck authority even for the same Activity after a permission dialog.
+ * A new, unmeasured view gets its first projection from the layout callback. */
 JNIEXPORT jint JNICALL
 Java_org_isomorphisms_ib_ReaderBridge_resume(JNIEnv *e, jclass type, jobject activity) {
     (void)type;
     if (!activity || !application.ready || (*e)->ExceptionCheck(e)) return -1;
     int changed = bind_activity(e, activity);
-    int result = changed;
-    if (changed > 0) {
-        pthread_mutex_lock(&application.mutex);
-        int busy = application.active != NULL;
-        pthread_mutex_unlock(&application.mutex);
-        if (!busy && enqueue(e, NULL, 1, NULL, 0, NULL) != 0) result = 2;
-    }
+    jmethodID find = method(e, "android/app/Activity", "findViewById", "(I)Landroid/view/View;");
+    jobject body = find ? (*e)->CallObjectMethod(e, activity, find, BODY_VIEW) : NULL;
+    jmethodID width = method(e, "android/view/View", "getWidth", "()I");
+    int measured = body && width && (*e)->CallIntMethod(e, body, width) > 0;
+    int result = changed < 0 ? -1 : measured ? recover_read(e, changed > 0) : 0;
     if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); return -1; }
     return result;
 }
@@ -561,8 +666,6 @@ Java_org_isomorphisms_ib_ReaderBridge_detach(JNIEnv *e, jclass type, jobject act
         application.activity = NULL;
         if (application.activity_epoch < UINT64_MAX) ++application.activity_epoch;
         application.restore_after_retirement = 0;
-        if (application.capability)
-            ib_ingress_revoke(ib_ingress_capability_session(application.capability));
     }
     pthread_mutex_unlock(&application.mutex);
     if (previous) (*e)->DeleteWeakGlobalRef(e, previous);
@@ -578,7 +681,7 @@ Java_org_isomorphisms_ib_ReaderLayoutListener_onLayoutChange(JNIEnv *e, jobject 
     pthread_mutex_lock(&application.mutex);
     int current = activity && application.activity && (*e)->IsSameObject(e, activity, application.activity) && !application.active;
     pthread_mutex_unlock(&application.mutex);
-    if (current) (void)enqueue(e, NULL, 1, NULL, 0, NULL);
+    if (current) (void)recover_read(e, 1);
 }
 
 static int acquire_network_source(JNIEnv *e, reader_job *job, const char *id, const char *url) {
@@ -587,22 +690,83 @@ static int acquire_network_source(JNIEnv *e, reader_job *job, const char *id, co
     if (ib_shizuku_client_authorization(e, &uid, &epoch) != IB_SHIZUKU_AUTHORIZED || uid != 2000) return 0;
     ib_ingress_capability *capability = ib_ingress_capability_new(ib_ingress_arena_publish_frame, &application.arena);
     ib_shizuku_arena_ingress *session = ib_ingress_capability_session(capability);
-    int armed = session && ib_ingress_arm(session, id, job->navigation, url, uid) == 0;
+    if (session) session->publication_lock = &application.mutex;
+    int armed = session && ib_ingress_arm(session, id, job->source_generation, url, uid) == 0;
     jobject ingress = armed ? ib_shizuku_ingress_binder_new(e, capability) : NULL;
     int acquired = 0;
     if (ingress) {
         pthread_mutex_lock(&application.mutex);
-        int owned = current_job_locked(job);
-        if (owned) { application.capability = capability; application.capability_epoch = epoch; }
+        int owned = current_work_locked(job);
+        if (owned) {
+            application.capability = capability;
+            application.capability_epoch = epoch;
+            ++application.transfers;
+        }
         pthread_mutex_unlock(&application.mutex);
-        acquired = owned && ib_shizuku_worker_acquire(e, application.context, ingress, id, job->navigation, epoch) == 0;
+        acquired = owned && ib_shizuku_worker_acquire(e, application.context, ingress, id,
+            job->source_generation, epoch, &session->cancelled) == 0;
         pthread_mutex_lock(&application.mutex);
+        ib_ingress_revoke(session);
+        if (owned) --application.transfers;
         if (application.capability == capability) application.capability = NULL;
         pthread_mutex_unlock(&application.mutex);
     }
     if (session) ib_ingress_revoke(session);
     if (capability) ib_ingress_capability_release(capability);
     return acquired;
+}
+
+typedef struct { JNIEnv *env; reader_job *job; } reader_execution;
+
+static int observe_authority(void *opaque) {
+    reader_execution *execution = opaque;
+    uid_t uid;
+    uint64_t epoch;
+    return ib_shizuku_client_authorization(execution->env, &uid, &epoch) == IB_SHIZUKU_AUTHORIZED && uid == 2000;
+}
+
+static int checked_attempt(void *opaque, const ib_reader_checkpoint *work, int authority) {
+    JNIEnv *e = ((reader_execution *)opaque)->env;
+    if ((*e)->PushLocalFrame(e, 8) != 0) return -1;
+    jstring task_id = (*e)->NewStringUTF(e, work->task);
+    jstring result = task_id ? (*e)->NewStringUTF(e, work->result) : NULL;
+    jstring url = result ? (*e)->NewStringUTF(e, work->url) : NULL;
+    int next = url ? (*e)->CallStaticIntMethod(e, application.generated, application.next_attempt,
+        task_id, result, url, (jint)work->attempts, (jint)authority) : -1;
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); next = -1; }
+    (*e)->PopLocalFrame(e, NULL);
+    return next;
+}
+
+static int checked_receipt(void *opaque, const ib_reader_checkpoint *expected, const ib_reader_checkpoint *observed) {
+    JNIEnv *e = ((reader_execution *)opaque)->env;
+    if ((*e)->PushLocalFrame(e, 10) != 0) return 0;
+    const char *values[] = { expected->task, expected->result, expected->attempt,
+                             observed->task, observed->result, observed->attempt };
+    jstring fields[6] = {0};
+    for (unsigned i = 0; i < 6; ++i)
+        if (!(fields[i] = (*e)->NewStringUTF(e, values[i]))) break;
+    int accepted = fields[5] ? (*e)->CallStaticIntMethod(e, application.generated, application.accept_receipt,
+        fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], (jint)observed->attempts) : 0;
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); accepted = 0; }
+    (*e)->PopLocalFrame(e, NULL);
+    return accepted;
+}
+
+static void dispatch_read(void *opaque, const ib_reader_checkpoint *work) {
+    reader_execution *execution = opaque;
+    (void)acquire_network_source(execution->env, execution->job, work->result, work->url);
+}
+
+static int run_investigation(JNIEnv *e, reader_job *job) {
+    int root = root_fd();
+    if (root < 0) return IB_WORK_ERROR;
+    reader_execution execution = { e, job };
+    ib_reader_driver driver = { root, &application.mutex, &execution, observe_authority,
+        checked_attempt, checked_receipt, random_identity, dispatch_read };
+    int outcome = ib_reader_run(&driver, &job->work);
+    close(root);
+    return outcome;
 }
 
 static jstring http_source_fields(JNIEnv *e, const ib_reader_source_ticket *ticket,
@@ -716,12 +880,17 @@ Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
     }
     job->result = -1;
     pthread_mutex_lock(&application.mutex);
-    int current = current_job_locked(job);
+    int current = current_work_locked(job);
     pthread_mutex_unlock(&application.mutex);
     int acquired = current && job->retained ?
         checked_retained_history(e, job->id, job->source_generation, job->index.journal) : 0;
-    if (current && !job->retained) acquired = acquire_network_source(e, job, job->id, job->url);
+    if (current && !job->retained) {
+        job->outcome = run_investigation(e, job);
+        acquired = job->outcome == IB_WORK_READY;
+    }
     job->result = acquired && open_job_source(e, job) ? 0 : -1;
+    if (!job->retained && job->result == 0 &&
+        (job->is_dom || strcmp(job->observations.requested_url, job->work.url))) job->result = -1;
     if (job->retained == 1 && job->result != 0 && !job->index.previous && last_source(job, 1) == 0 &&
         checked_retained_history(e, job->id, job->source_generation, job->index.journal) && open_job_source(e, job))
         job->result = 0;
@@ -833,6 +1002,9 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
     pthread_mutex_unlock(&application.mutex);
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "source completion current=%d activity=%d result=%d bytes=%zu",
         current, activity != NULL, job ? job->result : -1, job ? job->source.byte_count : 0U);
+    if (current && activity && !job->retained)
+        work_status(e, job->outcome == IB_WORK_WAIT ? 3 : job->outcome == IB_WORK_MANUAL ? 5 :
+            job->outcome == IB_WORK_ERROR ? 7 : 0);
     if (current && activity && job->result == 0) {
         jstring evidence = job->is_dom ? dom_source_fields(e, job) :
             http_source_fields(e, &job->ticket, &job->observations, &job->source);
@@ -859,6 +1031,12 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
             if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
             if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
         }
+    } else if (current && activity && !job->retained &&
+               (job->outcome == IB_WORK_WAIT || job->outcome == IB_WORK_MANUAL)) {
+        /* Restore the previous source without losing the pending task. */
+        pthread_mutex_lock(&application.mutex);
+        application.restore_after_retirement = 1;
+        pthread_mutex_unlock(&application.mutex);
     } else if (current && activity) {
         const char *message = job->browser_started ?
             "Google acquisition did not produce verified public results. The previous document is retained." :
@@ -1443,13 +1621,28 @@ Java_org_isomorphisms_ib_ReaderBridge_cancel(JNIEnv *e, jclass type, jobject act
     (void)type;
     pthread_mutex_lock(&application.mutex);
     reader_job *job = application.active;
-    int owned = job && application.activity && (*e)->IsSameObject(e, activity, application.activity);
+    int current = application.activity && (*e)->IsSameObject(e, activity, application.activity);
+    int owned = current && job && !job->retained;
+    int cancelled = 0;
+    if (current) {
+        ib_reader_checkpoint saved;
+        int root = root_fd();
+        int read = ib_reader_checkpoint_read(root, &saved);
+        if (read < 0) cancelled = -1;
+        else if (!read && ib_reader_pending(&saved))
+            cancelled = ib_reader_set_phase(root, &saved, "cancelled") ? -1 : 1;
+        if (root >= 0) close(root);
+    }
+    if (owned) {
+        job->cancelled = 1;
+        if (application.capability) ib_ingress_revoke(ib_ingress_capability_session(application.capability));
+    }
     if (owned) job_retain(job);
     pthread_mutex_unlock(&application.mutex);
-    if (!owned) return 0;
+    if (!owned) return cancelled;
     browser_cancel_owner(e, job);
     job_release(job);
-    return 1;
+    return cancelled;
 }
 
 static reader_job *target_job(JNIEnv *e, jstring id, jint navigation, jint index) {
