@@ -243,6 +243,46 @@ int main(int argc, char **argv) {
     close(fd);
     preserved(&reader, request_id, 3);
 
+    /* An installed reader gets the digest and URL from the selected DOM
+     * projection. Here supply them independently of the Arena receipt. */
+    char expected_digest[65];
+    ib_reader_sha256_hex(expected_source, sizeof(expected_source), expected_digest);
+    const char *destination = "https://example.com/final";
+    assert(ib_arena_source_owner_open_verified(&owner, request_id, 1, 3, expected_digest,
+        destination, &retained_ticket, &observations, &fd) == 0);
+    assert(ib_reader_source_accept_fd(&reader, &retained_ticket, fd) == IB_READER_PFD_ACCEPTED);
+    close(fd);
+    assert(ib_arena_source_owner_open_verified(&owner, request_id, 2, 3, expected_digest,
+        destination, &retained_ticket, &observations, &fd) != 0 && fd == -1);
+    assert(ib_arena_source_owner_open_verified(&owner, request_id, 1, 3, expected_digest,
+        "https://example.com/other", &retained_ticket, &observations, &fd) != 0 && fd == -1);
+    /* Use a direct request here. A legacy redirect with no recorded chain
+     * would be refused by the raw decoder before it reached this test. */
+    memcpy(damaged, original, count + 1U);
+    char *start = strstr((char *)damaged, "https://example.com/start");
+    char *redirect = strstr((char *)damaged, "redirect_count\t1");
+    assert(start && redirect && strlen(destination) == strlen("https://example.com/start"));
+    memcpy(start, destination, strlen(destination));
+    redirect[strlen("redirect_count\t")] = '0';
+    char *decision = strstr((char *)damaged, "navigation_admitted\tYES\n");
+    assert(decision != NULL);
+    decision += strlen("navigation_admitted\t");
+    memcpy(decision, "NO", 2);
+    memmove(decision + 2, decision + 3, count - (size_t)(decision - (char *)damaged) - 3U);
+    overwrite(receipt, damaged, count - 1U);
+    assert(ib_arena_source_owner_open_decode_input(&owner, request_id, 1, 3,
+        &retained_ticket, &observations, &fd) == 0 && !observations.navigation_admitted);
+    assert(ib_reader_source_accept_fd(&reader, &retained_ticket, fd) == IB_READER_PFD_ACCEPTED);
+    close(fd);
+    assert(ib_arena_source_owner_open_verified(&owner, request_id, 1, 3, expected_digest,
+        destination, &retained_ticket, &observations, &fd) != 0 && fd == -1);
+    overwrite(receipt, original, count);
+    expected_digest[0] = expected_digest[0] == '0' ? '1' : '0';
+    assert(ib_arena_source_owner_open_verified(&owner, request_id, 1, 3, expected_digest,
+        destination, &retained_ticket, &observations, &fd) != 0 && fd == -1);
+    preserved(&reader, request_id, 3);
+    puts("PASS: retained destination readback requires the same generation, resolved URL and SHA-256");
+
     /* A newer navigation invalidates an in-flight retained read as before. */
     ib_arena_source_owner_want(&owner, 4);
     ib_reader_source_want(&reader, 4);

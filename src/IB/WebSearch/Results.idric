@@ -442,6 +442,54 @@ verify_google_destination source occurrence href response carrier = do
     else Right (BoundGoogleDestination source.evidence.source_key source.evidence.source_generation
       source.evidence.claimed_sha256 occurrence href candidate.acquisition_url retained)
 
+-- This value is private to the checked projection. Never interpret a URL,
+-- DOM attribute or copied text as a retained-source handle. A reflow or a
+-- restored DOM rebuilds this association from the same verified targets.
+verified_link_row : GoogleVerifiedDestination → Text
+verified_link_row binding =
+  let target = binding.retained_destination in
+  binding.search_source_key ++ "\t" ++ binding.search_source_generation ++ "\t" ++
+    target.source_key ++ "\t" ++ target.claimed_sha256 ++ "\t" ++ target.resolved_url ++ "\n"
+
+export
+verified_link_bindings : List GoogleVerifiedDestination → Text
+verified_link_bindings targets = "IBVL1\n" ++ concat (map verified_link_row targets)
+
+read_link_bindings : RetainedSource → Text → List Text → Either Text (List (RetainedSource, Text))
+read_link_bindings _ _ [] = Right []
+read_link_bindings parent address (line :: rest) = case forget (split (≟ '\t') line) of
+  [owner, generation, key, digest, resolved] ⇒ do
+    if owner /= ("arena-dom:" ++ retained_identity parent) || generation /= retained_generation parent
+      then Left "This result belongs to an earlier search." else Right ()
+    if not (starts "arena:" key) || length (unpack digest) /= 64 ||
+       not (all (\c ⇒ (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) (unpack digest))
+      then Left "The verified destination reference is damaged." else Right ()
+    target ← retained_source (pack (drop 6 (unpack key))) generation
+    if same_retained_source target parent then Left "A result cannot be its own destination." else Right ()
+    later ← read_link_bindings parent address rest
+    Right (if address ≟ resolved then (target, digest) :: later else later)
+  _ ⇒ Left "Malformed verified result association."
+
+export
+verified_link_target : BrowserHistory → Text → Text → Either Text (RetainedSource, Text)
+verified_link_target history bindings address = do
+  parent ← case history_current history of
+    Just source ⇒ Right source
+    Nothing ⇒ Left "The search is no longer selected."
+  request ← navigation_request address
+  if navigation_address request /= address || length (unpack bindings) > 8192
+    then Left "Invalid verified result address or binding size." else Right ()
+  case forget (split (≟ '\n') bindings) of
+    "IBVL1" :: lines ⇒ case reverse lines of
+      "" :: reversed ⇒ do
+        if length reversed > 3 then Left "Too many verified destinations." else Right ()
+        matches ← read_link_bindings parent address (reverse reversed)
+        case matches of
+          [found] ⇒ Right found
+          _ ⇒ Left "No unique retained source matches this result."
+      _ ⇒ Left "Incomplete verified result associations."
+    _ ⇒ Left "Unknown verified result associations."
+
 unique_with_destinations : List Text → List GoogleResult → List GoogleResult
 unique_with_destinations retained [] = []
 unique_with_destinations retained (first :: rest) =

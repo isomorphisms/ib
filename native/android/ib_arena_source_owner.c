@@ -467,7 +467,8 @@ static int open_source_snapshot(ib_arena_source_owner *owner,
                                        uint64_t navigation_generation,
                                        ib_reader_source_ticket *ticket,
                                        ib_arena_source_observations *observations,
-                                       int *read_fd, int decode_input, size_t max_bytes) {
+                                       int *read_fd, int decode_input, size_t max_bytes,
+                                       const char *verified_sha256, const char *verified_url) {
     if (observations) memset(observations, 0, sizeof(*observations));
     if (read_fd) *read_fd = -1;
     if (!owner || !read_fd || !safe_request_id(request_id) ||
@@ -493,6 +494,12 @@ static int open_source_snapshot(ib_arena_source_owner *owner,
     if (read_manifest(root, request_id, retained_source_generation,
                       &offset, &length, expected, observations, decode_input) != 0 || length > max_bytes)
         goto done;
+    /* A retained link cannot override a denied native UTF-8 response.
+     * Legacy octet inputs still need the separate checked decoder. */
+    if (verified_sha256 && (strcmp(expected, verified_sha256) ||
+        strcmp(observations->resolved_url, verified_url) ||
+        strcmp(observations->http_status, "200") ||
+        (!strcmp(observations->charset, "utf-8") && !observations->navigation_admitted))) goto done;
     bytes = malloc(length);
     if (!bytes || read_committed_bytes(root, offset, length, bytes) != 0)
         goto done;
@@ -564,7 +571,21 @@ int ib_arena_source_owner_open_observed(ib_arena_source_owner *owner,
                                        ib_arena_source_observations *observations,
                                        int *read_fd) {
     return open_source_snapshot(owner, request_id, retained_source_generation,
-        navigation_generation, ticket, observations, read_fd, 0, IB_READER_SOURCE_MAX_BYTES);
+        navigation_generation, ticket, observations, read_fd, 0, IB_READER_SOURCE_MAX_BYTES, NULL, NULL);
+}
+
+int ib_arena_source_owner_open_verified(ib_arena_source_owner *owner, const char *request_id,
+                                       uint64_t source_generation, uint64_t navigation_generation,
+                                       const char *expected_sha256, const char *expected_resolved_url,
+                                       ib_reader_source_ticket *ticket,
+                                       ib_arena_source_observations *observations, int *read_fd) {
+    if (!ticket || !observations || !expected_sha256 || !expected_resolved_url) {
+        if (read_fd) *read_fd = -1;
+        if (observations) memset(observations, 0, sizeof(*observations));
+        return -1;
+    }
+    return open_source_snapshot(owner, request_id, source_generation, navigation_generation,
+        ticket, observations, read_fd, 1, IB_READER_SOURCE_MAX_BYTES, expected_sha256, expected_resolved_url);
 }
 
 int ib_arena_source_owner_open_decode_input(ib_arena_source_owner *owner,
@@ -588,7 +609,7 @@ int ib_arena_source_owner_open_bounded_decode_input(ib_arena_source_owner *owner
                                        int *read_fd) {
     if (!observations) { if (read_fd) *read_fd = -1; return -1; }
     return open_source_snapshot(owner, request_id, retained_source_generation,
-        navigation_generation, ticket, observations, read_fd, 1, max_bytes);
+        navigation_generation, ticket, observations, read_fd, 1, max_bytes, NULL, NULL);
 }
 
 int ib_arena_source_owner_open_retained(ib_arena_source_owner *owner,

@@ -61,10 +61,8 @@ static int projection_texts(JNIEnv *e, jobject view, jstring *source, jstring *d
     return *source && *display && *coordinates && !(*e)->ExceptionCheck(e);
 }
 
-JNIEXPORT jint JNICALL
-Java_org_isomorphisms_ib_ReaderBridge_presentText(JNIEnv *e, jclass ignored, jobject activity,
-                                                 jstring displayed, jstring source, jstring coordinates) {
-    (void)ignored;
+static jint present_text(JNIEnv *e, jobject activity, jstring displayed, jstring source,
+                         jstring coordinates, jstring bindings) {
     if ((*e)->PushLocalFrame(e, 32) != 0) return -1;
     jobject view = reader_body(e, activity);
     jclass type = view ? (*e)->FindClass(e, "org/isomorphisms/ib/NativeTextProjection") : NULL;
@@ -73,8 +71,10 @@ Java_org_isomorphisms_ib_ReaderBridge_presentText(JNIEnv *e, jclass ignored, job
     jfieldID original = projection ? (*e)->GetFieldID(e, type, "sourceText", "Ljava/lang/String;") : NULL;
     jfieldID painted = original ? (*e)->GetFieldID(e, type, "displayText", "Ljava/lang/String;") : NULL;
     jfieldID mapping = painted ? (*e)->GetFieldID(e, type, "coordinatesText", "Ljava/lang/String;") : NULL;
-    jfieldID storage = mapping ? view_field(e, view, "projection", "Lorg/isomorphisms/ib/NativeTextProjection;") : NULL;
-    jclass span_type = storage ? (*e)->FindClass(e, "android/text/SpannableString") : NULL;
+    jfieldID links = mapping ? (*e)->GetFieldID(e, type, "verifiedLinks", "Ljava/lang/String;") : NULL;
+    jfieldID storage = links && bindings ? view_field(e, view, "projection", "Lorg/isomorphisms/ib/NativeTextProjection;") : NULL;
+    jfieldID gesture = storage ? view_field(e, view, "gestureStart", "Landroid/view/MotionEvent;") : NULL;
+    jclass span_type = gesture ? (*e)->FindClass(e, "android/text/SpannableString") : NULL;
     jmethodID span_constructor = span_type ? (*e)->GetMethodID(e, span_type, "<init>", "(Ljava/lang/CharSequence;)V") : NULL;
     jobject styled = span_constructor ? (*e)->NewObject(e, span_type, span_constructor, displayed) : NULL;
     jmethodID set = styled ? sdk_method(e, "android/widget/TextView", "setText", "(Ljava/lang/CharSequence;)V") : NULL;
@@ -83,9 +83,17 @@ Java_org_isomorphisms_ib_ReaderBridge_presentText(JNIEnv *e, jclass ignored, job
         (*e)->SetObjectField(e, projection, original, source);
         (*e)->SetObjectField(e, projection, painted, displayed);
         (*e)->SetObjectField(e, projection, mapping, coordinates);
+        (*e)->SetObjectField(e, projection, links, bindings);
+        /* A DOWN on the old projection cannot become an UP on a new link. */
+        jobject prior = (*e)->GetObjectField(e, view, gesture);
+        if (prior) {
+            (*e)->SetObjectField(e, view, gesture, NULL);
+            jmethodID recycle = sdk_method(e, "android/view/MotionEvent", "recycle", "()V");
+            if (recycle) (*e)->CallVoidMethod(e, prior, recycle);
+        }
         /* UI-thread invocation, after all source/projection preparation. The
          * previous projection remains intact if the SDK rejects setText. */
-        (*e)->CallVoidMethod(e, view, set, styled);
+        if (!(*e)->ExceptionCheck(e)) (*e)->CallVoidMethod(e, view, set, styled);
         ok = !(*e)->ExceptionCheck(e);
         if (ok) (*e)->SetObjectField(e, view, storage, projection);
         ok = ok && !(*e)->ExceptionCheck(e);
@@ -93,6 +101,22 @@ Java_org_isomorphisms_ib_ReaderBridge_presentText(JNIEnv *e, jclass ignored, job
     if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
     (*e)->PopLocalFrame(e, NULL);
     return ok ? 0 : -1;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_isomorphisms_ib_ReaderBridge_presentText(JNIEnv *e, jclass ignored, jobject activity,
+                                                 jstring displayed, jstring source, jstring coordinates) {
+    (void)ignored;
+    return present_text(e, activity, displayed, source, coordinates, (*e)->NewStringUTF(e, ""));
+}
+
+JNIEXPORT jint JNICALL
+Java_org_isomorphisms_ib_ReaderBridge_presentVerifiedText(JNIEnv *e, jclass ignored, jobject activity,
+                                                         jstring displayed, jstring source,
+                                                         jstring coordinates, jstring bindings) {
+    (void)ignored;
+    if (!bindings || !(*e)->GetStringLength(e, bindings)) return -1;
+    return present_text(e, activity, displayed, source, coordinates, bindings);
 }
 
 /* The listener binds the exact immutable projection, not a mutable screen
@@ -380,9 +404,13 @@ static int follow_tap(JNIEnv *e, jobject view, jobject event) {
     if (!url || (*e)->ExceptionCheck(e) || (*e)->GetStringLength(e, url) == 0) return 0;
     jobject activity = activity_context(e, view);
     if (!ib_reader_activity_current(e, activity)) return 0;
-    jmethodID follow = activity ? (*e)->GetStaticMethodID(e, generated, "reader_follow_link",
-        "(Landroid/app/Activity;Ljava/lang/String;)V") : NULL;
-    if (follow) (*e)->CallStaticVoidMethod(e, generated, follow, activity, url);
+    jfieldID field = view_field(e, view, "projection", "Lorg/isomorphisms/ib/NativeTextProjection;");
+    jobject projection = field ? (*e)->GetObjectField(e, view, field) : NULL;
+    jfieldID links = view_field(e, projection, "verifiedLinks", "Ljava/lang/String;");
+    jstring bindings = links ? (*e)->GetObjectField(e, projection, links) : NULL;
+    jmethodID follow = bindings ? (*e)->GetStaticMethodID(e, generated, "reader_follow_projected_link",
+        "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V") : NULL;
+    if (follow) (*e)->CallStaticVoidMethod(e, generated, follow, activity, url, bindings);
     return follow && !(*e)->ExceptionCheck(e);
 }
 

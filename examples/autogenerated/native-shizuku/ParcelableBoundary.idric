@@ -159,12 +159,16 @@ reader_bridge_plan = do
     , native "history" [] (ExistingValue TextValue)
     , native "openRetained" [ExistingValue TextValue, ExistingValue IntegerValue, ExistingValue TextValue]
         (ExistingValue IntegerValue)
+    , native "openVerified" [ExistingValue TextValue, ExistingValue IntegerValue,
+        ExistingValue TextValue, ExistingValue TextValue, ExistingValue TextValue] (ExistingValue IntegerValue)
     , native "acknowledge" [ExistingValue TextValue, ExistingValue IntegerValue, ExistingValue TextValue]
         (ExistingValue IntegerValue)
     , native "refused" [ExistingValue TextValue, ExistingValue IntegerValue] VoidValue
     , native "metrics" [object "Landroid/app/Activity;"] (object "Lorg/isomorphisms/ib/ReaderMetrics;")
     , native "presentText" [object "Landroid/app/Activity;", ExistingValue TextValue,
         ExistingValue TextValue, ExistingValue TextValue] (ExistingValue IntegerValue)
+    , native "presentVerifiedText" [object "Landroid/app/Activity;", ExistingValue TextValue,
+        ExistingValue TextValue, ExistingValue TextValue, ExistingValue TextValue] (ExistingValue IntegerValue)
     , native "scrollAnchor" [object "Landroid/app/Activity;", ExistingValue IntegerValue]
         (ExistingValue IntegerValue)
     , native "markText" [object "Landroid/app/Activity;", ExistingValue IntegerValue,
@@ -274,6 +278,7 @@ reader_projection_plan = do
     [ MkFieldPlan "sourceText" (ExistingValue TextValue) 2
     , MkFieldPlan "displayText" (ExistingValue TextValue) 2
     , MkFieldPlan "coordinatesText" (ExistingValue TextValue) 2
+    , MkFieldPlan "verifiedLinks" (ExistingValue TextValue) 2
     ] } base)
 
 reader_text_plan : Either Text FilePlan

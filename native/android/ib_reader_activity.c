@@ -55,6 +55,8 @@ typedef struct {
     uint32_t navigation, source_generation;
     uint64_t epoch;
     int retained, result;
+    int verified_visit;
+    char verified_sha256[65];
     ib_reader_checkpoint work;
     int outcome, recovering;
     char id[IB_READER_REQUEST_ID_CAP + 1U], url[2049];
@@ -465,7 +467,7 @@ Java_org_isomorphisms_ib_ReaderBridge_refused(JNIEnv *e, jclass type, jstring id
 }
 
 static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, jint generation,
-                        jstring journal, const ib_reader_checkpoint *saved) {
+                        jstring journal, const ib_reader_checkpoint *saved, jstring verified_digest) {
     reader_job *job = calloc(1, sizeof(*job));
     if (!job) return -1;
     atomic_init(&job->references, 1);
@@ -486,6 +488,12 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
         job->source_generation = saved->generation;
     }
     if (retained == 2) job->source_generation = (uint32_t)generation;
+    if (verified_digest) {
+        job->verified_visit = 1;
+        ok = ok && retained == 2 && !saved &&
+            ascii(e, verified_digest, job->verified_sha256, sizeof(job->verified_sha256)) &&
+            strlen(job->verified_sha256) == 64U && ascii(e, url_text, job->url, sizeof(job->url));
+    }
     pthread_mutex_lock(&application.mutex);
     ok = ok && application.ready && application.activity && !application.active &&
         application.navigation < INT32_MAX && application.activity_epoch < UINT64_MAX;
@@ -523,7 +531,7 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
 }
 
 static int enqueue(JNIEnv *e, jstring url_text, int retained, jstring id, jint generation, jstring journal) {
-    return enqueue_read(e, url_text, retained, id, generation, journal, NULL);
+    return enqueue_read(e, url_text, retained, id, generation, journal, NULL, NULL);
 }
 
 /* Only the UI thread selects work. The reader may browse its verified local
@@ -561,7 +569,7 @@ static int recover_read(JNIEnv *e, int restore) {
             if (!strcmp(work.phase, "waiting") &&
                 (ib_shizuku_client_authorization(e, &uid, &epoch) != IB_SHIZUKU_AUTHORIZED || uid != 2000))
                 status = 3;
-            else return !enqueue_read(e, NULL, 0, NULL, 0, NULL, &work) ? 4 : 7;
+            else return !enqueue_read(e, NULL, 0, NULL, 0, NULL, &work, NULL) ? 4 : 7;
         }
     }
     if (restore) {
@@ -614,6 +622,14 @@ JNIEXPORT jint JNICALL
 Java_org_isomorphisms_ib_ReaderBridge_openRetained(JNIEnv *e, jclass type, jstring id,
                                                   jint generation, jstring journal) {
     (void)type; return enqueue(e, NULL, 2, id, generation, journal);
+}
+
+JNIEXPORT jint JNICALL
+Java_org_isomorphisms_ib_ReaderBridge_openVerified(JNIEnv *e, jclass type, jstring id,
+                                                 jint generation, jstring journal,
+                                                 jstring digest, jstring resolved) {
+    (void)type;
+    return digest && resolved ? enqueue_read(e, resolved, 2, id, generation, journal, NULL, digest) : -1;
 }
 
 JNIEXPORT jint JNICALL
@@ -952,9 +968,13 @@ static int load_target_source(JNIEnv *e, reader_job *job, unsigned index, int di
 static int open_job_source(JNIEnv *e, reader_job *job) {
     job->is_dom = 0;
     int fd = -1;
-    int opened = ib_arena_source_owner_open_decode_input(&application.sources, job->id,
-        job->source_generation, job->navigation, &job->ticket, &job->observations, &fd);
-    if (opened != 0) {
+    int opened = job->verified_visit ?
+        ib_arena_source_owner_open_verified(&application.sources, job->id,
+            job->source_generation, job->navigation, job->verified_sha256, job->url,
+            &job->ticket, &job->observations, &fd) :
+        ib_arena_source_owner_open_decode_input(&application.sources, job->id,
+            job->source_generation, job->navigation, &job->ticket, &job->observations, &fd);
+    if (opened != 0 && !job->verified_visit) {
         opened = ib_browser_dom_open(&application.sources, job->id, job->source_generation,
             job->navigation, &job->dom, &job->ticket, &fd);
         if (opened == 0) job->is_dom = 1;

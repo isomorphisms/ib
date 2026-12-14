@@ -5,6 +5,7 @@ import Data.List1
 import Data.Maybe
 import IB.HtmlPrepaint
 import IB.Reader.Document
+import IB.Reader.Navigation
 import IB.WebSearch.Results
 import System
 
@@ -178,6 +179,47 @@ main = do
       case verify_google_destination source (source_occurrence source) href target_evidence destination_body of
         Left _ ⇒ check "source-bound public destination qualification" False
         Right target ⇒ do
+          let bindings = verified_link_bindings [target]
+          let address = target_evidence.resolved_url
+          let opened = do
+                parent ← retained_source "fixture" "7"
+                let history = history_arrive parent empty_history
+                loaded ← read_history (history_text history)
+                (selected, expected) ← verified_link_target loaded bindings address
+                let visits = history_arrive selected loaded
+                reopened ← read_history (history_text visits)
+                Right (selected, expected, reopened)
+          check "result tap selects the exact retained destination and digest after restart"
+            (case opened of
+              Right (selected, expected, _) ⇒ retained_identity selected ≟ "destination" &&
+                retained_generation selected ≟ "7" && expected ≟ digest
+              _ ⇒ False)
+          check "Back, result tap and Forward agree on the same retained revision"
+            (case opened of
+              Right (selected, _, visits) ⇒ case history_back visits of
+                Nothing ⇒ False
+                Just back ⇒ case (verified_link_target back bindings address,
+                                   history_forward back >>= history_current) of
+                  (Right (repeat_target, expected), Just forward) ⇒
+                    same_retained_source repeat_target selected && same_retained_source selected forward &&
+                    expected ≟ digest
+                  _ ⇒ False
+              _ ⇒ False)
+          let refused : BrowserHistory → Text → Text → Bool = \history, associations, url ⇒
+                case verified_link_target history associations url of
+                  Left _ ⇒ True
+                  Right _ ⇒ False
+          check "stale, missing, malformed or ambiguous verified targets refuse selection"
+            (case (opened, retained_source "fixture" "8") of
+              (Right (_, _, visits), Right stale) ⇒ case history_back visits of
+                Just back ⇒ refused visits bindings address &&
+                  refused (history_arrive stale empty_history) bindings address &&
+                  refused back bindings (address ++ "changed") &&
+                  refused back (verified_link_bindings []) address &&
+                  refused back (verified_link_bindings [target, target]) address &&
+                  refused back ("IBVL1\narena-dom:fixture\t7\tarena:destination\tbad\t" ++ address ++ "\n") address
+                Nothing ⇒ False
+              _ ⇒ False)
           check "verified browser-derived result retains both source identities"
             (case google_results_with_destinations source [target] of
               Right (Just search) ⇒ case search.results of
