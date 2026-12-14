@@ -12,6 +12,7 @@
 #include "appendfat_arena.h"
 #include "ib_reader_index.h"
 #include "ib_reader_investigation.h"
+#include "ib_longview.h"
 
 #include <android/binder_ibinder_jni.h>
 #include <android/binder_status.h>
@@ -681,7 +682,8 @@ Java_org_isomorphisms_ib_ReaderLayoutListener_onLayoutChange(JNIEnv *e, jobject 
     pthread_mutex_lock(&application.mutex);
     int current = activity && application.activity && (*e)->IsSameObject(e, activity, application.activity) && !application.active;
     pthread_mutex_unlock(&application.mutex);
-    if (current) (void)recover_read(e, 1);
+    if (current && !ib_longview_surface_visible(e, activity))
+        (void)recover_read(e, 1);
 }
 
 static int acquire_network_source(JNIEnv *e, reader_job *job, const char *id, const char *url) {
@@ -1000,6 +1002,7 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
     int current = current_job_locked(job);
     jobject activity = current && application.activity ? (*e)->NewLocalRef(e, application.activity) : NULL;
     pthread_mutex_unlock(&application.mutex);
+    if (current && ib_longview_surface_visible(e, activity)) current = 0;
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "source completion current=%d activity=%d result=%d bytes=%zu",
         current, activity != NULL, job ? job->result : -1, job ? job->source.byte_count : 0U);
     if (current && activity && !job->retained)
@@ -1153,7 +1156,8 @@ static void browser_cleanup(JNIEnv *e, reader_job *job) {
     jmethodID remove = method(e, "android/view/ViewGroup", "removeAllViews", "()V");
     if (panel && remove) (*e)->CallVoidMethod(e, panel, remove);
     browser_visibility(e, panel, 8);
-    browser_visibility(e, browser_view(e, activity, READER_SCROLL_VIEW), 0);
+    if (!ib_longview_surface_visible(e, activity))
+        browser_visibility(e, browser_view(e, activity, READER_SCROLL_VIEW), 0);
     jmethodID stop = method(e, "android/webkit/WebView", "stopLoading", "()V");
     if (browser && stop) (*e)->CallVoidMethod(e, browser, stop);
     jmethodID destroy = method(e, "android/webkit/WebView", "destroy", "()V");
@@ -1621,10 +1625,10 @@ Java_org_isomorphisms_ib_ReaderBridge_cancel(JNIEnv *e, jclass type, jobject act
     (void)type;
     pthread_mutex_lock(&application.mutex);
     reader_job *job = application.active;
-    int current = application.activity && (*e)->IsSameObject(e, activity, application.activity);
-    int owned = current && job && !job->retained;
+    int attached = application.activity && (*e)->IsSameObject(e, activity, application.activity);
+    int owned = attached && job && !job->retained;
     int cancelled = 0;
-    if (current) {
+    if (attached) {
         ib_reader_checkpoint saved;
         int root = root_fd();
         int read = ib_reader_checkpoint_read(root, &saved);

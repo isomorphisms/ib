@@ -42,6 +42,7 @@
             android:text="Sources" android:textSize="18sp" android:textColor="#F4F4F4" />
         <EditText android:id="@id/reader_input" android:layout_width="match_parent"
             android:layout_height="64dp" android:gravity="top" android:inputType="text"
+            android:saveEnabled="false" android:importantForAutofill="noExcludeDescendants"
             android:singleLine="true" android:hint="URL or search terms" android:textSize="16sp" android:textColor="#F4F4F4"
             android:textColorHint="#B4B4B4" android:padding="8dp" />
         <Button android:id="@id/read_button" android:layout_width="wrap_content"
@@ -53,7 +54,20 @@
         <Button android:id="@id/permission_button" android:layout_width="wrap_content"
             android:layout_height="48dp" android:text="Authorize Shizuku" android:onClick="onClick"
             android:textColor="#F4F4F4" />
+        <Button android:id="@id/protected_open_button" android:layout_width="wrap_content"
+            android:layout_height="48dp" android:text="Open protected page" android:onClick="onClick"
+            android:textColor="#F4F4F4" />
+        <Button android:id="@id/protected_resume_button" android:layout_width="wrap_content"
+            android:layout_height="48dp" android:text="Resume protected page" android:onClick="onClick"
+            android:textColor="#F4F4F4" />
     </LinearLayout>
+    <TextView android:id="@id/protected_status" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:textSize="14sp" android:textColor="#B4B4B4"
+        android:paddingHorizontal="16dp" android:paddingBottom="8dp" android:visibility="gone"
+        android:saveEnabled="false" />
+    <FrameLayout android:id="@id/protected_panel" android:layout_width="match_parent"
+        android:layout_height="0dp" android:layout_weight="1" android:visibility="gone"
+        android:saveEnabled="false" />
     <FrameLayout android:id="@id/google_acquisition_panel" android:layout_width="match_parent"
         android:layout_height="0dp" android:layout_weight="1" android:visibility="gone" />
     <ScrollView android:id="@id/workbench_scroll" android:layout_width="match_parent"

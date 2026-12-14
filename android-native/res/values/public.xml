@@ -21,4 +21,9 @@
     <public type="id" name="workbench_scroll" id="0x7f030010" />
     <public type="id" name="workbench_entries" id="0x7f030011" />
     <public type="id" name="investigation_status" id="0x7f030017" />
+    <public type="id" name="protected_open_button" id="0x7f030012" />
+    <public type="id" name="protected_resume_button" id="0x7f030013" />
+    <public type="id" name="protected_panel" id="0x7f030014" />
+    <public type="id" name="protected_status" id="0x7f030015" />
+    <public type="id" name="protected_webview" id="0x7f030016" />
 </resources>
