@@ -42,6 +42,9 @@ typedef enum {
 
 typedef struct {
     pthread_mutex_t mutex;
+    /* Optional process-lifetime fence. The reader holds this same lock
+     * when cancelling or invalidating an authorization epoch. */
+    pthread_mutex_t *publication_lock;
     atomic_uint_fast64_t wanted_navigation_generation;
     atomic_bool cancelled;
     uid_t permitted_bridge_uid;

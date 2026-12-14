@@ -1,0 +1,18 @@
+module Main
+
+import System
+import Data.Text
+import IB.Reader.Investigation
+
+-- The host drives the same two decisions as the Android managed exports.
+-- Only public fixture addresses and synthetic identities belong here.
+main : IO ()
+main = do
+  args ← getArgs
+  case args of
+    [_, "next", work, result, address, started, authority] ⇒
+      printLn (reader_attempt work result address (cast started) (cast authority))
+    [_, "accept", expected_work, expected_result, expected_attempt, work, result, attempt, started] ⇒
+      printLn (accept_reader_receipt expected_work expected_result expected_attempt
+                                     work result attempt (cast started))
+    _ ⇒ exitFailure

@@ -249,6 +249,7 @@ int ib_ingress_finish(ib_shizuku_arena_ingress *session,
         session->thread_started = 0;
     }
     int result = -1;
+    if (session->publication_lock) pthread_mutex_lock(session->publication_lock);
     if (producer_exit_status == 0 &&
         session->stream_complete && session->bytes &&
         session->byte_count != 0 &&
@@ -264,6 +265,7 @@ int ib_ingress_finish(ib_shizuku_arena_ingress *session,
                                   session->requested_url, session->bytes,
                                   session->byte_count, digest);
     }
+    if (session->publication_lock) pthread_mutex_unlock(session->publication_lock);
     free(session->bytes);
     session->bytes = NULL;
     session->byte_count = 0;
