@@ -17,6 +17,7 @@ static volatile sig_atomic_t running ← 1;
 static unsigned long usable_actions, verification_actions, value_attempts;
 static unsigned long value_deliveries, ambiguous_effects, page_requests;
 static unsigned long slow_assets, served_bytes;
+static unsigned long ambiguous_attempts;
 static unsigned long mainframe_503, subresource_page, subresource_404;
 
 static void stop_server(int ignored) { (void)ignored; running ← 0; }
@@ -84,6 +85,21 @@ static void delayed_response(int listener, int connection, const char *root,
     if (child < 0) { plain(connection, 500, "fixture fork failed\n"); return; }
     if (child != 0) return;
     close(listener);
+    const char *gate ← getenv("IB_ADMIN_ASSET_GATE");
+    if (!javascript && gate) {
+        puts("ASSET_HELD");
+        fflush(stdout);
+        for (unsigned i ← 0; access(gate, F_OK) != 0; ++i) {
+            if (i == 1200 || errno != ENOENT) {
+                puts("ASSET_TIMEOUT");
+                fflush(stdout);
+                _exit(1);
+            }
+            delay_ms(100);
+        }
+        puts("ASSET_RELEASED");
+        fflush(stdout);
+    }
     delay_ms(javascript ? 700 : 1600);
     if (javascript) {
         if (!fixture_file(connection, root, "ready.js", "application/javascript"))
@@ -149,6 +165,13 @@ static void handle(int listener, int connection, const char *root) {
     int get ← strcmp(method, "GET") == 0;
     int post ← strcmp(method, "POST") == 0;
     if (!get && !post) { plain(connection, 405, "method not allowed\n"); return; }
+    if (get && strcmp(path, "/submission-counts") == 0) {
+        char counts[128];
+        int used ← snprintf(counts, sizeof(counts), "%lu\t%lu\n", ambiguous_attempts, ambiguous_effects);
+        if (used > 0 && (size_t)used < sizeof(counts))
+            (void)response(connection, 200, "text/tab-separated-values", counts, (size_t)used, NULL);
+        return;
+    }
     if (get && strcmp(path, "/counts") == 0) {
         char counts[1024];
         int used ← snprintf(counts, sizeof counts,
@@ -244,6 +267,7 @@ static void handle(int listener, int connection, const char *root) {
         return;
     }
     if (post && strcmp(path, "/ambiguous") == 0) {
+        ++ambiguous_attempts;
         if (!fixture_verified(request)) { plain(connection, 403, "verification required\n"); return; }
         ambiguous_effects ← ambiguous_effects + 1;
         static const char incomplete[] ←

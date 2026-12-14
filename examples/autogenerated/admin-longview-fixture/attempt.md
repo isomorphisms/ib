@@ -62,6 +62,17 @@ usable action, one-time delivery, or ambiguous-operation count is changed.
 
 ## Invocation and evidence boundary
 
+The integrated observer continues the held ICU lane on its verified emulator
+before adbd relinquishes privileged readback. The optional server gate holds
+each slow response while the ordinary protected page submits its change.
+Host input is an empty evidence directory. Android adds the same candidate,
+existing public fixture data, the verified emulator and the selected task.
+Output requires a server-observed request and effect count of one, a
+truncated reply, a task-bound journal event, visible IB uncertainty after
+renderer and host death, and a read-only manual resume. The output is refused
+if the renderer cannot be attributed to this Activity or the server receives
+a second submission. This is synthetic verification only.
+
 From any directory, supply absolute paths:
 
 `grease verify-server.grease IB QUALIFIED_ICK NEW_EVIDENCE`
