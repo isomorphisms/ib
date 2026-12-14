@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include "material.h"
 #include "ib_reader_activity.h"
+#include "ib_reader_lookup.h"
+
+static ib_reader_lookup last_copy, last_tap;
 
 #define BODY_VIEW 2130903040
 #define ANDROID_COPY 16908321
@@ -48,7 +51,7 @@ static void report_refusal(JNIEnv *e, jobject view, const char *message) {
     if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
 }
 
-static int projection_texts(JNIEnv *e, jobject view, jstring *source, jstring *display, jstring *coordinates) {
+static jobject projection_texts(JNIEnv *e, jobject view, jstring *source, jstring *display, jstring *coordinates) {
     jfieldID field = view_field(e, view, "projection", "Lorg/isomorphisms/ib/NativeTextProjection;");
     jobject projection = field ? (*e)->GetObjectField(e, view, field) : NULL;
     jclass type = projection ? (*e)->GetObjectClass(e, projection) : NULL;
@@ -59,7 +62,7 @@ static int projection_texts(JNIEnv *e, jobject view, jstring *source, jstring *d
     *source = (*e)->GetObjectField(e, projection, original);
     *display = (*e)->GetObjectField(e, projection, painted);
     *coordinates = (*e)->GetObjectField(e, projection, mapping);
-    return *source && *display && *coordinates && !(*e)->ExceptionCheck(e);
+    return *source && *display && *coordinates && !(*e)->ExceptionCheck(e) ? projection : NULL;
 }
 
 static jint present_text(JNIEnv *e, jobject activity, jstring displayed, jstring source,
@@ -100,6 +103,8 @@ static jint present_text(JNIEnv *e, jobject activity, jstring displayed, jstring
             /* The old down-event cannot select a link on this projection.
              * Only a successful acknowledgement may bind a new origin. */
             ib_reader_clear_passage_owner();
+            ib_lookup_clear(e, &last_copy);
+            ib_lookup_clear(e, &last_tap);
             if (!(*e)->ExceptionCheck(e)) (*e)->SetObjectField(e, view, storage, projection);
         }
         ok = ok && !(*e)->ExceptionCheck(e);
@@ -284,6 +289,7 @@ Java_org_isomorphisms_ib_ReaderAnchorListener_onPreDraw(JNIEnv *e, jobject self)
             int positioned = bounded && !(*e)->ExceptionCheck(e) && position_fragment(e, view, point);
             if (!positioned || (*e)->ExceptionCheck(e))
                 report_refusal(e, view, "The source-linked fragment could not be positioned; its document is retained.");
+            else ib_reader_watch_commit(e, observer);
         }
     }
     if ((*e)->ExceptionCheck(e)) {
@@ -342,11 +348,17 @@ Java_org_isomorphisms_ib_NativeTextView_onTextContextMenuItem(JNIEnv *e, jobject
     jint first = start ? (*e)->CallIntMethod(e, self, start) : -1;
     jint after = finish ? (*e)->CallIntMethod(e, self, finish) : -1;
     if (first > after) { jint temporary = first; first = after; after = temporary; }
-    int ok = first >= 0 && after > first && projection_texts(e, self, &source, &display, &coordinates);
+    jobject projection = first >= 0 && after > first ?
+        projection_texts(e, self, &source, &display, &coordinates) : NULL;
+    int ok = projection != NULL;
     jclass generated = ok ? (*e)->FindClass(e, "Idric/Generated") : NULL;
     jmethodID copy = generated ? (*e)->GetStaticMethodID(e, generated, "copy_reader_selection",
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;II)Ljava/lang/String;") : NULL;
-    jstring copied = copy ? (*e)->CallStaticObjectMethod(e, generated, copy, source, display, coordinates, first, after) : NULL;
+    jstring copied = ib_lookup_checked(e, &last_copy, projection, source, display, coordinates, first, after, NULL);
+    if (!copied && copy && !(*e)->ExceptionCheck(e)) {
+        copied = (*e)->CallStaticObjectMethod(e, generated, copy, source, display, coordinates, first, after);
+        if (copied) ib_lookup_checked(e, &last_copy, projection, source, display, coordinates, first, after, copied);
+    }
     ok = copied && !(*e)->ExceptionCheck(e) && (*e)->GetStringLength(e, copied) > 0;
     jobject context = ok ? activity_context(e, self) : NULL;
     jmethodID service = context ? sdk_method(e, "android/content/Context", "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : NULL;
@@ -402,11 +414,16 @@ static int follow_tap(JNIEnv *e, jobject view, jobject event) {
     if (text_x < left || text_x >= right || (*e)->ExceptionCheck(e)) return 0;
     jint point = (*e)->CallIntMethod(e, view, offset_method, x, y);
     jstring source = NULL, display = NULL, coordinates = NULL;
-    if (!projection_texts(e, view, &source, &display, &coordinates)) return 0;
+    jobject projection = projection_texts(e, view, &source, &display, &coordinates);
+    if (!projection) return 0;
     jclass generated = (*e)->FindClass(e, "Idric/Generated");
     jmethodID link = generated ? (*e)->GetStaticMethodID(e, generated, "reader_link_departure",
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;") : NULL;
-    jstring hit = link ? (*e)->CallStaticObjectMethod(e, generated, link, source, display, coordinates, point) : NULL;
+    jstring hit = ib_lookup_checked(e, &last_tap, projection, source, display, coordinates, point, point, NULL);
+    if (!hit && link && !(*e)->ExceptionCheck(e)) {
+        hit = (*e)->CallStaticObjectMethod(e, generated, link, source, display, coordinates, point);
+        if (hit) ib_lookup_checked(e, &last_tap, projection, source, display, coordinates, point, point, hit);
+    }
     if (!hit || (*e)->ExceptionCheck(e) || (*e)->GetStringLength(e, hit) == 0) return 0;
     jobject activity = activity_context(e, view);
     if (!ib_reader_activity_current(e, activity)) return 0;
@@ -419,15 +436,17 @@ static int follow_tap(JNIEnv *e, jobject view, jobject event) {
         address && *address == '\t' && address[1] ? (*e)->NewStringUTF(e, address + 1) : NULL;
     (*e)->ReleaseStringUTFChars(e, hit, wire);
     if (!url || (*e)->ExceptionCheck(e)) return 0;
-    jfieldID field = view_field(e, view, "projection", "Lorg/isomorphisms/ib/NativeTextProjection;");
-    jobject projection = field ? (*e)->GetObjectField(e, view, field) : NULL;
     jfieldID links = view_field(e, projection, "verifiedLinks", "Ljava/lang/String;");
     jstring bindings = links ? (*e)->GetObjectField(e, projection, links) : NULL;
     jmethodID follow = bindings ? (*e)->GetStaticMethodID(e, generated, "reader_follow_projected_link",
         "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V") : NULL;
-    ib_reader_mark_departure((jint)original, (jint)block);
+    jmethodID time = sdk_method(e, "android/view/MotionEvent", "getEventTime", "()J");
+    jlong event_ms = time ? (*e)->CallLongMethod(e, event, time) : 0;
+    if ((*e)->ExceptionCheck(e)) return 0;
+    ib_reader_mark_departure((jint)original, (jint)block,
+        event_ms > 0 && event_ms < INT64_MAX / 1000 ? event_ms * 1000 : 0);
     if (follow) (*e)->CallStaticVoidMethod(e, generated, follow, activity, url, bindings);
-    ib_reader_mark_departure(-1, 0);
+    ib_reader_mark_departure(-1, 0, 0);
     return follow && !(*e)->ExceptionCheck(e);
 }
 

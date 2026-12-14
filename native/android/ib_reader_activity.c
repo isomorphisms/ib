@@ -51,7 +51,7 @@ typedef struct {
 
 typedef struct {
     atomic_uint references;
-    int64_t requested_us;
+    int64_t requested_us, event_us;
     int layout_mode;
     unsigned layout_passes;
     uint32_t navigation, source_generation;
@@ -105,6 +105,7 @@ static struct {
     int refresh_after_retirement;
     unsigned transfers;
     uint64_t presented_epoch;
+    int64_t event_us;
     ib_reader_passage presented;
     ib_ingress_arena arena;
     ib_arena_source_owner sources;
@@ -118,6 +119,7 @@ static jstring source_text(JNIEnv *e, const unsigned char *bytes, size_t count, 
 static unsigned char *browser_utf8(JNIEnv *e, jstring text, size_t *byte_count);
 static int recover_read(JNIEnv *e, int restore);
 static void attachment_changed(JNIEnv *e);
+static jmethodID method(JNIEnv *e, const char *type, const char *name, const char *signature);
 static void cursor_written(uint32_t navigation, uint64_t epoch, int durable, int64_t elapsed);
 
 static int64_t reader_micros(void) {
@@ -130,14 +132,61 @@ static int root_fd(void) {
     return open(application.root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
 }
 
+/* A frame observation holds neither Activity nor source. Only a verified
+ * pre-draw on the same projection can enlist the next hardware frame.
+ * The Runnable carries no acquisition anchor and cannot retire a job. */
+static struct {
+    jweak callback;
+    uint32_t navigation;
+    int64_t requested_us, event_us;
+} frame_trace;
+
+void ib_reader_watch_commit(JNIEnv *e, jobject observer) {
+    if (!observer || (*e)->ExceptionCheck(e)) return;
+    jclass type = application.completion_task;
+    if (!type) return;
+    jmethodID init = (*e)->GetMethodID(e, type, "<init>", "()V");
+    jobject task = init ? (*e)->NewObject(e, type, init) : NULL;
+    jmethodID watch = task ? method(e, "android/view/ViewTreeObserver", "registerFrameCommitCallback",
+        "(Ljava/lang/Runnable;)V") : NULL;
+    pthread_mutex_lock(&application.mutex);
+    int pending = watch && frame_trace.navigation && !frame_trace.callback;
+    if (pending) frame_trace.callback = (*e)->NewWeakGlobalRef(e, task);
+    int ready = pending && frame_trace.callback;
+    pthread_mutex_unlock(&application.mutex);
+    if (ready) (*e)->CallVoidMethod(e, observer, watch, task);
+    if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+}
+
+static void observe_commit(JNIEnv *e, jobject self) {
+    int64_t now = reader_micros();
+    pthread_mutex_lock(&application.mutex);
+    if (!frame_trace.navigation || !frame_trace.callback || !(*e)->IsSameObject(e, self, frame_trace.callback)) {
+        pthread_mutex_unlock(&application.mutex);
+        return;
+    }
+    uint32_t navigation = frame_trace.navigation;
+    int64_t requested = frame_trace.requested_us, event = frame_trace.event_us;
+    (*e)->DeleteWeakGlobalRef(e, frame_trace.callback);
+    frame_trace.callback = NULL;
+    frame_trace.navigation = 0;
+    pthread_mutex_unlock(&application.mutex);
+    __android_log_print(ANDROID_LOG_INFO, "IBReader",
+        "frame committed navigation=%u request_to_commit_us=%" PRId64 " tap_up_to_commit_us=%" PRId64,
+        navigation, requested > 0 && now >= requested ? now - requested : -1,
+        event > 0 && now >= event ? now - event : -1);
+}
+
 void ib_reader_clear_passage_owner(void) {
     pthread_mutex_lock(&application.mutex);
+    frame_trace.navigation = 0;
     memset(&application.presented, 0, sizeof(application.presented));
     pthread_mutex_unlock(&application.mutex);
 }
 
-void ib_reader_mark_departure(jint codepoint, jint block) {
+void ib_reader_mark_departure(jint codepoint, jint block, int64_t event_us) {
     pthread_mutex_lock(&application.mutex);
+    application.event_us = event_us;
     application.presented.block = 0;
     if (codepoint >= 0 && block > 0 && application.presented.generation &&
         application.presented_epoch == application.activity_epoch) {
@@ -531,6 +580,11 @@ Java_org_isomorphisms_ib_ReaderBridge_acknowledge(JNIEnv *e, jclass type, jstrin
         strcpy(application.presented.source_id, job->id);
         application.presented.generation = ok ? job->source_generation : 0;
         application.presented.block = 0;
+        if (frame_trace.callback) (*e)->DeleteWeakGlobalRef(e, frame_trace.callback);
+        frame_trace.callback = NULL;
+        frame_trace.navigation = job->navigation;
+        frame_trace.requested_us = job->requested_us;
+        frame_trace.event_us = job->event_us;
     }
     pthread_mutex_unlock(&application.mutex);
     return ok ? 0 : -1;
@@ -614,6 +668,7 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
         if (!saved && application.presented.block &&
             application.presented_epoch == application.activity_epoch) {
             job->departure = application.presented;
+            job->event_us = application.event_us;
             application.presented.block = 0;
         }
         ib_arena_source_owner_want(&application.sources, job->navigation);
@@ -862,6 +917,7 @@ Java_org_isomorphisms_ib_ReaderBridge_detach(JNIEnv *e, jclass type, jobject act
     jweak previous = NULL;
     if (current) {
         previous = application.activity;
+        frame_trace.navigation = 0;
         application.activity = NULL;
         if (application.activity_epoch < UINT64_MAX) ++application.activity_epoch;
         application.restore_after_retirement = 0;
@@ -1390,6 +1446,11 @@ JNIEXPORT void JNICALL
 Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
     if ((*e)->PushLocalFrame(e, 64) != 0) return;
     AIBinder *anchor = task_anchor(e, self);
+    if (!anchor) {
+        if (!(*e)->ExceptionCheck(e)) observe_commit(e, self);
+        (*e)->PopLocalFrame(e, NULL);
+        return;
+    }
     reader_job *job = anchor ? AIBinder_getUserData(anchor) : NULL;
     pthread_mutex_lock(&application.mutex);
     int current = current_job_locked(job);
