@@ -452,6 +452,66 @@ snapshot after-protected
 unchanged "$baseline" "$evidence/after-protected-arena"
 cmp "$baseline/investigation" "$evidence/after-protected-arena/investigation"
 
+# Look up a prior revision from the same URL, with the origin stopped and
+# Shizuku still unavailable. Require the native button, exact generation,
+# displayed chord positions and independently reopened receipt to agree.
+proc tap_history(label, selector) {
+  rg -F "$selector" "$evidence/$label.ui" | rg -F 'enabled="true"' |
+    sed -nE 's/.*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]".*/\1 \2 \3 \4/p' |
+    awk 'NR!=1 || $1>=$3 || $2>=$4 {exit 1} {print int(($1+$3)/2),int(($2+$4)/2)} END{if(NR!=1)exit 1}' > "$evidence/$label.xy"
+  shell_user input tap "$(cut -d ' ' -f 1 "$evidence/$label.xy")" "$(cut -d ' ' -f 2 "$evidence/$label.xy")"
+}
+proc await_cursor(label, prior) {
+  for attempt in @(seq 1 80) {
+    device exec-out cat "$arena/last-source" > "$evidence/$label.index"
+    if cmp -s "$evidence/$label.index" "$evidence/$prior.index" { return 0 }
+    sleep 0.1
+  }
+  echo "FAIL $label did not reach expected durable cursor" >&2
+  exit 1
+}
+var chart_id = $(sed -n '3p' "$evidence/chart.done.task")
+var chart_generation = $(sed -n '5p' "$evidence/chart.done.task")
+tap_history after-protected "resource-id=\"$app:id/workbench_button\""
+sample_ui visits
+tap_history visits "resource-id=\"$app:id/visits_query\""
+shell_user input text river
+if device shell dumpsys input_method | rg 'mInputShown=true' > /dev/null { shell_user input keyevent KEYCODE_BACK }
+sample_ui query
+rg -F "resource-id=\"$app:id/visits_query\"" "$evidence/query.ui" | rg -i -F 'text="river"'
+tap_history query "resource-id=\"$app:id/visits_find\""
+for attempt in @(seq 1 8) {
+  sample_ui matches
+  if rg -F 'Matching visits, newest first' "$evidence/matches.ui" { break }
+}
+rg -F 'class="android.widget.Button"' "$evidence/matches.ui" | rg -F 'River song' |
+  rg -F 'http://10.0.2.2:18491/' | rg -F "Generation $chart_generation " | rg -F 'G7'
+if rg -F 'class="android.widget.Button"' "$evidence/matches.ui" | rg 'Reader (One|Two)|D7' { exit 1 }
+tap_history matches 'River song'
+document archived chart
+var expected_index = "$evidence/chart-expected.prefix"
+head -n 5 "$evidence/chart-arena/last-source" > "$expected_index"
+sed '1,5d;$d' "$baseline/last-source" >> "$expected_index"
+cp "$expected_index" "$evidence/chart-expected.index"
+sha256sum "$expected_index" | cut -d ' ' -f 1 >> "$evidence/chart-expected.index"
+await_cursor archived chart-expected
+snapshot archived
+cmp "$baseline/reader-visits" "$evidence/archived-arena/reader-visits"
+cmp "$baseline/responses.arena" "$evidence/archived-arena/responses.arena"
+diff -r "$baseline/receipts" "$evidence/archived-arena/receipts"
+sh "$aici/ib-source/verify.sh" "$evidence/archived-arena" "$chart_id" "$chart_generation" "$held" > "$evidence/archived.readback"
+# Restore the tail for the following independent link-shape observer.
+for step in immediate worker restored {
+  sample_ui "$step.before-forward"
+  tap_history "$step.before-forward" "resource-id=\"$app:id/forward_button\""
+  if (step === 'worker') { document "$step.forward" valid } else { document "$step.forward" malformed }
+}
+cp "$baseline/last-source" "$evidence/tail.index"
+await_cursor after-forward tail
+device exec-out cat "$arena/reader-visits" > "$evidence/after-forward.visits"
+cmp "$baseline/reader-visits" "$evidence/after-forward.visits"
+printf 'offline_archive_title_search\tPASS\nretained_chart_generation\tPASS\nforward_without_new_visit\tPASS\n' > "$evidence/archive.tsv"
+
 device unroot > "$evidence/unroot.txt" 2>&1
 device wait-for-device
 device shell id -u | tr -d '\r' | rg -x 2000
