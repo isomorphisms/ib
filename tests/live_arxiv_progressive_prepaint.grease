@@ -26,16 +26,31 @@ stage_output 4096 > "$work_directory/4096.txt"
 stage_output 16384 > "$work_directory/16384.txt"
 stage_output 32768 > "$work_directory/32768.txt"
 
+# Keep the live paper's byte cutoffs and expected content fixed. Report
+# the failing stage before the exit trap removes the temporary output.
+expect_stage_text() {
+  if grep "$1" "$2" "$work_directory/$3.txt" >/dev/null; then
+    return 0
+  fi
+  printf 'Missing %s at the %s-byte stage\n' "$2" "$3" >&2
+  grep -E '^(stage-|information-|prepaint-width|# |Neural networks)' "$work_directory/$3.txt" |
+    cut -c 1-160 | head -n 16 >&2
+  return 1
+}
+
 grep -Fx 'source-kind=html' "$output" >/dev/null
 grep -Fx 'heavyweight-renderer-invocations=0' "$output" >/dev/null
 grep -Fx 'stage-input-bytes=4096' "$output" >/dev/null
 grep -Fx 'stage-input-bytes=16384' "$output" >/dev/null
 grep -Fx 'stage-input-bytes=32768' "$output" >/dev/null
-grep -F 'information-title=Origami in N dimensions' "$work_directory/4096.txt" >/dev/null
-grep -F '# Origami in N dimensions' "$work_directory/16384.txt" >/dev/null
-grep -Fx '# Abstract' "$work_directory/32768.txt" >/dev/null
-grep -F 'Neural networks can implement arbitrary functions.' "$work_directory/32768.txt" >/dev/null
-! grep -F 'initializeReadingPreferences' "$output" >/dev/null
+expect_stage_text -F 'information-title=Origami in N dimensions' 4096
+expect_stage_text -F '# Origami in N dimensions' 16384
+expect_stage_text -Fx '# Abstract' 32768
+expect_stage_text -F 'Neural networks can implement arbitrary functions.' 32768
+if grep -F 'initializeReadingPreferences' "$output" >/dev/null; then
+  printf 'A script was exposed as readable content\n' >&2
+  exit 1
+fi
 test "$(grep -c '^prepaint-width-bounded=True$' "$output")" -eq 3
 
 document_bytes=$(sed -n 's/^document-bytes=//p' "$output")
