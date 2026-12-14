@@ -1,6 +1,6 @@
 #include "material.h"
 
-int ib_reader_activity_current(JNIEnv *e, jobject activity);
+#include "ib_reader_activity.h"
 
 enum { WB_BUTTON = 0x7f03000f, WB_SCROLL = 0x7f030010,
        WB_ENTRIES = 0x7f030011, READER_SCROLL = 0x7f03000e,

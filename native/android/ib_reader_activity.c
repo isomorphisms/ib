@@ -12,6 +12,7 @@
 #include "appendfat_arena.h"
 #include "ib_reader_index.h"
 #include "ib_reader_investigation.h"
+#include "ib_reader_activity.h"
 #include "ib_longview.h"
 
 #include <android/binder_ibinder_jni.h>

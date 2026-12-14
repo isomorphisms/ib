@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdint.h>
 #include "material.h"
+#include "ib_reader_activity.h"
 
 #define BODY_VIEW 2130903040
 #define ANDROID_COPY 16908321
@@ -241,8 +242,9 @@ Java_org_isomorphisms_ib_ReaderAnchorListener_onPreDraw(JNIEnv *e, jobject self)
         (*e)->SetObjectField(e, self, offset, NULL);
         jfieldID current_field = view_field(e, view, "projection", "Lorg/isomorphisms/ib/NativeTextProjection;");
         jobject current = current_field ? (*e)->GetObjectField(e, view, current_field) : NULL;
-        int same = !failed && !(*e)->ExceptionCheck(e) && current && projection && (*e)->IsSameObject(e, current, projection);
-        if (failed) report_refusal(e, view, "The native fragment observer failed; the document is retained.");
+        int attached = !(*e)->ExceptionCheck(e) && ib_reader_activity_current(e, activity_context(e, view));
+        int same = attached && !failed && current && projection && (*e)->IsSameObject(e, current, projection);
+        if (attached && failed) report_refusal(e, view, "The native fragment observer failed; the document is retained.");
         if (same && number && !(*e)->ExceptionCheck(e)) {
             jmethodID integer = sdk_method(e, "java/lang/Integer", "intValue", "()I");
             jint point = integer ? (*e)->CallIntMethod(e, number, integer) : -1;
@@ -377,6 +379,7 @@ static int follow_tap(JNIEnv *e, jobject view, jobject event) {
     jstring url = link ? (*e)->CallStaticObjectMethod(e, generated, link, source, display, coordinates, point) : NULL;
     if (!url || (*e)->ExceptionCheck(e) || (*e)->GetStringLength(e, url) == 0) return 0;
     jobject activity = activity_context(e, view);
+    if (!ib_reader_activity_current(e, activity)) return 0;
     jmethodID follow = activity ? (*e)->GetStaticMethodID(e, generated, "reader_follow_link",
         "(Landroid/app/Activity;Ljava/lang/String;)V") : NULL;
     if (follow) (*e)->CallStaticVoidMethod(e, generated, follow, activity, url);
