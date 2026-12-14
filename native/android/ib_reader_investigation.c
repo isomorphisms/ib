@@ -16,7 +16,8 @@ int ib_reader_may_present(uint64_t original_epoch, uint64_t attached_epoch,
 }
 
 int ib_reader_pending(const ib_reader_checkpoint *work) {
-    return strcmp(work->phase, "cancelled") && strcmp(work->phase, "presented");
+    return strcmp(work->phase, "cancelled") && strcmp(work->phase, "presented") &&
+        strcmp(work->phase, "refused");
 }
 
 int ib_reader_matches(const ib_reader_checkpoint *a, const ib_reader_checkpoint *b) {
@@ -41,7 +42,9 @@ int ib_reader_set_phase(int root, ib_reader_checkpoint *work, const char *phase)
 int ib_reader_plan(int root, const ib_reader_checkpoint *work) {
     ib_reader_checkpoint prior;
     int status = ib_reader_checkpoint_read(root, &prior);
-    if (status < 0 || (!status && ib_reader_pending(&prior)) ||
+    /* A fresh explicit read may supersede an exhausted observation. It
+     * must never silently discard an eligible or waiting attempt. */
+    if (status < 0 || (!status && ib_reader_pending(&prior) && strcmp(prior.phase, "manual")) ||
         strcmp(work->phase, "planned") || work->attempts || strcmp(work->attempt, "-")) return -1;
     return ib_reader_checkpoint_write(root, work);
 }

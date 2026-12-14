@@ -23,6 +23,8 @@ typedef void (*ib_shizuku_revocation_handler)(void *owner, uint64_t revoked_thro
  * legitimate connection's instances. */
 void ib_shizuku_client_set_revocation_handler(ib_shizuku_revocation_handler handler,
                                              void *owner);
+/* A notification schedules a recheck only. It does not grant permission. */
+void ib_shizuku_client_set_observer(void (*observer)(JNIEnv *));
 
 /* Every use rechecks actual Shizuku permission after a validated application
  * attachment. A cached permission callback is never sufficient authority. */

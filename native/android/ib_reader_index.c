@@ -204,7 +204,7 @@ static int valid_checkpoint(const ib_reader_checkpoint *value) {
     if (!memchr(phase, 0, sizeof(value->phase)) ||
         (strcmp(phase, "planned") && strcmp(phase, "running") && strcmp(phase, "waiting") &&
          strcmp(phase, "committed") && strcmp(phase, "presented") && strcmp(phase, "cancelled") &&
-         strcmp(phase, "manual"))) return 0;
+         strcmp(phase, "refused") && strcmp(phase, "manual"))) return 0;
     const char *url = value->url;
     size_t length = strnlen(url, sizeof(value->url));
     size_t start = !strncmp(url, "https://", 8) ? 8U : !strncmp(url, "http://", 7) ? 7U : 0U;

@@ -345,9 +345,11 @@ rg -F "resource-id=\"$app:id/cancel_button\"" "$evidence/cancelled.ui" |
 shell_user input tap "$(cut -d ' ' -f 1 "$evidence/cancel.xy")" "$(cut -d ' ' -f 2 "$evidence/cancel.xy")"
 launch immediate --es android.intent.extra.TEXT "$held"
 cmp "$evidence/cancelled.pid" "$evidence/immediate.pid"
+checkpoint immediate.first running 1 "$held"
 release cancelled
 await_count immediate HELD_REQUEST 1
-checkpoint immediate.first running 1 "$held"
+checkpoint immediate.dispatched running 1 "$held"
+cmp "$evidence/immediate.first.task" "$evidence/immediate.dispatched.task"
 for line in 2 3 4 {
   test "$(sed -n "${line}p" "$evidence/cancelled.first.task")" != "$(sed -n "${line}p" "$evidence/immediate.first.task")"
 }
@@ -366,7 +368,8 @@ var worker = $(awk -v name="$app:ib_acquisition" '$3==name && $2==2000 {pid=$1; 
 printf '%s\n' "$worker" | rg -x '[1-9][0-9]*' > "$evidence/worker.killed"
 var provider = $(device shell pidof shizuku_server | tr -d '\r')
 shell_user kill -9 "$worker"
-release worker
+# Both connections may observe the open gate before the next sample.
+printf 'release\n' > "$evidence/worker/go"
 await_count worker HELD_REQUEST 2
 test "$(device shell pidof shizuku_server | tr -d '\r')" = "$provider"
 test "$(device shell pidof "$app" | tr -d '\r')" = "$(cat "$evidence/worker.pid")"

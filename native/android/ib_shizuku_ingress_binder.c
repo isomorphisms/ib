@@ -21,7 +21,15 @@
 struct ib_ingress_capability {
     atomic_uint references;
     ib_shizuku_arena_ingress session;
+    uint64_t epoch;
+    int (*authorized)(JNIEnv *, uint64_t);
 };
+
+void ib_ingress_capability_guard(ib_ingress_capability *capability, uint64_t epoch,
+                                 int (*authorized)(JNIEnv *, uint64_t)) {
+    capability->epoch = epoch;
+    capability->authorized = authorized;
+}
 
 ib_ingress_capability *ib_ingress_capability_new(ib_ingress_publish publish, void *owner) {
     ib_ingress_capability *capability = calloc(1, sizeof(*capability));
@@ -253,6 +261,12 @@ Java_org_isomorphisms_ib_PrivateIngress_onTransact(JNIEnv *e, jobject self, jint
         valid = read && !(*e)->ExceptionCheck(e) && exit_status >= 0 && exit_status <= 255;
     }
     valid = valid && consumed(e, data);
+    /* The permission may have changed while ICU was blocked. Recheck on
+     * the Binder thread before admitting either end of this transfer. */
+    if (valid && capability->authorized && !capability->authorized(e, capability->epoch)) {
+        ib_ingress_revoke(session);
+        valid = 0;
+    }
     if (valid && code == IB_SHIZUKU_INGRESS_BEGIN) {
         accepted = ib_ingress_begin(session, uid, name, (uint64_t)generation, &fd) == 0 && fd >= 0;
         if (accepted) {

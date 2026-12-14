@@ -34,12 +34,26 @@ static struct {
     ib_shizuku_revocation_handler handler;
     void *handler_owner;
     unsigned handlers_running;
+    void (*observer)(JNIEnv *);
 } client = {
     .mutex = PTHREAD_MUTEX_INITIALIZER,
     .handlers_finished = PTHREAD_COND_INITIALIZER
 };
 static pthread_mutex_t delivery_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t worker_request_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+void ib_shizuku_client_set_observer(void (*observer)(JNIEnv *)) {
+    pthread_mutex_lock(&client.mutex);
+    client.observer = observer;
+    pthread_mutex_unlock(&client.mutex);
+}
+
+static void notify_attachment(JNIEnv *e) {
+    pthread_mutex_lock(&client.mutex);
+    void (*observer)(JNIEnv *) = client.observer;
+    pthread_mutex_unlock(&client.mutex);
+    if (observer) observer(e);
+}
 static struct {
     pthread_mutex_t mutex;
     pthread_cond_t changed;
@@ -722,6 +736,7 @@ Java_org_isomorphisms_ib_ShizukuApplicationCallback_onTransact(JNIEnv *e, jobjec
     if (consume_platform_failure(e)) ok = 0;
     if (current && known_callback && !ok)
         (void)invalidate_at(e, IB_SHIZUKU_PLATFORM_ERROR, 1, before);
+    if (ok) notify_attachment(e);
     (*e)->PopLocalFrame(e, NULL);
     return ok ? JNI_TRUE : JNI_FALSE;
 }

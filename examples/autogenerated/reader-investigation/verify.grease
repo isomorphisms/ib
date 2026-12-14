@@ -42,5 +42,6 @@ cat "$evidence/results.txt"
 rg -xF 'PASS host investigation driver, Idric worker policy, canonical Arena v2, PFD bytes and history' "$evidence/results.txt"
 test "$(find "$evidence/arena/receipts" -name '*.tsv' | wc -l)" -eq 7
 sha256sum "$evidence/delayed" "$evidence/policy" "$evidence/arena/investigation" \
-  "$evidence/arena/last-source" "$evidence/arena"/receipts/*.tsv > "$evidence/digests.txt"
+  "$evidence/arena/last-source" > "$evidence/digests.txt"
+find "$evidence/arena/receipts" -name '*.tsv' -exec sha256sum '{}' + >> "$evidence/digests.txt"
 printf 'host_process_death\tSIGKILL\nauthority_and_worker_loss\tSIMULATED\nAndroid_Binder\tNOT_RUN\nphysical_C67\tNOT_RUN\n' > "$evidence/boundaries.tsv"

@@ -161,6 +161,7 @@ reader_bridge_plan = do
         (ExistingValue IntegerValue)
     , native "acknowledge" [ExistingValue TextValue, ExistingValue IntegerValue, ExistingValue TextValue]
         (ExistingValue IntegerValue)
+    , native "refused" [ExistingValue TextValue, ExistingValue IntegerValue] VoidValue
     , native "metrics" [object "Landroid/app/Activity;"] (object "Lorg/isomorphisms/ib/ReaderMetrics;")
     , native "presentText" [object "Landroid/app/Activity;", ExistingValue TextValue,
         ExistingValue TextValue, ExistingValue TextValue] (ExistingValue IntegerValue)
@@ -315,6 +316,7 @@ client_bytes = do
   reader ← reader_bridge_plan
   acquire ← reader_task_plan "Lorg/isomorphisms/ib/ReaderAcquireTask;"
   complete ← reader_task_plan "Lorg/isomorphisms/ib/ReaderCompletionTask;"
+  authority ← reader_task_plan "Lorg/isomorphisms/ib/ReaderAuthorityTask;"
   google_client ← google_client_plan
   google_dom ← google_dom_plan
   google_poll ← reader_task_plan "Lorg/isomorphisms/ib/GooglePollTask;"
@@ -330,7 +332,7 @@ client_bytes = do
   projection ← reader_projection_plan
   text_view ← reader_text_plan
   encode_dex_classes [container, creator, provider, application, death, client, ingress, connection,
-    worker, reader, acquire, complete, google_client, google_dom, google_poll,
+    worker, reader, acquire, complete, authority, google_client, google_dom, google_poll,
     metrics, layout, anchor, projection, text_view,
     longview_bridge, longview_client, longview_timing, longview_recovery]
 

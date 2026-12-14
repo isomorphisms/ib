@@ -86,6 +86,7 @@ static struct {
     ib_ingress_capability *capability;
     uint64_t capability_epoch, activity_epoch;
     int restore_after_retirement;
+    int refresh_after_retirement;
     unsigned transfers;
     ib_ingress_arena arena;
     ib_arena_source_owner sources;
@@ -97,6 +98,7 @@ static int browser_begin(JNIEnv *e, reader_job *job, jobject activity);
 static void browser_snapshot_worker(JNIEnv *e, reader_job *job);
 static jstring source_text(JNIEnv *e, const unsigned char *bytes, size_t count, int utf8);
 static int recover_read(JNIEnv *e, int restore);
+static void attachment_changed(JNIEnv *e);
 
 static int root_fd(void) {
     return open(application.root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
@@ -402,6 +404,33 @@ Java_org_isomorphisms_ib_ReaderBridge_acknowledge(JNIEnv *e, jclass type, jstrin
     return ok ? 0 : -1;
 }
 
+static void finish_refused(reader_job *job) {
+    if (!job || job->retained) return;
+    pthread_mutex_lock(&application.mutex);
+    if (current_job_locked(job)) {
+        int root = root_fd();
+        if (root >= 0) {
+            (void)ib_reader_set_phase(root, &job->work, "refused");
+            close(root);
+        }
+    }
+    pthread_mutex_unlock(&application.mutex);
+}
+
+JNIEXPORT void JNICALL
+Java_org_isomorphisms_ib_ReaderBridge_refused(JNIEnv *e, jclass type, jstring id, jint navigation) {
+    (void)type;
+    char raw[65];
+    if (!ascii(e, id, raw, sizeof(raw))) return;
+    pthread_mutex_lock(&application.mutex);
+    reader_job *job = application.active;
+    if (current_job_locked(job) && job->navigation == (uint32_t)navigation && !strcmp(job->id, raw))
+        job_retain(job);
+    else job = NULL;
+    pthread_mutex_unlock(&application.mutex);
+    if (job) { finish_refused(job); job_release(job); }
+}
+
 static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, jint generation,
                         jstring journal, const ib_reader_checkpoint *saved) {
     reader_job *job = calloc(1, sizeof(*job));
@@ -512,13 +541,15 @@ static void retire_job(JNIEnv *e, reader_job *job, int ui_thread) {
     pthread_mutex_lock(&application.mutex);
     int owned = job && application.active == job;
     int restore = owned && application.restore_after_retirement && application.activity;
+    int refresh = owned && application.refresh_after_retirement && application.activity;
     if (owned) {
         application.active = NULL;
         application.restore_after_retirement = 0;
+        application.refresh_after_retirement = 0;
     }
     pthread_mutex_unlock(&application.mutex);
     if (owned) job_release(job);
-    if (restore && ui_thread && !(*e)->ExceptionCheck(e) && recover_read(e, 1) == 2) {
+    if ((restore || refresh) && ui_thread && !(*e)->ExceptionCheck(e) && recover_read(e, restore) == 2) {
         __android_log_print(ANDROID_LOG_INFO, "IBReader", "Activity return has no committed source to restore");
         if (ui_thread) {
             pthread_mutex_lock(&application.mutex);
@@ -613,7 +644,10 @@ Java_org_isomorphisms_ib_ReaderBridge_attach(JNIEnv *e, jclass type, jobject act
             ok = application.context && application.generated && application.acquire_task && application.completion_task &&
                 application.google_client && application.google_dom && application.google_poll && !(*e)->ExceptionCheck(e);
         }
-        if (ok) ib_shizuku_client_set_revocation_handler(authority_revoked, NULL);
+        if (ok) {
+            ib_shizuku_client_set_revocation_handler(authority_revoked, NULL);
+            ib_shizuku_client_set_observer(attachment_changed);
+        }
     }
     if (ok) {
         jclass listener_type = (*e)->FindClass(e, "org/isomorphisms/ib/ReaderLayoutListener");
@@ -686,13 +720,23 @@ Java_org_isomorphisms_ib_ReaderLayoutListener_onLayoutChange(JNIEnv *e, jobject 
         (void)recover_read(e, 1);
 }
 
+static int authorization_current(JNIEnv *e, uint64_t expected) {
+    uid_t uid;
+    uint64_t epoch;
+    return ib_shizuku_client_authorization(e, &uid, &epoch) == IB_SHIZUKU_AUTHORIZED &&
+        uid == 2000 && epoch == expected;
+}
+
 static int acquire_network_source(JNIEnv *e, reader_job *job, const char *id, const char *url) {
     uid_t uid;
     uint64_t epoch;
     if (ib_shizuku_client_authorization(e, &uid, &epoch) != IB_SHIZUKU_AUTHORIZED || uid != 2000) return 0;
     ib_ingress_capability *capability = ib_ingress_capability_new(ib_ingress_arena_publish_frame, &application.arena);
     ib_shizuku_arena_ingress *session = ib_ingress_capability_session(capability);
-    if (session) session->publication_lock = &application.mutex;
+    if (session) {
+        session->publication_lock = &application.mutex;
+        ib_ingress_capability_guard(capability, epoch, authorization_current);
+    }
     int armed = session && ib_ingress_arm(session, id, job->source_generation, url, uid) == 0;
     jobject ingress = armed ? ib_shizuku_ingress_binder_new(e, capability) : NULL;
     int acquired = 0;
@@ -850,14 +894,40 @@ static int open_job_source(JNIEnv *e, reader_job *job) {
     return ok;
 }
 
-static void post_job_completion(JNIEnv *e, reader_job *job) {
-    jobject completion = task(e, job, application.completion_task);
+/* The main Looper outlives Activity replacement. A gap between owners must
+ * never drop the completion or clear a newer owner's recovery request. */
+static int post_main(JNIEnv *e, jobject runnable) {
+    if (!runnable || (*e)->ExceptionCheck(e)) return 0;
+    jclass looper = (*e)->FindClass(e, "android/os/Looper");
+    jmethodID get = looper ? (*e)->GetStaticMethodID(e, looper, "getMainLooper", "()Landroid/os/Looper;") : NULL;
+    jobject main = get ? (*e)->CallStaticObjectMethod(e, looper, get) : NULL;
+    jclass type = main ? (*e)->FindClass(e, "android/os/Handler") : NULL;
+    jmethodID init = type ? (*e)->GetMethodID(e, type, "<init>", "(Landroid/os/Looper;)V") : NULL;
+    jobject handler = init ? (*e)->NewObject(e, type, init, main) : NULL;
+    jmethodID post = handler ? (*e)->GetMethodID(e, type, "post", "(Ljava/lang/Runnable;)Z") : NULL;
+    return post && (*e)->CallBooleanMethod(e, handler, post, runnable);
+}
+
+static void attachment_changed(JNIEnv *e) {
+    jclass type = (*e)->FindClass(e, "org/isomorphisms/ib/ReaderAuthorityTask");
+    jmethodID init = type ? (*e)->GetMethodID(e, type, "<init>", "()V") : NULL;
+    if (init) (void)post_main(e, (*e)->NewObject(e, type, init));
+    if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+}
+
+JNIEXPORT void JNICALL
+Java_org_isomorphisms_ib_ReaderAuthorityTask_run(JNIEnv *e, jobject self) {
+    (void)self;
     pthread_mutex_lock(&application.mutex);
-    jobject activity = application.activity ? (*e)->NewLocalRef(e, application.activity) : NULL;
+    int busy = application.active != NULL;
+    if (busy && application.active->retained) application.refresh_after_retirement = 1;
+    jobject activity = !busy && application.activity ? (*e)->NewLocalRef(e, application.activity) : NULL;
     pthread_mutex_unlock(&application.mutex);
-    jmethodID post = method(e, "android/app/Activity", "runOnUiThread", "(Ljava/lang/Runnable;)V");
-    int posted = activity && completion && post;
-    if (posted) (*e)->CallVoidMethod(e, activity, post, completion);
+    if (activity && !ib_longview_surface_visible(e, activity)) (void)recover_read(e, 0);
+}
+
+static void post_job_completion(JNIEnv *e, reader_job *job) {
+    int posted = post_main(e, task(e, job, application.completion_task));
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "source completion posted=%d exception=%d", posted, (*e)->ExceptionCheck(e));
     if (!posted || (*e)->ExceptionCheck(e)) {
         if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
@@ -1034,13 +1104,13 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
             if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
             if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
         }
-    } else if (current && activity && !job->retained &&
-               (job->outcome == IB_WORK_WAIT || job->outcome == IB_WORK_MANUAL)) {
+    } else if (current && activity && !job->retained && job->outcome == IB_WORK_WAIT) {
         /* Restore the previous source without losing the pending task. */
         pthread_mutex_lock(&application.mutex);
         application.restore_after_retirement = 1;
         pthread_mutex_unlock(&application.mutex);
     } else if (current && activity) {
+        if (!job->retained && job->outcome == IB_WORK_READY) finish_refused(job);
         const char *message = job->browser_started ?
             "Google acquisition did not produce verified public results. The previous document is retained." :
             "Acquisition or verified source readback failed. The previous document is retained.";
@@ -1186,6 +1256,7 @@ static void browser_cancel_owner(JNIEnv *e, reader_job *job) {
 }
 
 static void browser_abort(JNIEnv *e, reader_job *job, const char *message) {
+    finish_refused(job);
     jobject activity = browser_activity(e, job);
     jstring reason = activity ? (*e)->NewStringUTF(e, message) : NULL;
     if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);

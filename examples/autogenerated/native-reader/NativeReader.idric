@@ -143,6 +143,8 @@ retained_history_text : PrimIO Text
 open_history_source : Text → Int32 → Text → PrimIO Int32
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:acknowledge:(Ljava/lang/String;ILjava/lang/String;)I"
 acknowledge_presented_source : Text → Int32 → Text → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:refused:(Ljava/lang/String;I)V"
+refuse_acquired_source : Text → Int32 → PrimIO ()
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:presentText:(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"
 present_projected_text : ActivityReference → Text → Text → Text → PrimIO Int32
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:markText:(Landroid/app/Activity;III)I"
@@ -608,7 +610,9 @@ reader_acquisition_ready activity observations html source_id generation planned
                 Just label ⇒ html_fragment_display_offset document label
               Right (document, history, projection, target)
   case prepared of
-    Left reason ⇒ reader_acquisition_failed activity (document_refusal_message observations reason)
+    Left reason ⇒ do
+      if kind ≟ 0 && width > 0 then primIO (refuse_acquired_source source_id generation) else pure ()
+      reader_acquisition_failed activity (document_refusal_message observations reason)
     Right (document, history, projection, target) ⇒
       present_prepared_document activity document history projection target source_id generation
 
@@ -623,7 +627,9 @@ reader_dom_acquisition_ready activity observations dom source_id generation plan
         evidence ← read_committed_dom_evidence observations
         convert_committed_browser_dom evidence dom
   case admitted of
-    Left reason ⇒ reader_acquisition_failed activity ("Google rendered source refused: " ++ reason)
+    Left reason ⇒ do
+      if kind ≟ 0 then primIO (refuse_acquired_source source_id generation) else pure ()
+      reader_acquisition_failed activity ("Google rendered source refused: " ++ reason)
     Right source ⇒ do
       destinations ← if count > 0 && count <= 3
         then load_google_targets source source_id generation 0 (cast count)
@@ -643,7 +649,9 @@ reader_dom_acquisition_ready activity observations dom source_id generation plan
             projection ← selection_projection document.revision_layout
             Right (document, history, projection)
       case prepared of
-        Left reason ⇒ reader_acquisition_failed activity ("Google results refused: " ++ reason)
+        Left reason ⇒ do
+          if kind ≟ 0 && width > 0 then primIO (refuse_acquired_source source_id generation) else pure ()
+          reader_acquisition_failed activity ("Google results refused: " ++ reason)
         Right (document, history, projection) ⇒
           present_prepared_document activity document history projection 0 source_id generation
 
@@ -757,7 +765,13 @@ create_reader activity saved_state = do
 resume_reader : ActivityReference → IO ()
 resume_reader activity = do
   primIO (apply_native_theme activity)
-  refresh_acquisition_capability activity
+  -- Preserve a document's provenance and specific refusal messages. Only
+  -- replace an old authority message when the foreground state changes.
+  previous ← read_view_text activity reader_status
+  capability ← primIO current_acquisition_capability
+  if any (\state ⇒ capability_message state ≟ previous) [0, 1, 2, 3, 4]
+    then write_view_text activity reader_status (capability_message capability)
+    else pure ()
   resumed ← primIO (resume_reader_host activity)
   if resumed ≟ 0 then pure ()
     else if resumed >= 3 then reader_investigation_status activity resumed
