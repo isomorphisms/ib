@@ -1,0 +1,408 @@
+#!/usr/bin/env grease
+# Continue the independent ai-ci lifecycle test on its installed candidate.
+set -eu -o pipefail
+var host = len(ARGV) === 4 and ARGV[0] === '--fixture-check'
+if (not host and len(ARGV) !== 7) {
+  echo 'requires AICI INPUT ADB SERIAL INSTALLED LIFECYCLE NEW_EVIDENCE' >&2
+  exit 2
+}
+var aici = ARGV[0]
+if (host) { setglobal aici = ARGV[1] }
+var evidence = ARGV[-1]
+if test -e "$evidence" { exit 2 }
+if (not evidence.startsWith('/') or not aici.startsWith('/')) { exit 2 }
+mkdir -p "$evidence"
+var bodies = "$aici/ib-source/reader/network-fixtures/bodies"
+var server = "$evidence/fixture-server"
+var running = {}
+var rooted = false
+proc stop_fixture(label) {
+  var pid = running[label]
+  kill -KILL "$pid"
+  try { wait "$pid" 2> "$evidence/$label.stop" }
+  if (_error.code !== 137) { echo "FAIL $label server exited before teardown" >&2; exit 1 }
+  setglobal running[label] = ''
+}
+trap --add EXIT {
+  for label in (running) {
+    var child = running[label]
+    if (len(child) > 0) { try { kill -KILL "$child" } }
+  }
+  if (rooted) {
+    device unroot > "$evidence/unroot.txt" 2>&1
+    device wait-for-device
+    device shell id -u | tr -d '\r' | rg -x 2000
+  }
+}
+proc serve(label, port, body) {
+  var dir = "$evidence/$label"
+  mkdir -p "$dir/bodies"
+  # This server's held endpoint reads bodies/malformed.html only after release.
+  cp "$bodies/$body.html" "$dir/bodies/malformed.html"
+  fork {
+    exec "$server" "$port" "$dir" "$dir/go" > "$dir/server.log" 2> "$dir/server.err"
+  }
+  setglobal running[label] = $!
+  for attempt in @(seq 1 100) {
+    if rg -q -x -F "READY $port" "$dir/server.log" { return 0 }
+    sleep 0.05
+  }
+  cat "$dir/server.err" >&2
+  exit 1
+}
+proc await_count(label, event, expected) {
+  var log = "$evidence/$label/server.log"
+  for attempt in @(seq 1 400) {
+    var count = $(awk -v event="$event" '$0==event {n++} END {print n+0}' "$log")
+    if (count === expected) { return 0 }
+    if (int(count) > int(expected)) { break }
+    sleep 0.1
+  }
+  cat "$log" >&2
+  echo "FAIL $label expected $expected $event" >&2
+  exit 1
+}
+proc release(label) {
+  printf 'release\n' > "$evidence/$label/go"
+  await_count "$label" HELD_RELEASED 1
+}
+proc finish(label, count) {
+  await_count "$label" HELD_RELEASED "$count"
+  stop_fixture "$label"
+  var log = "$evidence/$label/server.log"
+  test "$(rg -c -x HELD_REQUEST "$log")" = "$count"
+  test "$(rg -c -x HELD_RELEASED "$log")" = "$count"
+  if rg -q -x HELD_TIMEOUT "$log" { exit 1 }
+}
+proc validate(record, phase, attempts, address) {
+  test "$(wc -l < "$record")" = 9
+  test "$(head -n 8 "$record" | sha256sum | cut -d ' ' -f 1)" = "$(sed -n '9p' "$record")"
+  awk -v phase="$phase" -v attempts="$attempts" -v address="$address" '
+    NR==1 && $0!="IBWORK1" {exit 1}
+    NR>=2 && NR<=4 && (length($0)!=48 || $0!~/^[0-9a-f]+$/ || seen[$0]++) {exit 1}
+    NR==5 && ($0!~/^[1-9][0-9]*$/ || $0+0>2147483647) {exit 1}
+    NR==6 && "x"$0!=("x"attempts) {exit 1}
+    NR==7 && $0!=phase {exit 1}
+    NR==8 && $0!=address {exit 1}
+    END {if (NR!=9) exit 1}
+  ' "$record"
+}
+proc compare_attempt(first, second, kind) {
+  awk -v kind="$kind" '
+    NR==FNR {before[FNR]=$0; next}
+    (FNR==2 || FNR==3 || FNR==5 || FNR==8) && ("x"$0!=("x"before[FNR])) {exit 1}
+    FNR==4 && (("x"$0==("x"before[4]))!=(kind=="same")) {exit 1}
+    FNR==6 && $0+0!=before[6]+(kind=="retry") {exit 1}
+    END {if(NR!=18 || FNR!=9)exit 1}
+  ' "$first" "$second"
+}
+var held = 'http://10.0.2.2:18491/held-uncommitted'
+var stale = 'http://10.0.2.2:18492/held-uncommitted'
+if (host) {
+  # Exercise the real barrier and the observer's rejection controls without
+  # claiming Android execution. This mode never talks to a device.
+  var compiler = ARGV[2]
+  "$compiler" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
+    "$aici/ingestion/src/fixture_server.c" -o "$server"
+  serve check 18491 malformed
+  for request in 1 2 {
+    fork {
+      exec curl --noproxy '*' --max-time 10 -fsS http://127.0.0.1:18491/held-uncommitted -o "$evidence/$request.html"
+    }
+    var caller = $!
+    await_count check HELD_REQUEST "$request"
+    if (request === '1') {
+      test ! -e "$evidence/1.html"
+      release check
+    }
+    wait "$caller"
+    cmp "$bodies/malformed.html" "$evidence/$request.html"
+  }
+  finish check 2
+  for step in 1 2 {
+    var file = "$evidence/attempt-$step"
+    printf 'IBWORK1\n%048d\n%048d\n%048d\n7\n%s\nrunning\n%s\n' 3 4 "$step" "$step" "$held" > "$file"
+    var digest = $(sha256sum "$file" | cut -d ' ' -f 1)
+    printf '%s\n' "$digest" >> "$file"
+    validate "$file" running "$step" "$held"
+  }
+  compare_attempt "$evidence/attempt-1" "$evidence/attempt-1" same
+  compare_attempt "$evidence/attempt-1" "$evidence/attempt-2" retry
+  sed '4s/2/1/' "$evidence/attempt-2" > "$evidence/reused-attempt"
+  try { compare_attempt "$evidence/attempt-1" "$evidence/reused-attempt" retry }
+  test "$[_error.code]" = 1
+  sed '2s/3/9/' "$evidence/attempt-2" > "$evidence/changed-task"
+  try { compare_attempt "$evidence/attempt-1" "$evidence/changed-task" retry }
+  test "$[_error.code]" = 1
+  echo 'PASS fixture host barrier, original bytes, attempt and changed-task controls. Android NOT_RUN.'
+  exit 0
+}
+
+var input = ARGV[1]
+var adb = ARGV[2]
+var serial = ARGV[3]
+var installed = ARGV[4]
+var lifecycle = ARGV[5]
+var app = 'org.isomorphisms.ib.prepaint'
+var arena = "/data/user/0/$app/files/arena"
+var component = "$app/Idric.Generated"
+proc device(...args) { timeout 30 "$adb" -s "$serial" @args }
+# This lane inherits the fresh emulator, public inputs, checked replacement
+# installation and actual process death from observe-reader-lifecycle.grease.
+test "$serial" = emulator-5554
+rg -x -F 'original_application_PID_death	PASS' "$lifecycle/receipt.tsv"
+rg -x -F 'actual_ICU_request_before_process_kill	PASS' "$lifecycle/receipt.tsv"
+test "$(git -C "$aici" rev-parse HEAD)" = "$(cat "$lifecycle/observer-commit.txt")"
+cp "$lifecycle/fixture-server" "$server"
+var grease = ENV.IB_GREASE
+"$grease" "$aici/ib-source/shizuku/prepare-test-screen.grease" "$adb" "$serial" "$evidence/screen"
+var package_path = $(device shell pm path "$app" | tr -d '\r' | sed -n 's/^package://p')
+var manager = $(device shell pm path moe.shizuku.privileged.api | tr -d '\r' | sed -n 's/^package://p')
+for path in "$package_path" "$manager" {
+  printf '%s\n' "$path" | rg -x '/data/app/[A-Za-z0-9_./~+=-]+/base\.apk'
+}
+device pull "$package_path" "$evidence/installed.apk"
+cmp "$input/native-client/ib-native-boundary.apk" "$evidence/installed.apk"
+var starter = "/data/local/tmp/ib-shizuku-$(sha256sum "$installed/observer.dex" | cut -d ' ' -f 1)/start"
+device pull "$starter" "$evidence/starter"
+cmp "$installed/official-starter" "$evidence/starter"
+# Read the private checkpoint while the server barrier is closed. Changing
+# adbd identity *during* a GET can terminate the shell-owned provider.
+try { device root > "$evidence/root.txt" 2>&1 }
+if (_error.code !== 0) { rg -x -F 'adb: unable to connect for root: closed' "$evidence/root.txt" }
+device wait-for-device
+device shell id -u | tr -d '\r' | rg -x 0
+setglobal rooted = true
+proc shell_user(...args) { device shell su 2000 @args }
+shell_user id -u | tr -d '\r' | rg -x 2000
+proc authority_on(label) {
+  shell_user "$starter" "--apk=$manager" > "$evidence/$label.start.txt"
+  device shell ps -A -o UID,NAME | tr -d '\r' | awk '$2=="shizuku_server" && $1=="2000" {seen++} END {exit seen!=1}'
+}
+proc authority_off() {
+  shell_user killall shizuku_server
+  for attempt in @(seq 1 60) {
+    var gone = $(device shell ps -A -o PID,NAME | tr -d '\r' | awk '$2=="shizuku_server" {n++} END {if(NR<2)exit 1; print n+0}')
+    if (gone === '0') { return 0 }
+    sleep 0.1
+  }
+  exit 1
+}
+proc launch(label, ...args) {
+  shell_user am start -W -f 0x18000000 -n "$component" @args > "$evidence/$label.launch"
+  tr -d '\r' < "$evidence/$label.launch" | rg -x 'Status: ok'
+  device shell dumpsys activity activities | tr -d '\r' |
+    awk -v name="$component" '/[Rr]esumedActivity.*ActivityRecord\{/ && index($0,name) {sub(/^.*ActivityRecord\{/,""); if(!seen++)print $1}' \
+    > "$evidence/$label.activity"
+  rg -x '[0-9a-f]+' "$evidence/$label.activity"
+  device shell pidof "$app" | tr -d '\r' | rg -x '[1-9][0-9]*' > "$evidence/$label.pid"
+}
+var observation = 0
+proc sample_ui(label) {
+  setglobal observation = observation + 1
+  var path = "/data/local/tmp/ib-held-$label-$observation.xml"
+  shell_user uiautomator dump "$path" > "$evidence/$label.dump"
+  device exec-out cat "$path" | tr '<' '\n' | sed -E 's/(&#10;|&#13;|[[:space:]])+/ /g' > "$evidence/$label.ui"
+  rg -q -F "resource-id=\"$app:id/cancel_button\"" "$evidence/$label.ui"
+}
+proc document(label, body) {
+  var title = 'Reader One'
+  var text = 'First retained fixture'
+  if (body === 'malformed') {
+    setvar title = 'Reader Two'
+    setvar text = 'Second retained fixture'
+  }
+  for attempt in @(seq 1 8) {
+    sample_ui "$label"
+    if rg -F "resource-id=\"$app:id/reader_title\"" "$evidence/$label.ui" | rg -q -F "text=\"$title\"" {
+      if rg -F "resource-id=\"$app:id/reader_body\"" "$evidence/$label.ui" | rg -q -F "$text" { return 0 }
+    }
+  }
+  echo "FAIL $label expected visible $title document" >&2
+  exit 1
+}
+proc checkpoint(label, phase, attempts, address) {
+  var record = "$evidence/$label.task"
+  for attempt in @(seq 1 200) {
+    device exec-out cat "$arena/investigation" > "$record"
+    if test "$(sed -n '7p' "$record")" = "$phase" {
+      validate "$record" "$phase" "$attempts" "$address"
+      return 0
+    }
+    sleep 0.1
+  }
+  echo "FAIL $label expected $phase" >&2
+  exit 1
+}
+proc snapshot(label) {
+  var root = "$evidence/$label-arena"
+  device pull "$arena" "$root" > "$evidence/$label.pull" 2>&1
+  chmod 700 "$root"
+  mkdir -p -m 700 "$root/staging"
+}
+proc unchanged(before, after) {
+  for file in last-source responses.arena responses.arena.used {
+    cmp "$before/$file" "$after/$file"
+  }
+  diff -r "$before/receipts" "$after/receipts"
+}
+proc publication(before, after, task, body) {
+  var index = "$after/last-source"
+  var result = $(sed -n '3p' "$task")
+  var generation = $(sed -n '5p' "$task")
+  var cursor = int($(sed -n '5p' "$before/last-source")) + 1
+  test ! -e "$before/receipts/$result.tsv"
+  printf 'IBLAST2\n%s\n%s\nIBH1\n%s\n' "$result" "$generation" "$cursor" > "$after/expected"
+  head -n -1 "$before/last-source" | tail -n +6 >> "$after/expected"
+  printf '%s\t%s\n' "$result" "$generation" >> "$after/expected"
+  var digest = $(sha256sum "$after/expected" | cut -d ' ' -f 1)
+  printf '%s\n' "$digest" >> "$after/expected"
+  cmp "$after/expected" "$index"
+  # Existing visits, their original bytes, and all prior receipts must survive.
+  var used = $(cat "$before/responses.arena.used")
+  cmp -n "$used" "$before/responses.arena" "$after/responses.arena"
+  diff -r --exclude="$result.tsv" "$before/receipts" "$after/receipts"
+  sh "$aici/ib-source/verify.sh" "$after" "$result" "$generation" "$held" > "$after/readback"
+  var receipt = "$after/receipts/$result.tsv"
+  test "$(awk -F '\t' '$1=="arena_offset" {print $2}' "$receipt")" = "$used"
+  test "$(awk -F '\t' '$1=="arena_end" {print $2}' "$receipt")" = "$(cat "$after/responses.arena.used")"
+  var original = $(sha256sum "$bodies/$body.html" | cut -d ' ' -f 1)
+  rg -x -F "sha256	$original" "$receipt"
+}
+
+var baseline = "$lifecycle/offline-arena"
+proc complete(label, body, attempts, count) {
+  checkpoint "$label.done" presented "$attempts" "$held"
+  var mode = 'same'
+  if (attempts === '2') { setvar mode = 'retry' }
+  compare_attempt "$evidence/$label.first.task" "$evidence/$label.done.task" "$mode"
+  document "$label.online" "$body"
+  finish "$label" "$count"
+  snapshot "$label"
+  var accepted = "$evidence/$label-arena"
+  cmp "$accepted/investigation" "$evidence/$label.done.task"
+  publication "$baseline" "$accepted" "$accepted/investigation" "$body"
+  # Neither the authority nor this fixture's origin exists at offline launch.
+  authority_off
+  shell_user am force-stop "$app"
+  launch "$label.offline"
+  document "$label.offline" "$body"
+  snapshot "$label.offline"
+  unchanged "$accepted" "$evidence/$label.offline-arena"
+  cmp "$accepted/investigation" "$evidence/$label.offline-arena/investigation"
+  setglobal baseline = accepted
+}
+proc start_read(label, body) {
+  serve "$label" 18491 "$body"
+  authority_on "$label"
+  launch "$label" --es android.intent.extra.TEXT "$held"
+  await_count "$label" HELD_REQUEST 1
+  checkpoint "$label.first" running 1 "$held"
+}
+# The pinned observer has already killed the target PID with a GET held. Use
+# its retained data, instead of submitting the same URL to a new investigation.
+cp "$lifecycle/killed-during-ICU-arena/investigation" "$evidence/host.first.task"
+validate "$evidence/host.first.task" running 1 "$held"
+launch host.waiting
+document host.waiting valid
+rg -F "resource-id=\"$app:id/investigation_status\"" "$evidence/host.waiting.ui" | rg -q -F 'Waiting for Shizuku'
+checkpoint host.waiting waiting 1 "$held"
+compare_attempt "$evidence/host.first.task" "$evidence/host.waiting.task" same
+snapshot host.waiting
+unchanged "$baseline" "$evidence/host.waiting-arena"
+serve host 18491 malformed
+authority_on host
+launch host.resumed
+await_count host HELD_REQUEST 1
+checkpoint host.resumed running 2 "$held"
+compare_attempt "$evidence/host.first.task" "$evidence/host.resumed.task" retry
+release host
+complete host malformed 2 1
+
+# A new resumed Activity in the same PID must attach to this exact attempt.
+start_read replacement valid
+launch replacement.new
+cmp "$evidence/replacement.pid" "$evidence/replacement.new.pid"
+if cmp -s "$evidence/replacement.activity" "$evidence/replacement.new.activity" { exit 1 }
+checkpoint replacement.new running 1 "$held"
+cmp "$evidence/replacement.first.task" "$evidence/replacement.new.task"
+release replacement
+complete replacement valid 1 1
+
+# Use two different origins and bodies. The first response cannot have
+# arrived when Cancel is tapped or when the very next GET is submitted.
+serve cancelled 18492 link-query
+serve immediate 18491 malformed
+authority_on immediate
+launch cancelled --es android.intent.extra.TEXT "$stale"
+await_count cancelled HELD_REQUEST 1
+checkpoint cancelled.first running 1 "$stale"
+sample_ui cancelled
+rg -F "resource-id=\"$app:id/cancel_button\"" "$evidence/cancelled.ui" |
+  rg -F 'enabled="true"' |
+  sed -nE 's/.*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]".*/\1 \2 \3 \4/p' |
+  awk 'NR!=1 || $1>=$3 || $2>=$4 {exit 1} {print int(($1+$3)/2),int(($2+$4)/2)} END{if(NR!=1)exit 1}' > "$evidence/cancel.xy"
+shell_user input tap "$(cut -d ' ' -f 1 "$evidence/cancel.xy")" "$(cut -d ' ' -f 2 "$evidence/cancel.xy")"
+launch immediate --es android.intent.extra.TEXT "$held"
+cmp "$evidence/cancelled.pid" "$evidence/immediate.pid"
+release cancelled
+await_count immediate HELD_REQUEST 1
+checkpoint immediate.first running 1 "$held"
+for line in 2 3 4 {
+  test "$(sed -n "${line}p" "$evidence/cancelled.first.task")" != "$(sed -n "${line}p" "$evidence/immediate.first.task")"
+}
+finish cancelled 1
+sample_ui immediate.held
+if rg -i 'Link Query|Retry after authorizing Shizuku|Shizuku permission required' "$evidence/immediate.held.ui" { exit 1 }
+release immediate
+complete immediate malformed 1 1
+test ! -e "$baseline/receipts/$(sed -n '3p' "$evidence/cancelled.first.task").tsv"
+
+# Stop only this application's shell UID Binder user service. The provider
+# and application must survive. The same task may issue exactly one new GET.
+start_read worker valid
+device shell ps -A -o PID,UID,NAME | tr -d '\r' > "$evidence/worker.processes"
+var worker = $(awk -v name="$app:ib_acquisition" '$3==name && $2==2000 {pid=$1; n++} END {if(n!=1)exit 1; print pid}' "$evidence/worker.processes")
+printf '%s\n' "$worker" | rg -x '[1-9][0-9]*' > "$evidence/worker.killed"
+var provider = $(device shell pidof shizuku_server | tr -d '\r')
+shell_user kill -9 "$worker"
+release worker
+await_count worker HELD_REQUEST 2
+test "$(device shell pidof shizuku_server | tr -d '\r')" = "$provider"
+test "$(device shell pidof "$app" | tr -d '\r')" = "$(cat "$evidence/worker.pid")"
+device shell ps -A -o PID,NAME | tr -d '\r' | awk -v killed="$worker" '$1==killed {exit 1} END{if(NR<2)exit 1}'
+complete worker valid 2 2
+
+# Losing Shizuku is a different fault. No receipt, visit or restart may
+# appear before genuine authority returns. No URL is supplied on resume.
+start_read revoked malformed
+authority_off
+release revoked
+checkpoint revoked.waiting waiting 1 "$held"
+compare_attempt "$evidence/revoked.first.task" "$evidence/revoked.waiting.task" same
+finish revoked 1
+launch revoked.offline
+cmp "$evidence/revoked.pid" "$evidence/revoked.offline.pid"
+document revoked.offline valid
+rg -F "resource-id=\"$app:id/investigation_status\"" "$evidence/revoked.offline.ui" | rg -q -F 'Waiting for Shizuku'
+snapshot revoked.offline
+unchanged "$baseline" "$evidence/revoked.offline-arena"
+cp "$evidence/revoked.first.task" "$evidence/restored.first.task"
+serve restored 18491 malformed
+authority_on restored
+launch restored
+await_count restored HELD_REQUEST 1
+checkpoint restored.running running 2 "$held"
+compare_attempt "$evidence/restored.first.task" "$evidence/restored.running.task" retry
+release restored
+complete restored malformed 2 1
+
+device unroot > "$evidence/unroot.txt" 2>&1
+device wait-for-device
+device shell id -u | tr -d '\r' | rg -x 2000
+setglobal rooted = false
+sha256sum "$evidence/installed.apk" "$server" > "$evidence/sha256.txt"
+find "$evidence" -maxdepth 1 -type f -name '*.task' -exec sha256sum '{}' + >> "$evidence/sha256.txt"
+printf 'schema\tib-held-investigation-v1\napi\t%s\nhost_loss_and_authority_return\tPASS\nActivity_replacement_same_attempt\tPASS\ncancel_and_immediate_read\tPASS\nBinder_worker_death\tPASS\nrevocation_and_restoration\tPASS\none_publication_each\tPASS\norigin_down_offline_history_and_original_bytes\tPASS\nphysical_C67\tNOT_RUN\nphysical_TAB_P10\tNOT_RUN\n' \
+  "$[ENV.AICI_EXPECTED_ANDROID_API]" > "$evidence/receipt.tsv"
+cat "$evidence/receipt.tsv"
