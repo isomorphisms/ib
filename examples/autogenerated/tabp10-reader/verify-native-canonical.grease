@@ -90,6 +90,20 @@ rg -x -F 'STAGE immutable receipt no-replace preserves previous bytes' "$evidenc
 rg -F 'Assertion' "$evidence/receipt-replace-mutant.txt" | rg -F 'publication != 0'
 var oracle = "$repository/.tools/reader-acceptance/ib-source/verify.sh"
 test -s "$oracle"
+# Bind the independent readback to each history occurrence in the delayed
+# investigation. Generation 3 was cancelled and 9 exhausted both attempts.
+var arena = "$evidence/investigation/arena"
+mkdir -m 700 "$arena/staging"
+var position = 6
+for generation in 1 2 4 5 6 7 8 {
+  var source_id = $(awk -F '\t' -v row="$position" -v expected="$generation" '
+    NR==row && NF==2 && $2==expected {print $1;seen=1}
+    END {if(NR!=13 || seen!=1)exit 1}' "$arena/last-source")
+  sh "$oracle" "$arena" "$source_id" "$generation" "https://example.com/doc/$generation" \
+    >> "$evidence/investigation/independent.tsv"
+  setvar position = position + 1
+}
+test "$(rg -c '^PASS\tib-source-v2-admitted\t' "$evidence/investigation/independent.tsv")" = 7
 env IB_APPEND_ARENA="$evidence/appendfat-arena" IB_ARENA_SLICE="$evidence/arena-slice" \
   IB_TEST_VERIFIED_ARENA_PIPE="$native/source-owner-test" IB_AICI_SOURCE_VERIFY="$oracle" \
   sh "$repository/tests/test_android_arena_source_owner.sh" > "$evidence/readback.txt" 2>&1
