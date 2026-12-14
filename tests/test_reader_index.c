@@ -60,6 +60,114 @@ static void leaf(int root, const char *name, const char *bytes, size_t size) {
     assert(close(fd) == 0);
 }
 
+static void checkpoint_matches(int root, const ib_reader_checkpoint *expected) {
+    ib_reader_checkpoint found;
+    assert(ib_reader_checkpoint_read(root, &found) == 0);
+    assert(!strcmp(found.task, expected->task) && !strcmp(found.result, expected->result));
+    assert(!strcmp(found.attempt, expected->attempt) && !strcmp(found.url, expected->url));
+    assert(found.generation == expected->generation && found.attempts == expected->attempts);
+    assert(!strcmp(found.phase, expected->phase));
+}
+
+static void checkpoint_refused(int root, const ib_reader_checkpoint *replacement) {
+    ib_reader_checkpoint found;
+    memset(&found, 0xab, sizeof(found));
+    assert(ib_reader_checkpoint_read(root, &found) == -1);
+    for (size_t i = 0; i < sizeof(found); ++i) assert(((unsigned char *)&found)[i] == 0);
+    assert(ib_reader_checkpoint_write(root, replacement) == -1);
+}
+
+static void checkpoint_cases(int root) {
+    puts("STAGE investigation roundtrip and interruption before and after rename");
+    ib_reader_checkpoint planned = {0};
+    assert(ib_reader_checkpoint_read(root, &planned) == 1);
+    memset(planned.task, 'a', 48);
+    memset(planned.result, 'b', 48);
+    strcpy(planned.attempt, "-");
+    planned.generation = 701;
+    strcpy(planned.phase, "planned");
+    strcpy(planned.url, "https://example.org/held#part2");
+    fault = SHORT_WRITES;
+    mode_t previous_mask = umask(0777);
+    assert(ib_reader_checkpoint_write(root, &planned) == 0);
+    umask(previous_mask);
+    fault = NONE;
+    checkpoint_matches(root, &planned);
+    ib_reader_checkpoint running = planned;
+    strcpy(running.phase, "running");
+    memset(running.attempt, '9', 48);
+    running.attempts = 1;
+    const enum fault faults[] = {FULL, PARTIAL_FULL, FILE_SYNC, RENAME_DENIED};
+    for (size_t i = 0; i < sizeof(faults)/sizeof(faults[0]); ++i) {
+        fault = faults[i]; writes = 0;
+        assert(ib_reader_checkpoint_write(root, &running) == -1);
+        fault = NONE;
+        checkpoint_matches(root, &planned);
+    }
+    fault = DIRECTORY_SYNC;
+    assert(ib_reader_checkpoint_write(root, &running) == -1);
+    fault = NONE;
+    checkpoint_matches(root, &running);
+    ib_reader_checkpoint maximum = running;
+    maximum.attempts = maximum.generation = INT32_MAX;
+    strcpy(maximum.phase, "cancelled");
+    memset(maximum.url + 20, 'x', sizeof(maximum.url) - 21);
+    assert(ib_reader_checkpoint_write(root, &maximum) == 0);
+    checkpoint_matches(root, &maximum);
+    maximum.url[2048] = 'x';
+    assert(ib_reader_checkpoint_write(root, &maximum) == -1);
+    maximum = running;
+    maximum.attempts = 0;
+    assert(ib_reader_checkpoint_write(root, &maximum) == -1);
+    maximum = running;
+    maximum.task[48] = 'x';
+    assert(ib_reader_checkpoint_write(root, &maximum) == -1);
+    puts("STAGE investigation unsafe paths and malformed checkpoints fail closed");
+    assert(linkat(root, "investigation", root, "alias", 0) == 0);
+    checkpoint_refused(root, &planned);
+    assert(unlinkat(root, "alias", 0) == 0);
+    assert(fchmodat(root, "investigation", 0700, 0) == 0);
+    checkpoint_refused(root, &planned);
+    assert(fchmodat(root, "investigation", 0600, 0) == 0);
+    assert(unlinkat(root, "investigation", 0) == 0);
+    assert(symlinkat("last-source", root, "investigation") == 0);
+    checkpoint_refused(root, &planned);
+    assert(unlinkat(root, "investigation", 0) == 0);
+    assert(ib_reader_checkpoint_write(root, &running) == 0);
+    int fd = openat(root, "investigation", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    assert(fd >= 0 && pwrite(fd, "c", 1, 8) == 1 && close(fd) == 0);
+    checkpoint_refused(root, &planned);
+    char bytes[2400] = {0}, digest[65];
+    leaf(root, "investigation", bytes, sizeof(bytes));
+    checkpoint_refused(root, &planned);
+    leaf(root, "investigation", "IBWORK1\n", 8);
+    checkpoint_refused(root, &planned);
+    /* These have valid digests. The structural checks must refuse them. */
+    const char *bad[] = {
+        "-\n0\n0\nplanned\nhttps://example.org/\n",
+        "-\n02\n0\nplanned\nhttps://example.org/\n",
+        "-\n1\n2147483648\nwaiting\nhttps://example.org/\n",
+        "-\n1\n1\nrunning\nhttps://example.org/\n",
+        "-\n1\n0\nretry\nhttps://example.org/\n",
+        "-\n1\n0\nplanned\nfile:///data/\n",
+        "-\n1\n0\nplanned\nhttps://name@example.org/\n",
+        "-\n1\n0\nplanned\nhttps://example.org/ two\n",
+        "-\n1\n0\nplanned\nhttps://example.org/\nextra\n",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0\n1\n1\nrunning\nhttp://example.org/\n"
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) {
+        int n = snprintf(bytes, sizeof(bytes), "IBWORK1\n%s\n%s\n%s", planned.task, planned.result, bad[i]);
+        assert(n > 0 && (size_t)n + 65U < sizeof(bytes));
+        ib_reader_sha256_hex((unsigned char *)bytes, (size_t)n, digest);
+        memcpy(bytes + n, digest, 64);
+        bytes[n + 64] = '\n';
+        leaf(root, "investigation", bytes, (size_t)n + 65U);
+        checkpoint_refused(root, &planned);
+    }
+    current(root, "legacy", 1, 0);
+    puts("PASS independent investigation checkpoint durability, bounds and refusal");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     char directory[] = "/tmp/ib-reader-index-test.XXXXXX";
@@ -145,6 +253,7 @@ int main(void) {
     assert(ib_reader_index_publish(root, &migrated) == 0);
     assert(ib_reader_index_read(root, 0, &observed) == 0 && !strcmp(observed.journal, migrated.journal));
     assert(ib_reader_index_read(root, 1, &observed) == 0 && !observed.journal[0]);
+    checkpoint_cases(root);
     close(root);
     puts("PASS actual reader index durability faults and previous-head recovery");
     return 0;

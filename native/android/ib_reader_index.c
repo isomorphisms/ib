@@ -1,4 +1,4 @@
-/* Narrow filesystem/byte ABI for the checked reader's opaque history. */
+/* Narrow filesystem/byte ABI for reader history and investigation checkpoints. */
 #define _GNU_SOURCE
 #include "ib_reader_index.h"
 #include "ib_reader_pfd.h"
@@ -13,7 +13,9 @@
 #include <unistd.h>
 
 #define INDEX_CAP (IB_READER_JOURNAL_CAP + 256U)
+#define CHECKPOINT_CAP 2304U
 static const char *const names[] = {"last-source", "last-source.previous"};
+static const char checkpoint_name[] = "investigation";
 
 static int private_root(int fd) {
     struct stat s;
@@ -45,17 +47,16 @@ static int valid_journal(const char *journal) {
 /* Invalid ordinary contents differ from unsafe file authority. A torn owned
  * head can recover; an alias, symlink or permissive file cannot be replaced
  * as though it were a valid current head. 1 means absent, -2 unsafe. */
-static int read_leaf(int root, const char *name, ib_reader_index *out,
-                     char bytes[INDEX_CAP + 1U], size_t *size) {
-    memset(out, 0, sizeof(*out));
-    *size = 0;
+static int verified_leaf(int root, const char *name, char *bytes, size_t capacity,
+                         int strict_mode, size_t *verified_size) {
     int fd = openat(root, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT ? 1 : -2;
     struct stat s;
     int safe = fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && s.st_uid == geteuid() &&
-        s.st_nlink == 1 && (s.st_mode & 077U) == 0;
+        s.st_nlink == 1 && (s.st_mode & 077U) == 0 &&
+        (!strict_mode || (s.st_mode & 07777U) == 0600);
     if (!safe) { close(fd); return -2; }
-    int ok = s.st_size > 0 && (uint64_t)s.st_size <= INDEX_CAP;
+    int ok = s.st_size > 0 && (uint64_t)s.st_size <= capacity;
     size_t used = 0;
     while (ok && used < (size_t)s.st_size) {
         ssize_t n = read(fd, bytes + used, (size_t)s.st_size - used);
@@ -73,6 +74,18 @@ static int read_leaf(int root, const char *name, ib_reader_index *out,
     char actual[65];
     ib_reader_sha256_hex((unsigned char *)bytes, prefix, actual);
     if (memcmp(actual, bytes + prefix, 64)) return -1;
+    *verified_size = used;
+    return 0;
+}
+
+static int read_leaf(int root, const char *name, ib_reader_index *out,
+                     char bytes[INDEX_CAP + 1U], size_t *size) {
+    memset(out, 0, sizeof(*out));
+    *size = 0;
+    size_t used;
+    int status = verified_leaf(root, name, bytes, INDEX_CAP, 0, &used);
+    if (status != 0) return status;
+    size_t prefix = used - 65U;
     int legacy = !memcmp(bytes, "IBLAST1\n", 8);
     if (!legacy && memcmp(bytes, "IBLAST2\n", 8)) return -1;
     char *id_end = memchr(bytes + 8, '\n', prefix - 8U);
@@ -149,7 +162,7 @@ static int atomic_leaf(int root, const char *name, const char *bytes, size_t siz
     if (n < 1 || (size_t)n >= sizeof(temporary)) return -1;
     int fd = openat(root, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
-    int ok = write_all(fd, bytes, size) == 0 && fsync(fd) == 0;
+    int ok = fchmod(fd, 0600) == 0 && write_all(fd, bytes, size) == 0 && fsync(fd) == 0;
     if (close(fd) != 0) ok = 0;
     if (ok) ok = renameat(root, temporary, root, name) == 0 && fsync(root) == 0;
     if (!ok) (void)unlinkat(root, temporary, 0); /* Only this operation's leaf. */
@@ -173,4 +186,91 @@ int ib_reader_index_publish(int root, const ib_reader_index *index) {
         (old_size != (size_t)prefix + 65U || memcmp(old_bytes, bytes, old_size)) &&
         atomic_leaf(root, names[1], old_bytes, old_size) != 0) return -1;
     return atomic_leaf(root, names[0], bytes, (size_t)prefix + 65U);
+}
+
+static int checkpoint_identity(const char id[49]) {
+    if (id[48] != 0) return 0;
+    for (size_t i = 0; i < 48; ++i)
+        if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f'))) return 0;
+    return 1;
+}
+
+static int valid_checkpoint(const ib_reader_checkpoint *value) {
+    if (!checkpoint_identity(value->task) || !checkpoint_identity(value->result) ||
+        !value->generation || value->generation > INT32_MAX || value->attempts > INT32_MAX ||
+        (value->attempts ? !checkpoint_identity(value->attempt) :
+            (value->attempt[0] != '-' || value->attempt[1] != 0))) return 0;
+    const char *phase = value->phase;
+    if (!memchr(phase, 0, sizeof(value->phase)) ||
+        (strcmp(phase, "planned") && strcmp(phase, "running") && strcmp(phase, "waiting") &&
+         strcmp(phase, "committed") && strcmp(phase, "presented") && strcmp(phase, "cancelled") &&
+         strcmp(phase, "manual"))) return 0;
+    const char *url = value->url;
+    size_t length = strnlen(url, sizeof(value->url));
+    size_t start = !strncmp(url, "https://", 8) ? 8U : !strncmp(url, "http://", 7) ? 7U : 0U;
+    if (!start || length <= start || length == sizeof(value->url) || strchr("/?#", url[start])) return 0;
+    for (size_t i = start; i < length; ++i)
+        if ((unsigned char)url[i] < 33 || (unsigned char)url[i] > 126) return 0;
+    /* Never checkpoint URL credentials. Full navigation policy is checked separately. */
+    return !memchr(url + start, '@', strcspn(url + start, "/?#"));
+}
+
+static int checkpoint_number(const char *text, uint32_t *out) {
+    if (!*text || (*text == '0' && text[1])) return 0;
+    uint64_t value = 0;
+    for (; *text; ++text) {
+        if (*text < '0' || *text > '9') return 0;
+        value = value * 10U + (unsigned)(*text - '0');
+        if (value > INT32_MAX) return 0;
+    }
+    *out = (uint32_t)value;
+    return 1;
+}
+
+int ib_reader_checkpoint_read(int root, ib_reader_checkpoint *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!private_root(root)) return -1;
+    char bytes[CHECKPOINT_CAP + 1U];
+    size_t used;
+    int status = verified_leaf(root, checkpoint_name, bytes, CHECKPOINT_CAP, 1, &used);
+    if (status != 0) return status == 1 ? 1 : -1;
+    bytes[used - 65U] = 0;
+    char *fields[8], *cursor = bytes;
+    for (size_t i = 0; i < 8; ++i) {
+        fields[i] = cursor;
+        char *end = strchr(cursor, '\n');
+        if (!end) return -1;
+        *end = 0;
+        cursor = end + 1;
+    }
+    ib_reader_checkpoint value = {0};
+    if (*cursor || strcmp(fields[0], "IBWORK1") ||
+        strlen(fields[1]) >= sizeof(value.task) || strlen(fields[2]) >= sizeof(value.result) ||
+        strlen(fields[3]) >= sizeof(value.attempt) || strlen(fields[6]) >= sizeof(value.phase) ||
+        strlen(fields[7]) >= sizeof(value.url) ||
+        !checkpoint_number(fields[4], &value.generation) ||
+        !checkpoint_number(fields[5], &value.attempts)) return -1;
+    strcpy(value.task, fields[1]);
+    strcpy(value.result, fields[2]);
+    strcpy(value.attempt, fields[3]);
+    strcpy(value.phase, fields[6]);
+    strcpy(value.url, fields[7]);
+    if (!valid_checkpoint(&value)) return -1;
+    *out = value;
+    return 0;
+}
+
+int ib_reader_checkpoint_write(int root, const ib_reader_checkpoint *value) {
+    ib_reader_checkpoint previous;
+    if (!value || !valid_checkpoint(value) || ib_reader_checkpoint_read(root, &previous) < 0) return -1;
+    char bytes[CHECKPOINT_CAP + 1U], digest[65];
+    int prefix = snprintf(bytes, sizeof(bytes), "IBWORK1\n%s\n%s\n%s\n%u\n%u\n%s\n%s\n",
+        value->task, value->result, value->attempt, value->generation, value->attempts,
+        value->phase, value->url);
+    if (prefix < 1 || (size_t)prefix > CHECKPOINT_CAP - 65U) return -1;
+    ib_reader_sha256_hex((unsigned char *)bytes, (size_t)prefix, digest);
+    memcpy(bytes + prefix, digest, 64);
+    bytes[prefix + 64] = '\n';
+    return atomic_leaf(root, checkpoint_name, bytes, (size_t)prefix + 65U);
 }
