@@ -152,7 +152,7 @@ static int atomic_leaf(int root, const char *name, const char *bytes, size_t siz
         used += (size_t)n;
     }
     static const char hex[] = "0123456789abcdef";
-    char identity[49], temporary[96];
+    char identity[49], temporary[160];
     for (unsigned i = 0; i < sizeof(random); ++i) {
         identity[2*i] = hex[random[i] >> 4];
         identity[2*i+1] = hex[random[i] & 15];
@@ -225,6 +225,51 @@ static int checkpoint_number(const char *text, uint32_t *out) {
     }
     *out = (uint32_t)value;
     return 1;
+}
+
+static int passage_name(char name[96], const char *id, uint32_t generation) {
+    if (!id || !valid_identity(id) || !generation || generation > INT32_MAX) return -1;
+    int n = snprintf(name, 96, "passage.%s.%u", id, generation);
+    return n > 0 && n < 96 ? 0 : -1;
+}
+
+int ib_reader_passage_read(int root, const char *id, uint32_t generation, ib_reader_passage *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    char name[96], bytes[193], prefix[96];
+    if (!private_root(root) || passage_name(name, id, generation)) return -1;
+    size_t size;
+    int status = verified_leaf(root, name, bytes, sizeof(bytes) - 1, 1, &size);
+    if (status) return status == 1 ? 1 : -1;
+    bytes[size - 66] = 0;
+    int n = snprintf(prefix, sizeof(prefix), "IBPOS1\n%s\n%u\n", id, generation);
+    if (n <= 0 || (size_t)n >= sizeof(prefix) || strncmp(bytes, prefix, (size_t)n)) return -1;
+    char *position = bytes + n, *block = strchr(position, '\n');
+    if (!block) return -1;
+    *block++ = 0;
+    uint32_t offset, label;
+    if (!checkpoint_number(position, &offset) || !checkpoint_number(block, &label) ||
+        offset >= 2097152U || !label || label > 65536U) return -1;
+    strcpy(out->source_id, id);
+    out->generation = generation;
+    out->codepoint = offset;
+    out->block = label;
+    return 0;
+}
+
+int ib_reader_passage_write(int root, const ib_reader_passage *value) {
+    char name[96], bytes[193], digest[65];
+    ib_reader_passage prior;
+    if (!value || passage_name(name, value->source_id, value->generation) ||
+        value->codepoint >= 2097152U || !value->block || value->block > 65536U ||
+        ib_reader_passage_read(root, value->source_id, value->generation, &prior) < 0) return -1;
+    int n = snprintf(bytes, sizeof(bytes), "IBPOS1\n%s\n%u\n%u\n%u\n", value->source_id,
+        value->generation, value->codepoint, value->block);
+    if (n <= 0 || (size_t)n > sizeof(bytes) - 66U) return -1;
+    ib_reader_sha256_hex((const unsigned char *)bytes, (size_t)n, digest);
+    memcpy(bytes + n, digest, 64);
+    bytes[n + 64] = '\n';
+    return atomic_leaf(root, name, bytes, (size_t)n + 65U);
 }
 
 int ib_reader_checkpoint_read(int root, ib_reader_checkpoint *out) {

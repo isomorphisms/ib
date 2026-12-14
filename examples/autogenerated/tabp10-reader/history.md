@@ -1,5 +1,21 @@
 # Checked retained navigation in the maintained reader
 
+## Citation return (#179)
+
+The link tap is a UTF-16 boundary in an admitted SelectionProjection. Idriç
+checks the boundary and destination together, then derives a decoded source
+codepoint and one-based text block number. A passage belongs to the retained
+source identity and generation. The block number is a label only. On a fresh
+projection of the same immutable source, compute the UTF-16 coordinate again.
+Refuse surrogate interiors, stale layouts, out-of-bounds coordinates and
+non-link rows. The existing history cursor supplies nested return order.
+
+The Android adapter carries a tap only through its synchronous dispatch.
+The read worker persists the source coordinate in a separate private,
+digest-checked atomic file so neither the 128-entry cursor nor pixel offsets
+own it. Old histories require no migration. An invalid hint never authorizes
+an open, changes the document bytes or suppresses its original URL fragment.
+
 The reader needs Back and Forward over independently verified retained source
 occurrences. `IB.History` owns imported visit/search metadata and chronology;
 it has no selected retained-source generation or Back/Forward cursor. The

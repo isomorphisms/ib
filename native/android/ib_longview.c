@@ -511,6 +511,7 @@ static void lv_surfaces(JNIEnv *env, jobject activity, int visible) {
     lv_visibility(env, lv_view(env, activity, LV_FORWARD_BUTTON), visible ? 8 : 0);
     if (visible) {
         lv_visibility(env, lv_view(env, activity, LV_WORKBENCH_SCROLL), 8);
+        lv_visibility(env, lv_view(env, activity, 0x7f030025), 8);
         jobject button ← lv_view(env, activity, LV_WORKBENCH_BUTTON);
         jmethodID set ← lv_method(env, "android/widget/TextView", "setText", "(Ljava/lang/CharSequence;)V");
         jstring label ← button && set ? (*env)->NewStringUTF(env, "History") : NULL;

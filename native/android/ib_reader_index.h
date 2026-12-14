@@ -29,6 +29,13 @@ typedef struct {
 } ib_visit_page;
 int ib_visit_append(int root, const ib_reader_index *index, const char *fields);
 int ib_visit_find(int root, const char *query, uint32_t cursor, ib_visit_page *page);
+/* A private reading-position hint. It grants no source admission. */
+typedef struct {
+    char source_id[65];
+    uint32_t generation, codepoint, block;
+} ib_reader_passage;
+int ib_reader_passage_read(int root_fd, const char *id, uint32_t generation, ib_reader_passage *out);
+int ib_reader_passage_write(int root_fd, const ib_reader_passage *value);
 
 /* One private IBWORK1 record, independent of the last readable source.
  * The reader host serializes updates. Longview owns allowed transitions.

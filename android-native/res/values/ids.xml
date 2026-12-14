@@ -29,4 +29,5 @@
     <item type="id" name="protected_panel" />
     <item type="id" name="protected_status" />
     <item type="id" name="protected_webview" />
+    <item type="id" name="origin_button" />
 </resources>

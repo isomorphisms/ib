@@ -217,6 +217,35 @@ static void visit_cases(int root) {
     puts("PASS 135 archived visits, repeated generations, pagination, torn tail, unsafe files and corruption");
 }
 
+static void passage_cases(int root) {
+    ib_reader_passage outer = {"paper", 5, 1234, 17}, inner = {"notes", 2, 0, 1}, loaded;
+    assert(ib_reader_passage_read(root, "paper", 5, &loaded) == 1);
+    assert(ib_reader_passage_write(root, &outer) == 0);
+    assert(ib_reader_passage_write(root, &inner) == 0);
+    assert(ib_reader_passage_read(root, "paper", 6, &loaded) == 1);
+    assert(ib_reader_passage_read(root, "notes", 2, &loaded) == 0);
+    assert(loaded.codepoint == 0 && loaded.block == 1);
+    assert(ib_reader_passage_read(root, "../secret", 5, &loaded) < 0);
+    assert(ib_reader_passage_read(root, "paper", 5, &loaded) == 0);
+    assert(loaded.codepoint == 1234 && loaded.block == 17);
+    fault = FILE_SYNC;
+    outer.codepoint = 4567;
+    assert(ib_reader_passage_write(root, &outer) < 0);
+    fault = NONE;
+    assert(ib_reader_passage_read(root, "paper", 5, &loaded) == 0 && loaded.codepoint == 1234);
+    assert(ib_reader_passage_write(root, &outer) == 0);
+    assert(ib_reader_passage_read(root, "paper", 5, &loaded) == 0 && loaded.codepoint == 4567);
+    assert(renameat(root, "passage.paper.5", root, "passage.paper.6") == 0);
+    assert(ib_reader_passage_read(root, "paper", 6, &loaded) < 0 && !loaded.block);
+    assert(symlinkat("last-source", root, "passage.paper.5") == 0);
+    assert(ib_reader_passage_write(root, &outer) < 0);
+    int fd = openat(root, "passage.notes.2", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    assert(fd >= 0 && pwrite(fd, "X", 1, 1) == 1 && close(fd) == 0);
+    assert(ib_reader_passage_read(root, "notes", 2, &loaded) < 0 && !loaded.block);
+    current(root, "legacy", 1, 0);
+    puts("PASS reader passage nesting, generation identity, restart and faults");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     char directory[] = "/tmp/ib-reader-index-test.XXXXXX";
@@ -304,6 +333,7 @@ int main(void) {
     assert(ib_reader_index_read(root, 1, &observed) == 0 && !observed.journal[0]);
     checkpoint_cases(root);
     visit_cases(root);
+    passage_cases(root);
     close(root);
     puts("PASS actual reader index durability faults and previous-head recovery");
     return 0;

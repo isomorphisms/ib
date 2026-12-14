@@ -31,4 +31,5 @@
     <public type="id" name="protected_panel" id="0x7f030014" />
     <public type="id" name="protected_status" id="0x7f030015" />
     <public type="id" name="protected_webview" id="0x7f030016" />
+    <public type="id" name="origin_button" id="0x7f030025" />
 </resources>

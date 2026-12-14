@@ -100,4 +100,8 @@
             android:textColor="#F4F4F4" android:textIsSelectable="true" android:fontFamily="sans"
             android:paddingBottom="40dp" />
     </ScrollView>
+    <Button android:id="@id/origin_button" android:layout_width="wrap_content"
+        android:layout_height="48dp" android:layout_gravity="start" android:layout_marginStart="12dp"
+        android:visibility="gone" android:onClick="onClick" android:saveEnabled="false"
+        android:textSize="14sp" android:textColor="#D4E7FF" android:maxLines="1" android:ellipsize="end" />
 </LinearLayout>

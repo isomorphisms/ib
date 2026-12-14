@@ -74,6 +74,7 @@ typedef struct {
     ib_search_stage *stage;
     int storage_full;
     reader_target targets[IB_DOM_MAX_TARGETS];
+    ib_reader_passage departure;
 } reader_job;
 
 static struct {
@@ -100,6 +101,8 @@ static struct {
     int restore_after_retirement;
     int refresh_after_retirement;
     unsigned transfers;
+    uint64_t presented_epoch;
+    ib_reader_passage presented;
     ib_ingress_arena arena;
     ib_arena_source_owner sources;
 } application = { .mutex = PTHREAD_MUTEX_INITIALIZER };
@@ -122,6 +125,23 @@ static int64_t reader_micros(void) {
 
 static int root_fd(void) {
     return open(application.root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+}
+
+void ib_reader_clear_passage_owner(void) {
+    pthread_mutex_lock(&application.mutex);
+    memset(&application.presented, 0, sizeof(application.presented));
+    pthread_mutex_unlock(&application.mutex);
+}
+
+void ib_reader_mark_departure(jint codepoint, jint block) {
+    pthread_mutex_lock(&application.mutex);
+    application.presented.block = 0;
+    if (codepoint >= 0 && block > 0 && application.presented.generation &&
+        application.presented_epoch == application.activity_epoch) {
+        application.presented.codepoint = (uint32_t)codepoint;
+        application.presented.block = (uint32_t)block;
+    }
+    pthread_mutex_unlock(&application.mutex);
 }
 
 /* One stable derivative key for an investigation's browser snapshot. The
@@ -339,6 +359,21 @@ static int start_job(JNIEnv *e, reader_job *job) {
 }
 
 
+JNIEXPORT jint JNICALL
+Java_org_isomorphisms_ib_ReaderBridge_savedPassage(JNIEnv *e, jclass type, jstring identity,
+                                                  jint generation, jint label) {
+    (void)type;
+    char id[65];
+    if (generation <= 0 || !ascii(e, identity, id, sizeof(id))) return -1;
+    ib_reader_passage value;
+    int root = root_fd();
+    if (root < 0) return -1;
+    int result = ib_reader_passage_read(root, id, (uint32_t)generation, &value);
+    close(root);
+    if (result != 0) return -1;
+    return label ? (jint)value.block : (jint)value.codepoint;
+}
+
 /* Byte-verified index contents are still untrusted navigation semantics.
  * Invoke the maintained checked owner; never parse an IBH journal in C. */
 static int checked_retained_history(JNIEnv *e, const char *id, uint32_t generation,
@@ -445,6 +480,10 @@ Java_org_isomorphisms_ib_ReaderBridge_acknowledge(JNIEnv *e, jclass type, jstrin
                  ib_reader_set_phase(root, &job->work, "presented") == 0 &&
                  (!bytes[0] || ib_visit_append(root, &index, bytes) == 0);
         if (root >= 0) close(root);
+        application.presented_epoch = job->epoch;
+        strcpy(application.presented.source_id, job->id);
+        application.presented.generation = ok ? job->source_generation : 0;
+        application.presented.block = 0;
     }
     pthread_mutex_unlock(&application.mutex);
     return ok ? 0 : -1;
@@ -525,6 +564,11 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
     int queued = !retained && application.transfers != 0;
     if (ok) {
         application.active = job;
+        if (!saved && application.presented.block &&
+            application.presented_epoch == application.activity_epoch) {
+            job->departure = application.presented;
+            application.presented.block = 0;
+        }
         ib_arena_source_owner_want(&application.sources, job->navigation);
         ib_reader_source_want(&job->source, job->navigation);
     }
@@ -1105,6 +1149,12 @@ Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
     pthread_mutex_lock(&application.mutex);
     int current = current_work_locked(job);
     pthread_mutex_unlock(&application.mutex);
+    if (current && job->departure.block) {
+        int root = root_fd();
+        if (root < 0 || ib_reader_passage_write(root, &job->departure) != 0)
+            __android_log_print(ANDROID_LOG_WARN, "IBReader", "Link origin could not be saved");
+        if (root >= 0) close(root);
+    }
     int acquired = current && job->retained ?
         checked_retained_history(e, job->id, job->source_generation, job->index.journal) : 0;
     if (current && !job->retained) {

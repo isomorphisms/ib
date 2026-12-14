@@ -169,6 +169,8 @@ metric_measure : MetricsReference → Text → Int32
 set_document_title : ActivityReference → Text → PrimIO ()
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:scrollAnchor:(Landroid/app/Activity;I)I"
 scroll_fragment_target : ActivityReference → Int32 → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:savedPassage:(Ljava/lang/String;II)I"
+saved_link_passage : Text → Int32 → Int32 → PrimIO Int32
 
 -- Stable resource IDs are checked against android-native/res/values/public.xml.
 reader_layout : Int32
@@ -203,6 +205,8 @@ protected_open_button : Int32
 protected_open_button = 2130903058
 protected_resume_button : Int32
 protected_resume_button = 2130903059
+origin_button : Int32
+origin_button = 2130903077
 
 %export "dex:longview_read_method"
 longview_read_method : Text → Int32
@@ -356,6 +360,10 @@ copy_reader_selection = copy_source_selection
 reader_link_at : Text → Text → Text → Int32 → Text
 reader_link_at = selection_link_at
 
+%export "dex:reader_link_departure"
+reader_link_departure : Text → Text → Text → Int32 → Text
+reader_link_departure = link_departure
+
 style_regions : ActivityReference → List DisplayRegion → IO Bool
 style_regions activity [] = pure True
 style_regions activity (region :: rest) = do
@@ -413,6 +421,18 @@ show_history_controls : ActivityReference → BrowserHistory → IO ()
 show_history_controls activity history = do
   enable_history_control activity back_button (available (history_back history))
   enable_history_control activity forward_button (available (history_forward history))
+  origin ← primIO (find_reader_view activity origin_button)
+  block ← case history_back history of
+    Nothing ⇒ pure (-1)
+    Just prior ⇒ case history_current prior of
+      Nothing ⇒ pure (-1)
+      Just previous ⇒ primIO (saved_link_passage (retained_identity previous)
+        (cast (retained_generation previous)) 1)
+  if block > 0
+    then do
+      write_view_text activity origin_button ("↩ Back to passage " ++ cast block)
+      primIO (set_reader_view_visibility origin 0)
+    else primIO (set_reader_view_visibility origin 8)
 
 has_address_prefix : Text → Text → Bool
 has_address_prefix prefix address =
@@ -568,7 +588,9 @@ present_bound_document activity document history projection target source_id gen
                     has_address_prefix "https://www.google.com/goto?" requested
               then document.source_result.evidence.resolved_url else requested
       write_view_text activity reader_input input
-      positioned ← primIO (scroll_fragment_target activity target)
+      origin ← primIO (saved_link_passage source_id (cast document.source_result.evidence.source_generation) 0)
+      let restored_target = passage_display_offset projection origin target
+      positioned ← primIO (scroll_fragment_target activity restored_target)
       saved ← if positioned ≟ 0
         then primIO (acknowledge_presented_source source_id generation (history_text history)
           (visit_fields title document.source_result.evidence.resolved_url (projected_source projection)))
@@ -577,6 +599,8 @@ present_bound_document activity document history projection target source_id gen
         else do
           enable_history_control activity back_button False
           enable_history_control activity forward_button False
+          control ← primIO (find_reader_view activity origin_button)
+          primIO (set_reader_view_visibility control 8)
       let acquired = case document.source_result.evidence.provenance of
             RenderedBrowserDom _ ⇒ "Google results — browser rendered; links verified through ICU."
             OriginalIcuResponse _ ⇒ if is_google_search_address requested
@@ -952,7 +976,7 @@ receive_reader_action activity clicked = do
               restored ← primIO restore_committed_source
               if restored ≟ 0 then write_view_text activity reader_status "Reflowing the retained document…"
                 else reader_acquisition_failed activity "No retained readable document is ready for reflow."
-            else if identity ≟ back_button then move_history activity True
+            else if identity ≟ back_button || identity ≟ origin_button then move_history activity True
               else if identity ≟ forward_button then move_history activity False
                 else if identity ≟ cancel_button then do
                   cancelled ← primIO (cancel_acquisition activity)
