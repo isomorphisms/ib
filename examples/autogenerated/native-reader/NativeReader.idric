@@ -364,17 +364,6 @@ reader_link_at = selection_link_at
 reader_link_departure : Text → Text → Text → Int32 → Text
 reader_link_departure = link_departure
 
-style_regions : ActivityReference → List DisplayRegion → IO Bool
-style_regions activity [] = pure True
-style_regions activity (region :: rest) = do
-  marked ← if region.first_utf16 < region.after_utf16 &&
-      (region.destination /= "" || region.heading > 0)
-    then primIO (mark_projected_text activity (cast region.first_utf16)
-      (cast region.after_utf16) (if region.destination /= "" then 0 else region.heading))
-    else pure 0
-  remaining ← style_regions activity rest
-  pure (marked ≟ 0 && remaining)
-
 layout_fits : MetricsReference → Int32 → PrepaintLayout → Bool
 layout_fits metric width layout =
   all (\block => all (\line => metric_measure metric line.visible_text <= width) block.text_lines)
@@ -416,23 +405,6 @@ enable_history_control activity identity enabled = do
 available : Maybe value → Bool
 available Nothing = False
 available (Just _) = True
-
-show_history_controls : ActivityReference → BrowserHistory → IO ()
-show_history_controls activity history = do
-  enable_history_control activity back_button (available (history_back history))
-  enable_history_control activity forward_button (available (history_forward history))
-  origin ← primIO (find_reader_view activity origin_button)
-  block ← case history_back history of
-    Nothing ⇒ pure (-1)
-    Just prior ⇒ case history_current prior of
-      Nothing ⇒ pure (-1)
-      Just previous ⇒ primIO (saved_link_passage (retained_identity previous)
-        (cast (retained_generation previous)) 1)
-  if block > 0
-    then do
-      write_view_text activity origin_button ("↩ Back to passage " ++ cast block)
-      primIO (set_reader_view_visibility origin 0)
-    else primIO (set_reader_view_visibility origin 8)
 
 has_address_prefix : Text → Text → Bool
 has_address_prefix prefix address =
@@ -564,71 +536,166 @@ load_google_targets source identity navigation index (S remaining) = do
       later ← load_google_targets source identity navigation (S index) remaining
       pure (map (target ::) later)
 
-present_bound_document : ActivityReference → HtmlPrepaintLayout → BrowserHistory →
-  SelectionProjection → Int32 → Text → Int32 → Text → IO ()
-present_bound_document activity document history projection target source_id generation bindings = do
+-- The job carries an in-memory, single-use projection. No Activity or View
+-- is needed to fill it. This object is never persisted or accepted via Intent.
+%foreign "dex:construct:Landroid/os/Bundle;:<init>:()V"
+new_projection_plan : PrimIO SavedStateReference
+%foreign "dex:virtual:Landroid/os/Bundle;:putString:(Ljava/lang/String;Ljava/lang/String;)V"
+stage_text : SavedStateReference → Text → Text → PrimIO ()
+%foreign "dex:virtual:Landroid/os/Bundle;:putInt:(Ljava/lang/String;I)V"
+stage_integer : SavedStateReference → Text → Int32 → PrimIO ()
+%foreign "dex:virtual:Landroid/os/Bundle;:getString:(Ljava/lang/String;)Ljava/lang/String;"
+staged_text : SavedStateReference → Text → PrimIO Text
+%foreign "dex:virtual:Landroid/os/Bundle;:getInt:(Ljava/lang/String;)I"
+staged_integer : SavedStateReference → Text → PrimIO Int32
+
+-- Save only regions with a visual effect. Plain paragraphs need no UI calls.
+stage_styles : SavedStateReference → Number → List DisplayRegion → IO ()
+stage_styles plan count [] = primIO (stage_integer plan "styles" (cast count))
+stage_styles plan count (region :: rest) =
+  if region.first_utf16 < region.after_utf16 &&
+      (region.destination /= "" || region.heading > 0)
+    then do
+      let key = cast count
+      primIO (stage_integer plan ("from" ++ key) (cast region.first_utf16))
+      primIO (stage_integer plan ("to" ++ key) (cast region.after_utf16))
+      primIO (stage_integer plan ("style" ++ key) (if region.destination /= "" then 0 else region.heading))
+      stage_styles plan (S count) rest
+    else stage_styles plan count rest
+
+apply_styles : ActivityReference → SavedStateReference → Number → Number → IO Bool
+apply_styles activity plan index 0 = pure True
+apply_styles activity plan index (S remaining) = do
+  let key = cast index
+  first ← primIO (staged_integer plan ("from" ++ key))
+  after ← primIO (staged_integer plan ("to" ++ key))
+  style ← primIO (staged_integer plan ("style" ++ key))
+  marked ← primIO (mark_projected_text activity first after style)
+  later ← apply_styles activity plan (S index) remaining
+  pure (marked ≟ 0 && later)
+
+stage_history_controls : SavedStateReference → BrowserHistory → IO ()
+stage_history_controls plan history = do
+  let back = history_back history
+  primIO (stage_integer plan "back" (if available back then 1 else 0))
+  primIO (stage_integer plan "forward" (if available (history_forward history) then 1 else 0))
+  block ← case back of
+    Nothing ⇒ pure (-1)
+    Just prior ⇒ case history_current prior of
+      Nothing ⇒ pure (-1)
+      Just previous ⇒ primIO (saved_link_passage (retained_identity previous)
+        (cast (retained_generation previous)) 1)
+  primIO (stage_integer plan "origin" block)
+
+show_history_controls : ActivityReference → SavedStateReference → Bool → IO ()
+show_history_controls activity plan accepted = do
+  back ← primIO (staged_integer plan "back")
+  forward ← primIO (staged_integer plan "forward")
+  block ← primIO (staged_integer plan "origin")
+  enable_history_control activity back_button (accepted && back ≟ 1)
+  enable_history_control activity forward_button (accepted && forward ≟ 1)
+  origin ← primIO (find_reader_view activity origin_button)
+  if accepted && block > 0
+    then do
+      write_view_text activity origin_button ("↩ Back to passage " ++ cast block)
+      primIO (set_reader_view_visibility origin 0)
+    else primIO (set_reader_view_visibility origin 8)
+
+stage_document : HtmlPrepaintLayout → BrowserHistory → SelectionProjection →
+  Int32 → Text → Text → IO SavedStateReference
+stage_document document history projection target source_id bindings = do
+  plan ← primIO new_projection_plan
   let title = case document.source_result.revision.title of
         Nothing ⇒ "IB"
         Just value ⇒ value
-  shown ← if bindings ≟ "" then primIO (present_projected_text activity (projected_display projection)
-      (projected_source projection) (projected_coordinates projection))
-    else primIO (present_verified_text activity (projected_display projection)
-      (projected_source projection) (projected_coordinates projection) bindings)
-  if shown /= 0 then reader_acquisition_failed activity "Native source-linked presentation failed."
+  let requested = document.source_result.evidence.requested_url
+  let input = if is_google_search_address requested then
+        case original_google_query requested of
+          Right query ⇒ query
+          Left _ ⇒ requested
+        else if has_address_prefix "https://www.google.com/url?" requested ||
+                has_address_prefix "https://www.google.com/goto?" requested
+          then document.source_result.evidence.resolved_url else requested
+  let acquired = case document.source_result.evidence.provenance of
+        RenderedBrowserDom _ ⇒ "Google results — browser rendered; links verified through ICU."
+        OriginalIcuResponse _ ⇒ if is_google_search_address requested
+          then "Google results — retained ICU response."
+          else "Static HTML — scripts and forms are unavailable."
+  let source = projected_source projection
+  origin ← primIO (saved_link_passage source_id (cast document.source_result.evidence.source_generation) 0)
+  let position = passage_display_offset projection origin target
+  primIO (stage_text plan "error" "")
+  primIO (stage_text plan "title" title)
+  primIO (stage_text plan "input" input)
+  primIO (stage_text plan "status" acquired)
+  primIO (stage_text plan "source" source)
+  primIO (stage_text plan "text" (projected_display projection))
+  primIO (stage_text plan "coordinates" (projected_coordinates projection))
+  primIO (stage_text plan "bindings" bindings)
+  primIO (stage_text plan "history" (history_text history))
+  primIO (stage_text plan "visit" (visit_fields title document.source_result.evidence.resolved_url source))
+  primIO (stage_integer plan "target" position)
+  stage_history_controls plan history
+  stage_styles plan 0 (projected_regions projection)
+  pure plan
+
+refused_plan : Text → IO SavedStateReference
+refused_plan reason = do
+  plan ← primIO new_projection_plan
+  primIO (stage_text plan "error" reason)
+  pure plan
+
+%export "dex:reader_present_layout"
+reader_present_layout : ActivityReference → SavedStateReference → Text → Int32 → IO ()
+reader_present_layout activity plan source_id generation = do
+  reason ← primIO (staged_text plan "error")
+  if reason /= "" then reader_acquisition_failed activity reason
     else do
-      styled ← style_regions activity (projected_regions projection)
-      primIO (set_document_title activity title)
-      write_view_text activity reader_title title
-      let requested = document.source_result.evidence.requested_url
-      let input = if is_google_search_address requested then
-            case original_google_query requested of
-              Right query ⇒ query
-              Left _ ⇒ requested
-            else if has_address_prefix "https://www.google.com/url?" requested ||
-                    has_address_prefix "https://www.google.com/goto?" requested
-              then document.source_result.evidence.resolved_url else requested
-      write_view_text activity reader_input input
-      origin ← primIO (saved_link_passage source_id (cast document.source_result.evidence.source_generation) 0)
-      let restored_target = passage_display_offset projection origin target
-      positioned ← primIO (scroll_fragment_target activity restored_target)
-      saved ← if positioned ≟ 0
-        then primIO (acknowledge_presented_source source_id generation (history_text history)
-          (visit_fields title document.source_result.evidence.resolved_url (projected_source projection)))
-        else pure (-1)
-      if saved ≟ 0 then show_history_controls activity history
+      displayed ← primIO (staged_text plan "text")
+      source ← primIO (staged_text plan "source")
+      coordinates ← primIO (staged_text plan "coordinates")
+      bindings ← primIO (staged_text plan "bindings")
+      shown ← if bindings ≟ "" then primIO (present_projected_text activity displayed source coordinates)
+        else primIO (present_verified_text activity displayed source coordinates bindings)
+      if shown /= 0 then reader_acquisition_failed activity "Native source-linked presentation failed."
         else do
-          enable_history_control activity back_button False
-          enable_history_control activity forward_button False
-          control ← primIO (find_reader_view activity origin_button)
-          primIO (set_reader_view_visibility control 8)
-      let acquired = case document.source_result.evidence.provenance of
-            RenderedBrowserDom _ ⇒ "Google results — browser rendered; links verified through ICU."
-            OriginalIcuResponse _ ⇒ if is_google_search_address requested
-              then "Google results — retained ICU response."
-              else "Static HTML — scripts and forms are unavailable."
-      write_view_text activity reader_status
-        (if positioned /= 0 then "Document displayed; its fragment position could not be applied."
-         else if saved /= 0 then "Document displayed; saving its last-good source index failed."
-         else if not styled then "Static HTML loaded; native link/heading styling failed."
-         else acquired)
-      refusal ← pending_search_refusal activity
-      case refusal of
-        Just message ⇒ write_view_text activity reader_status message
-        Nothing ⇒ pure ()
+          count ← primIO (staged_integer plan "styles")
+          styled ← apply_styles activity plan 0 (cast count)
+          title ← primIO (staged_text plan "title")
+          primIO (set_document_title activity title)
+          write_view_text activity reader_title title
+          input ← primIO (staged_text plan "input")
+          write_view_text activity reader_input input
+          target ← primIO (staged_integer plan "target")
+          positioned ← primIO (scroll_fragment_target activity target)
+          history ← primIO (staged_text plan "history")
+          visit ← primIO (staged_text plan "visit")
+          saved ← if positioned ≟ 0
+            then primIO (acknowledge_presented_source source_id generation history visit)
+            else pure (-1)
+          show_history_controls activity plan (saved ≟ 0)
+          acquired ← primIO (staged_text plan "status")
+          write_view_text activity reader_status
+            (if positioned /= 0 then "Document displayed; its fragment position could not be applied."
+             else if saved /= 0 then "Document displayed; saving its last-good source index failed."
+             else if not styled then "Static HTML loaded; native link/heading styling failed."
+             else acquired)
+          refusal ← pending_search_refusal activity
+          case refusal of
+            Just message ⇒ write_view_text activity reader_status message
+            Nothing ⇒ pure ()
 
-present_prepared_document : ActivityReference → HtmlPrepaintLayout → BrowserHistory →
-  SelectionProjection → Int32 → Text → Int32 → IO ()
-present_prepared_document activity document history projection target source_id generation =
-  present_bound_document activity document history projection target source_id generation ""
-
-%export "dex:reader_acquisition_ready"
-reader_acquisition_ready : ActivityReference → Text → Text → Text → Int32 → Text → Int32 → IO ()
-reader_acquisition_ready activity observations html source_id generation planned_history kind = do
-  metric ← primIO (snapshot_reader_metrics activity)
+%export "dex:reader_layout_mode"
+reader_layout_mode : ActivityReference → IO Int32
+reader_layout_mode activity = do
   selected ← read_view_text activity reflow_button
-  current_history ← if kind ≟ 0 then primIO retained_history_text else pure planned_history
+  pure (if selected ≟ "Reflow: Squared" then 1 else 0)
+
+%export "dex:reader_prepare_layout"
+reader_prepare_layout : MetricsReference → Int32 → Text → Text → Text → Text → Int32 → IO SavedStateReference
+reader_prepare_layout metric reflow_mode observations html source_id current_history kind = do
   let width = metric_width metric
-  let manner = if selected ≟ "Reflow: Squared" then evenly else promptly
+  let manner = if reflow_mode ≟ 1 then evenly else promptly
   let prepared : Either Text (HtmlPrepaintLayout, BrowserHistory, SelectionProjection, Int32) =
         if width <= 0 then Left "Native viewport is not measured yet"
         else do
@@ -652,11 +719,21 @@ reader_acquisition_ready activity observations html source_id generation planned
                 Just label ⇒ html_fragment_display_offset document label
               Right (document, history, projection, target)
   case prepared of
-    Left reason ⇒ do
-      if kind ≟ 0 && width > 0 then primIO (refuse_acquired_source source_id generation) else pure ()
-      reader_acquisition_failed activity (document_refusal_message observations reason)
+    Left reason ⇒ refused_plan (document_refusal_message observations reason)
     Right (document, history, projection, target) ⇒
-      present_prepared_document activity document history projection target source_id generation
+      stage_document document history projection target source_id ""
+
+%export "dex:reader_acquisition_ready"
+reader_acquisition_ready : ActivityReference → Text → Text → Text → Int32 → Text → Int32 → IO ()
+reader_acquisition_ready activity observations html source_id generation planned_history kind = do
+  metric ← primIO (snapshot_reader_metrics activity)
+  reflow_mode ← reader_layout_mode activity
+  current_history ← if kind ≟ 0 then primIO retained_history_text else pure planned_history
+  plan ← reader_prepare_layout metric reflow_mode observations html source_id current_history kind
+  reason ← primIO (staged_text plan "error")
+  if reason /= "" && kind ≟ 0 && metric_width metric > 0
+    then primIO (refuse_acquired_source source_id generation) else pure ()
+  reader_present_layout activity plan source_id generation
 
 %export "dex:reader_dom_acquisition_ready"
 reader_dom_acquisition_ready : ActivityReference → Text → Text → Text → Int32 → Text → Int32 → IO ()
@@ -694,8 +771,9 @@ reader_dom_acquisition_ready activity observations dom source_id generation plan
         Left reason ⇒ do
           if kind ≟ 0 && width > 0 then primIO (refuse_acquired_source source_id generation) else pure ()
           reader_acquisition_failed activity ("Google results refused: " ++ reason)
-        Right (document, history, projection, bindings) ⇒
-          present_bound_document activity document history projection 0 source_id generation bindings
+        Right (document, history, projection, bindings) ⇒ do
+          plan ← stage_document document history projection 0 source_id bindings
+          reader_present_layout activity plan source_id generation
 
 -- Independent ART observers execute this same source/admission/fragment owner
 -- with a declared unit-advance provider. It grants no navigation capability.

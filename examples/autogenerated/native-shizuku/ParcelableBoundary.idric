@@ -185,7 +185,11 @@ reader_task_plan name = do
   base ← framework_class_plan
     (Subclass name "Ljava/lang/Object;" (Just "ib_reader") [Callback "run" "V" []])
     ["Ljava/lang/Runnable;"]
-  Right ({ fields := [MkFieldPlan "storageAnchor" (object "Landroid/os/IBinder;") 2] } base)
+  Right ({ fields :=
+    [ MkFieldPlan "storageAnchor" (object "Landroid/os/IBinder;") 2
+    , MkFieldPlan "layoutMetrics" (object "Lorg/isomorphisms/ib/ReaderMetrics;") 2
+    , MkFieldPlan "preparedLayout" (object "Landroid/os/Bundle;") 2
+    ] } base)
 
 visit_task_plan : Either Text FilePlan
 visit_task_plan = do

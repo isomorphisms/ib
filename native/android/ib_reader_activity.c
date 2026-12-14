@@ -52,6 +52,8 @@ typedef struct {
 typedef struct {
     atomic_uint references;
     int64_t requested_us;
+    int layout_mode;
+    unsigned layout_passes;
     uint32_t navigation, source_generation;
     uint64_t epoch;
     int retained, result;
@@ -90,6 +92,7 @@ static struct {
     uint32_t failed_write;
     uint64_t failed_epoch;
     jmethodID ready_callback, error_callback, history_validator;
+    jmethodID layout_mode, prepare_layout, present_layout;
     jmethodID next_attempt, accept_receipt, work_status;
     jclass google_client, google_dom, google_poll;
     jmethodID dom_ready_callback, browser_needed, browser_allowed, snapshot_ready, candidate_wire, target_admitted, target_readable, progress_callback;
@@ -348,8 +351,52 @@ static int bind_activity(JNIEnv *e, jobject activity) {
     return 1;
 }
 
+JNIEXPORT jobject JNICALL
+Java_org_isomorphisms_ib_ReaderBridge_metrics(JNIEnv *e, jclass type, jobject activity);
+JNIEXPORT jint JNICALL Java_org_isomorphisms_ib_ReaderMetrics_width(JNIEnv *e, jobject self);
+
+/* Only a private Paint copy crosses to the acquisition thread. A task owns
+ * these references, so a cancelled or detached job cannot retain a view. */
+static jfieldID layout_metrics(JNIEnv *e, jclass type) {
+    return (*e)->GetFieldID(e, type, "layoutMetrics", "Lorg/isomorphisms/ib/ReaderMetrics;");
+}
+
+static jfieldID prepared_layout(JNIEnv *e, jclass type) {
+    return (*e)->GetFieldID(e, type, "preparedLayout", "Landroid/os/Bundle;");
+}
+
+static int snapshot_layout(JNIEnv *e, reader_job *job, jobject runnable) {
+    jobject activity = application.activity ? (*e)->NewLocalRef(e, application.activity) : NULL;
+    if (!activity || (*e)->ExceptionCheck(e)) return 0;
+    jobject metrics = Java_org_isomorphisms_ib_ReaderBridge_metrics(e, NULL, activity);
+    jfieldID field = metrics ? layout_metrics(e, application.acquire_task) : NULL;
+    if (!field || (*e)->ExceptionCheck(e)) return 0;
+    job->layout_mode = (*e)->CallStaticIntMethod(e, application.generated, application.layout_mode, activity);
+    if ((*e)->ExceptionCheck(e)) return 0;
+    (*e)->SetObjectField(e, runnable, field, metrics);
+    return !(*e)->ExceptionCheck(e);
+}
+
+static int layout_matches(JNIEnv *e, reader_job *job, jobject activity, jobject original) {
+    if (!original || (*e)->ExceptionCheck(e)) return 0;
+    jobject current = Java_org_isomorphisms_ib_ReaderBridge_metrics(e, NULL, activity);
+    if (!current || (*e)->ExceptionCheck(e)) return 0;
+    jint choice = (*e)->CallStaticIntMethod(e, application.generated, application.layout_mode, activity);
+    if ((*e)->ExceptionCheck(e) || choice != job->layout_mode ||
+        Java_org_isomorphisms_ib_ReaderMetrics_width(e, original) !=
+        Java_org_isomorphisms_ib_ReaderMetrics_width(e, current)) return 0;
+    jclass type = (*e)->GetObjectClass(e, current);
+    jfieldID paint = type ? (*e)->GetFieldID(e, type, "paint", "Landroid/graphics/Paint;") : NULL;
+    jobject before = paint ? (*e)->GetObjectField(e, original, paint) : NULL;
+    jobject after = before ? (*e)->GetObjectField(e, current, paint) : NULL;
+    jmethodID equal = after ? method(e, "android/graphics/Paint", "equalsForTextMeasurement",
+        "(Landroid/graphics/Paint;)Z") : NULL;
+    return equal && (*e)->CallBooleanMethod(e, before, equal, after) && !(*e)->ExceptionCheck(e);
+}
+
 static int start_job(JNIEnv *e, reader_job *job) {
     jobject runnable = task(e, job, application.acquire_task);
+    if (!runnable || (job->retained && !snapshot_layout(e, job, runnable))) return -1;
     jclass type = (*e)->FindClass(e, "java/lang/Thread");
     jmethodID constructor = type ? (*e)->GetMethodID(e, type, "<init>", "(Ljava/lang/Runnable;)V") : NULL;
     jobject thread = runnable && constructor ? (*e)->NewObject(e, type, constructor, runnable) : NULL;
@@ -711,7 +758,13 @@ Java_org_isomorphisms_ib_ReaderBridge_attach(JNIEnv *e, jclass type, jobject act
         jclass completion = acquire ? (*e)->FindClass(e, "org/isomorphisms/ib/ReaderCompletionTask") : NULL;
         application.ready_callback = completion ? (*e)->GetStaticMethodID(e, generated, "reader_acquisition_ready",
             "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;I)V") : NULL;
-        application.error_callback = application.ready_callback ? (*e)->GetStaticMethodID(e, generated, "reader_acquisition_failed",
+        application.layout_mode = application.ready_callback ? (*e)->GetStaticMethodID(e, generated,
+            "reader_layout_mode", "(Landroid/app/Activity;)I") : NULL;
+        application.prepare_layout = application.layout_mode ? (*e)->GetStaticMethodID(e, generated,
+            "reader_prepare_layout", "(Lorg/isomorphisms/ib/ReaderMetrics;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Landroid/os/Bundle;") : NULL;
+        application.present_layout = application.prepare_layout ? (*e)->GetStaticMethodID(e, generated,
+            "reader_present_layout", "(Landroid/app/Activity;Landroid/os/Bundle;Ljava/lang/String;I)V") : NULL;
+        application.error_callback = application.present_layout ? (*e)->GetStaticMethodID(e, generated, "reader_acquisition_failed",
             "(Landroid/app/Activity;Ljava/lang/String;)V") : NULL;
         application.history_validator = application.error_callback ?
             (*e)->GetStaticMethodID(e, generated, "reader_retained_history_valid",
@@ -1121,13 +1174,51 @@ Java_org_isomorphisms_ib_ReaderAuthorityTask_run(JNIEnv *e, jobject self) {
     }
 }
 
-static void post_job_completion(JNIEnv *e, reader_job *job) {
-    int posted = post_main(e, task(e, job, application.completion_task));
+static void post_layout_completion(JNIEnv *e, reader_job *job, jobject metrics, jobject layout) {
+    jobject completion = task(e, job, application.completion_task);
+    if (completion && layout) {
+        jfieldID metric_field = layout_metrics(e, application.completion_task);
+        jfieldID layout_field = metric_field ? prepared_layout(e, application.completion_task) : NULL;
+        if (layout_field && !(*e)->ExceptionCheck(e)) {
+            (*e)->SetObjectField(e, completion, metric_field, metrics);
+            (*e)->SetObjectField(e, completion, layout_field, layout);
+        } else job->result = -1;
+    }
+    int posted = post_main(e, completion);
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "source completion posted=%d exception=%d", posted, (*e)->ExceptionCheck(e));
     if (!posted || (*e)->ExceptionCheck(e)) {
         if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
         retire_job(e, job, 0);
     }
+}
+
+static void post_job_completion(JNIEnv *e, reader_job *job) {
+    post_layout_completion(e, job, NULL, NULL);
+}
+
+/* The SDK task holds the immutable projected strings until the checked main
+ * Looper handoff. Neither the doc nor its layout is re-parsed there. */
+static void prepare_retained_layout(JNIEnv *e, reader_job *job, jobject self) {
+    int64_t started = reader_micros();
+    ++job->layout_passes;
+    jfieldID field = layout_metrics(e, application.acquire_task);
+    jobject metrics = field ? (*e)->GetObjectField(e, self, field) : NULL;
+    jstring evidence = metrics ? http_source_fields(e, &job->ticket, &job->observations, &job->source) : NULL;
+    jstring body = evidence ? http_source_body(e, &job->observations, &job->source) : NULL;
+    jstring id = body ? (*e)->NewStringUTF(e, job->id) : NULL;
+    jstring journal = id ? (*e)->NewStringUTF(e, job->index.journal) : NULL;
+    jobject layout = journal && !(*e)->ExceptionCheck(e) ? (*e)->CallStaticObjectMethod(e,
+        application.generated, application.prepare_layout, metrics, (jint)job->layout_mode,
+        evidence, body, id, journal, (jint)job->retained) : NULL;
+    if (!layout || (*e)->ExceptionCheck(e)) {
+        if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+        job->result = -1;
+        layout = NULL;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "IBReader",
+        "retained layout navigation=%u pass=%u worker_us=%" PRId64,
+        job->navigation, job->layout_passes, reader_micros() - started);
+    post_layout_completion(e, job, metrics, layout);
 }
 
 JNIEXPORT void JNICALL
@@ -1141,6 +1232,13 @@ Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
     pthread_mutex_unlock(&application.mutex);
     if (checking_browser) {
         browser_snapshot_worker(e, job);
+        AIBinder_decStrong(anchor);
+        (*e)->PopLocalFrame(e, NULL);
+        return;
+    }
+    if (job->layout_passes) {
+        /* Viewport changed during preparation. Reuse the admitted bytes. */
+        prepare_retained_layout(e, job, self);
         AIBinder_decStrong(anchor);
         (*e)->PopLocalFrame(e, NULL);
         return;
@@ -1202,7 +1300,8 @@ Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
     if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); job->result = -1; }
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "committed source acquired=%d result=%d bytes=%zu navigation=%u source_generation=%u rendered_dom=%d",
         acquired, job->result, job->source.byte_count, job->navigation, job->source_generation, job->is_dom);
-    post_job_completion(e, job);
+    if (job->retained && !job->is_dom && !job->result) prepare_retained_layout(e, job, self);
+    else post_job_completion(e, job);
     AIBinder_decStrong(anchor);
     (*e)->PopLocalFrame(e, NULL);
 }
@@ -1302,7 +1401,37 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
     if (current && activity && !job->retained)
         work_status(e, job->storage_full ? 0 : job->outcome == IB_WORK_WAIT ? 3 : job->outcome == IB_WORK_MANUAL ? 5 :
             job->outcome == IB_WORK_ERROR ? 7 : 0);
-    if (current && activity && job->result == 0) {
+    if (current && activity && job->result == 0 && job->layout_passes) {
+        jfieldID metric_field = layout_metrics(e, application.completion_task);
+        jfieldID layout_field = metric_field ? prepared_layout(e, application.completion_task) : NULL;
+        jobject metrics = layout_field ? (*e)->GetObjectField(e, self, metric_field) : NULL;
+        jobject layout = metrics ? (*e)->GetObjectField(e, self, layout_field) : NULL;
+        int matches = layout && layout_matches(e, job, activity, metrics);
+        if (!matches && layout && !(*e)->ExceptionCheck(e) && job->layout_passes < 3 &&
+            !start_job(e, job)) {
+            AIBinder_decStrong(anchor);
+            (*e)->PopLocalFrame(e, NULL);
+            return;
+        }
+        jstring id = matches && !(*e)->ExceptionCheck(e) ? (*e)->NewStringUTF(e, job->id) : NULL;
+        if (id) {
+            int64_t callback_us = reader_micros();
+            __android_log_print(ANDROID_LOG_INFO, "IBReader", "checked renderer callback begin navigation=%u source_generation=%u", job->navigation, job->source_generation);
+            (*e)->CallStaticVoidMethod(e, application.generated, application.present_layout,
+                activity, layout, id, (jint)job->navigation);
+            __android_log_print(ANDROID_LOG_INFO, "IBReader", "checked renderer callback returned exception=%d", (*e)->ExceptionCheck(e));
+            int64_t finished_us = reader_micros();
+            __android_log_print(ANDROID_LOG_INFO, "IBReader",
+                "reader timing navigation=%u retained=%d callback_us=%" PRId64 " request_to_return_us=%" PRId64,
+                job->navigation, job->retained, finished_us - callback_us, finished_us - job->requested_us);
+        }
+        if (!id || (*e)->ExceptionCheck(e)) {
+            log_reader_exception(e);
+            jstring reason = (*e)->NewStringUTF(e, "The retained layout changed or failed. Reopen the document to retry.");
+            if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
+            if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+        }
+    } else if (current && activity && job->result == 0) {
         jstring evidence = job->is_dom ? dom_source_fields(e, job) :
             http_source_fields(e, &job->ticket, &job->observations, &job->source);
         jstring body = evidence ? (job->is_dom ? source_text(e, job->source.bytes, job->source.byte_count, 1) :
