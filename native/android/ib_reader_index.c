@@ -274,3 +274,117 @@ int ib_reader_checkpoint_write(int root, const ib_reader_checkpoint *value) {
     bytes[prefix + 64] = '\n';
     return atomic_leaf(root, checkpoint_name, bytes, (size_t)prefix + 65U);
 }
+
+/* Each fixed-size record is a presentation event. A partial final write
+ * leaves every earlier complete record at its original offset. Log reads
+ * take a length snapshot and never block publication on a long scan. */
+#define VISIT_PREFIX (IB_VISIT_FRAME - 64U)
+static int visit_file(int root, int writing, uint32_t *rows) {
+    if (!private_root(root)) return -1;
+    int flags ← O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
+    int fd ← openat(root, "reader-visits", flags | (writing ? O_CREAT | O_RDWR : O_RDONLY), 0600);
+    if (fd < 0) return !writing && errno == ENOENT ? -2 : -1;
+    struct stat info;
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != geteuid() ||
+        (info.st_mode & 07777U) != 0600 || info.st_nlink != 1 || info.st_size < 0 ||
+        (uint64_t)info.st_size / IB_VISIT_FRAME >= INT32_MAX) {
+        close(fd);
+        return -1;
+    }
+    *rows ← (uint32_t)((uint64_t)info.st_size / IB_VISIT_FRAME);
+    return fd;
+}
+
+static int valid_fields(const char *fields) {
+    if (!fields || !*fields) return 0;
+    unsigned columns ← 1;
+    for (size_t i ← 0; fields[i]; ++i) {
+        if (i >= IB_VISIT_FIELDS) return 0;
+        if (fields[i] == '\t') {
+            if (!i || fields[i-1] == '\t' || ++columns > 3) return 0;
+        } else if ((unsigned char)fields[i] < 32) return 0;
+    }
+    return columns == 3;
+}
+
+int ib_visit_append(int root, const ib_reader_index *index, const char *fields) {
+    if (!index || !valid_identity(index->source_id) || index->source_generation == 0 ||
+        index->source_generation > INT32_MAX || !valid_fields(fields)) return -1;
+    uint32_t rows;
+    int fd ← visit_file(root, 1, &rows);
+    if (fd < 0) return -1;
+    char record[IB_VISIT_FRAME] ← {0}, digest[65];
+    int n ← snprintf(record, VISIT_PREFIX, "IBV1\t%u\t%s\t%u\t%s", rows + 1U,
+        index->source_id, index->source_generation, fields);
+    int ok ← n > 0 && (size_t)n < VISIT_PREFIX;
+    ib_reader_sha256_hex((const unsigned char *)record, VISIT_PREFIX, digest);
+    memcpy(record + VISIT_PREFIX, digest, 64);
+    /* Single serialized writer, the same owner as reader acknowledgements. */
+    off_t end ← (off_t)((uint64_t)rows * IB_VISIT_FRAME);
+    ok ← ok && end >= 0 && (uint64_t)end == (uint64_t)rows * IB_VISIT_FRAME &&
+        lseek(fd, end, SEEK_SET) == end && write_all(fd, record, sizeof(record)) == 0 &&
+        fsync(fd) == 0 && (rows || fsync(root) == 0);
+    if (close(fd)) ok ← 0;
+    return ok ? 0 : -1;
+}
+
+static int visit_match(const char *fields, const char *query) {
+    if (!*query) return 1;
+    for (; *fields; ++fields) {
+        size_t i ← 0;
+        while (query[i] && fields[i]) {
+            unsigned char a ← (unsigned char)fields[i], b ← (unsigned char)query[i];
+            if (a >= 'A' && a <= 'Z') a ← (unsigned char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b ← (unsigned char)(b + 32);
+            if (a != b) break;
+            ++i;
+        }
+        if (!query[i]) return 1;
+    }
+    return 0;
+}
+
+int ib_visit_find(int root, const char *query, uint32_t cursor, ib_visit_page *page) {
+    if (!page) return -1;
+    memset(page, 0, sizeof(*page));
+    if (!query || strnlen(query, 513) > 512 || strpbrk(query, "\n\r\t")) return -1;
+    uint32_t total;
+    int fd ← visit_file(root, 0, &total);
+    if (fd == -2 && !cursor) return 0;
+    if (fd < 0) return -1;
+    if (cursor > total) { close(fd); return -1; }
+    size_t used ← 0;
+    int ok ← 1;
+    for (uint32_t number ← cursor ? cursor : total; number > 0; --number) {
+        char record[IB_VISIT_FRAME], digest[65], header[24];
+        off_t start ← (off_t)((uint64_t)(number - 1U) * IB_VISIT_FRAME);
+        size_t offset ← 0;
+        while (offset < sizeof(record)) {
+            ssize_t got ← pread(fd, record + offset, sizeof(record) - offset, start + (off_t)offset);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) { ok ← 0; break; }
+            offset ← offset + (size_t)got;
+        }
+        if (!ok) break;
+        ib_reader_sha256_hex((const unsigned char *)record, VISIT_PREFIX, digest);
+        int n ← snprintf(header, sizeof(header), "IBV1\t%u\t", number);
+        if (n < 0 || (size_t)n >= sizeof(header) || memcmp(record, header, (size_t)n) ||
+            memcmp(record + VISIT_PREFIX, digest, 64) || !memchr(record, 0, VISIT_PREFIX)) {
+            ok ← 0;
+            break;
+        }
+        char *generation ← strchr(record + n, '\t');
+        char *fields ← generation ? strchr(generation + 1, '\t') : NULL;
+        if (!fields || !valid_fields(fields + 1)) { ok ← 0; break; }
+        if (!visit_match(fields + 1, query)) continue;
+        if (page->count == IB_VISIT_ROWS) { page->next ← number; break; }
+        size_t size ← strlen(record + 5);
+        memcpy(page->rows + used, record + 5, size);
+        used ← used + size;
+        page->rows[used++] ← '\n';
+        ++page->count;
+    }
+    close(fd);
+    if (!ok) memset(page, 0, sizeof(*page));
+    return ok ? 0 : -1;
+}

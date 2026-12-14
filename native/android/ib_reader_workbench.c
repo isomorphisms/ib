@@ -2,7 +2,8 @@
 
 #include "ib_reader_activity.h"
 
-enum { WB_BUTTON = 0x7f03000f, WB_SCROLL = 0x7f030010,
+enum { WB_BUTTON = 0x7f03000f, WB_SCROLL = 0x7f030010, WB_VISITS = 0x7f030018,
+       WB_FIND = 0x7f03001a, WB_OLDER = 0x7f03001b,
        WB_ENTRIES = 0x7f030011, READER_SCROLL = 0x7f03000e,
        WB_FIRST_SOURCE = 0x00f10000, WB_LIMIT = 128 };
 
@@ -66,6 +67,8 @@ Java_org_isomorphisms_ib_ReaderBridge_workbenchBegin(JNIEnv *e, jclass ignored,
     if ((*e)->PushLocalFrame(e, 16) < 0) return;
     jobject entries ← workbench_view(e, activity, WB_ENTRIES);
     (*e)->CallVoidMethod(e, entries, m3_method(e, entries, "removeAllViews", "()V"));
+    jobject scroll ← workbench_view(e, activity, WB_SCROLL);
+    (*e)->CallVoidMethod(e, scroll, m3_method(e, scroll, "scrollTo", "(II)V"), 0, 0);
     (*e)->CallVoidMethod(e, entries, m3_method(e, entries, "setTag", "(Ljava/lang/Object;)V"), revision);
     M3Theme theme ← m3_theme(e, activity);
     jobject label ← m3_new(e, activity, "android/widget/TextView");
@@ -77,16 +80,25 @@ Java_org_isomorphisms_ib_ReaderBridge_workbenchBegin(JNIEnv *e, jclass ignored,
 
 JNIEXPORT void JNICALL
 Java_org_isomorphisms_ib_ReaderBridge_workbenchItem(JNIEnv *e, jclass ignored,
-        jobject activity, jint position, jstring label) {
+        jobject activity, jint position, jstring label, jstring binding) {
     (void)ignored;
     if (position < 0 || position >= WB_LIMIT || (*e)->PushLocalFrame(e, 24) < 0) return;
     jobject entries ← workbench_view(e, activity, WB_ENTRIES);
     M3Theme theme ← m3_theme(e, activity);
     jobject button ← m3_button(e, activity, activity, theme, WB_FIRST_SOURCE + position, "Read retained source", 0);
+    (*e)->CallVoidMethod(e, button, m3_method(e, button, "setTag", "(Ljava/lang/Object;)V"), binding);
     m3_text(e, button, label, theme, 14.0f);
     (*e)->CallVoidMethod(e, button, m3_method(e, button, "setContentDescription", "(Ljava/lang/CharSequence;)V"), label);
     m3_add(e, entries, button, -1, -2, 0.0f);
     (*e)->PopLocalFrame(e, NULL);
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_isomorphisms_ib_ReaderBridge_workbenchBinding(JNIEnv *e, jclass ignored, jobject clicked) {
+    (void)ignored;
+    /* Called only after the parent, visibility and current Activity checks. */
+    return (jstring)(*e)->CallObjectMethod(e, clicked,
+        m3_method(e, clicked, "getTag", "()Ljava/lang/Object;"));
 }
 
 JNIEXPORT jstring JNICALL
@@ -111,6 +123,14 @@ Java_org_isomorphisms_ib_ReaderBridge_workbenchVisible(JNIEnv *e, jclass ignored
     (void)ignored;
     jobject workbench ← workbench_view(e, activity, WB_SCROLL);
     jobject reader ← workbench_view(e, activity, READER_SCROLL);
+    jobject visits ← workbench_view(e, activity, WB_VISITS);
+    jobject older ← workbench_view(e, activity, WB_OLDER);
+    jobject find ← workbench_view(e, activity, WB_FIND);
+    /* Hiding or replacing the projection revokes any search in flight. */
+    (*e)->CallVoidMethod(e, older, m3_method(e, older, "setTag", "(Ljava/lang/Object;)V"), NULL);
+    (*e)->CallVoidMethod(e, older, m3_method(e, older, "setEnabled", "(Z)V"), JNI_FALSE);
+    (*e)->CallVoidMethod(e, find, m3_method(e, find, "setEnabled", "(Z)V"), JNI_TRUE);
+    (*e)->CallVoidMethod(e, visits, m3_method(e, visits, "setVisibility", "(I)V"), visible ? 0 : 8);
     (*e)->CallVoidMethod(e, workbench, m3_method(e, workbench, "setVisibility", "(I)V"), visible ? 0 : 8);
     (*e)->CallVoidMethod(e, reader, m3_method(e, reader, "setVisibility", "(I)V"), visible ? 8 : 0);
     /* Visibility preserves the existing NativeTextView, selection and scroll. */

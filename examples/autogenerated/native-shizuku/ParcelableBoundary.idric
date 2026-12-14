@@ -144,7 +144,10 @@ reader_bridge_plan = do
     [ native "attach" [object "Landroid/app/Activity;"] (ExistingValue IntegerValue)
     , native "style" [object "Landroid/app/Activity;"] VoidValue
     , native "workbenchBegin" [object "Landroid/app/Activity;", ExistingValue TextValue] VoidValue
-    , native "workbenchItem" [object "Landroid/app/Activity;", ExistingValue IntegerValue, ExistingValue TextValue] VoidValue
+    , native "workbenchItem" [object "Landroid/app/Activity;", ExistingValue IntegerValue, ExistingValue TextValue, ExistingValue TextValue] VoidValue
+    , native "workbenchBinding" [object "Landroid/view/View;"] (ExistingValue TextValue)
+    , native "findVisits" [object "Landroid/app/Activity;", ExistingValue TextValue, ExistingValue TextValue,
+        ExistingValue IntegerValue] (ExistingValue IntegerValue)
     , native "workbenchRevision" [object "Landroid/app/Activity;", object "Landroid/view/View;"] (ExistingValue TextValue)
     , native "workbenchVisible" [object "Landroid/app/Activity;", ExistingValue IntegerValue] VoidValue
     , native "resume" [object "Landroid/app/Activity;"] (ExistingValue IntegerValue)
@@ -161,7 +164,7 @@ reader_bridge_plan = do
         (ExistingValue IntegerValue)
     , native "openVerified" [ExistingValue TextValue, ExistingValue IntegerValue,
         ExistingValue TextValue, ExistingValue TextValue, ExistingValue TextValue] (ExistingValue IntegerValue)
-    , native "acknowledge" [ExistingValue TextValue, ExistingValue IntegerValue, ExistingValue TextValue]
+    , native "acknowledge" [ExistingValue TextValue, ExistingValue IntegerValue, ExistingValue TextValue, ExistingValue TextValue]
         (ExistingValue IntegerValue)
     , native "refused" [ExistingValue TextValue, ExistingValue IntegerValue] VoidValue
     , native "metrics" [object "Landroid/app/Activity;"] (object "Lorg/isomorphisms/ib/ReaderMetrics;")
@@ -181,6 +184,15 @@ reader_task_plan name = do
     (Subclass name "Ljava/lang/Object;" (Just "ib_reader") [Callback "run" "V" []])
     ["Ljava/lang/Runnable;"]
   Right ({ fields := [MkFieldPlan "storageAnchor" (object "Landroid/os/IBinder;") 2] } base)
+
+visit_task_plan : Either Text FilePlan
+visit_task_plan = do
+  base ← reader_task_plan "Lorg/isomorphisms/ib/ReaderVisitTask;"
+  Right ({ fields := [ MkFieldPlan "owner" (object "Landroid/app/Activity;") 2
+                    , MkFieldPlan "query" (ExistingValue TextValue) 2
+                    , MkFieldPlan "revision" (ExistingValue TextValue) 2
+                    , MkFieldPlan "cursor" (ExistingValue TextValue) 2
+                    , MkFieldPlan "rows" (ExistingValue TextValue) 2 ] } base)
 
 google_client_plan : Either Text FilePlan
 google_client_plan = do
@@ -322,6 +334,7 @@ client_bytes = do
   acquire ← reader_task_plan "Lorg/isomorphisms/ib/ReaderAcquireTask;"
   complete ← reader_task_plan "Lorg/isomorphisms/ib/ReaderCompletionTask;"
   authority ← reader_task_plan "Lorg/isomorphisms/ib/ReaderAuthorityTask;"
+  visit_task ← visit_task_plan
   google_client ← google_client_plan
   google_dom ← google_dom_plan
   google_poll ← reader_task_plan "Lorg/isomorphisms/ib/GooglePollTask;"
@@ -337,7 +350,7 @@ client_bytes = do
   projection ← reader_projection_plan
   text_view ← reader_text_plan
   encode_dex_classes [container, creator, provider, application, death, client, ingress, connection,
-    worker, reader, acquire, complete, authority, google_client, google_dom, google_poll,
+    worker, reader, acquire, complete, authority, visit_task, google_client, google_dom, google_poll,
     metrics, layout, anchor, projection, text_view,
     longview_bridge, longview_client, longview_timing, longview_recovery]
 

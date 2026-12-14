@@ -109,6 +109,7 @@ static void browser_cancel_owner(JNIEnv *e, reader_job *job);
 static int browser_begin(JNIEnv *e, reader_job *job, jobject activity);
 static void browser_snapshot_worker(JNIEnv *e, reader_job *job);
 static jstring source_text(JNIEnv *e, const unsigned char *bytes, size_t count, int utf8);
+static unsigned char *browser_utf8(JNIEnv *e, jstring text, size_t *byte_count);
 static int recover_read(JNIEnv *e, int restore);
 static void attachment_changed(JNIEnv *e);
 static void cursor_written(uint32_t navigation, uint64_t epoch, int durable, int64_t elapsed);
@@ -411,7 +412,7 @@ Java_org_isomorphisms_ib_ReaderBridge_history(JNIEnv *e, jclass type) {
 
 JNIEXPORT jint JNICALL
 Java_org_isomorphisms_ib_ReaderBridge_acknowledge(JNIEnv *e, jclass type, jstring id_text,
-                                                 jint navigation, jstring journal) {
+                                                 jint navigation, jstring journal, jstring fields) {
     (void)type;
     char id[65] = {0};
     ib_reader_index index = {0};
@@ -433,6 +434,18 @@ Java_org_isomorphisms_ib_ReaderBridge_acknowledge(JNIEnv *e, jclass type, jstrin
             ib_reader_index_publish(root, &index)) == 0;
         if (ok && !job->retained)
             ok = ib_reader_set_phase(root, &job->work, "presented") == 0;
+        if (ok && (!job->retained || job->verified_visit) && fields && (*e)->GetStringLength(e, fields)) {
+            size_t size ← 0;
+            unsigned char *utf8 ← browser_utf8(e, fields, &size);
+            char bytes[IB_VISIT_FIELDS + 1U];
+            ok ← utf8 && size <= IB_VISIT_FIELDS;
+            if (ok) {
+                memcpy(bytes, utf8, size);
+                bytes[size] ← 0;
+                ok ← ib_visit_append(root, &index, bytes) == 0;
+            }
+            free(utf8);
+        }
         if (root >= 0) close(root);
     }
     pthread_mutex_unlock(&application.mutex);
@@ -1971,4 +1984,118 @@ Java_org_isomorphisms_ib_ReaderBridge_googleTargetBody(JNIEnv *e, jclass type,
         (*e)->NewStringUTF(e, "");
     if (job) job_release(job);
     return result;
+}
+
+/* Offline History has its own short-lived worker. It can only scan the
+ * private visit file. The task stored on the Older button binds a page to
+ * its Activity, query and immutable cursor, independently of reader jobs. */
+#define VISIT_FIND_VIEW 0x7f03001a
+#define VISIT_OLDER_VIEW 0x7f03001b
+typedef struct {
+    jfieldID owner, query, revision, cursor, rows;
+    jmethodID enabled, tag, bind, view;
+} visit_access;
+
+static int visit_methods(JNIEnv *e, jclass type, visit_access *access) {
+    if (!type || (*e)->ExceptionCheck(e)) return 0;
+    return (access->owner ← (*e)->GetFieldID(e, type, "owner", "Landroid/app/Activity;")) &&
+        (access->query ← (*e)->GetFieldID(e, type, "query", "Ljava/lang/String;")) &&
+        (access->revision ← (*e)->GetFieldID(e, type, "revision", "Ljava/lang/String;")) &&
+        (access->cursor ← (*e)->GetFieldID(e, type, "cursor", "Ljava/lang/String;")) &&
+        (access->rows ← (*e)->GetFieldID(e, type, "rows", "Ljava/lang/String;")) &&
+        (access->enabled ← method(e, "android/view/View", "setEnabled", "(Z)V")) &&
+        (access->tag ← method(e, "android/view/View", "getTag", "()Ljava/lang/Object;")) &&
+        (access->bind ← method(e, "android/view/View", "setTag", "(Ljava/lang/Object;)V")) &&
+        (access->view ← method(e, "android/app/Activity", "findViewById", "(I)Landroid/view/View;"));
+}
+
+JNIEXPORT jint JNICALL
+Java_org_isomorphisms_ib_ReaderBridge_findVisits(JNIEnv *e, jclass ignored, jobject activity,
+                                                 jstring query, jstring revision, jint older) {
+    (void)ignored;
+    if (!ib_reader_activity_current(e, activity) || !query || !revision ||
+        (*e)->GetStringLength(e, query) > 128) return -1;
+    jclass type ← (*e)->FindClass(e, "org/isomorphisms/ib/ReaderVisitTask");
+    visit_access access;
+    if (!visit_methods(e, type, &access)) return -1;
+    jobject more ← (*e)->CallObjectMethod(e, activity, access.view, VISIT_OLDER_VIEW);
+    jobject find ← (*e)->CallObjectMethod(e, activity, access.view, VISIT_FIND_VIEW);
+    if (!more || !find || (*e)->ExceptionCheck(e)) return -1;
+    jstring cursor ← (*e)->NewStringUTF(e, "0");
+    if (older) {
+        jobject previous ← (*e)->CallObjectMethod(e, more, access.tag);
+        if (!previous || !(*e)->IsInstanceOf(e, previous, type)) return -1;
+        jmethodID equal ← method(e, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
+        if (!equal || !(*e)->CallBooleanMethod(e, query, equal, (*e)->GetObjectField(e, previous, access.query)) ||
+            !(*e)->CallBooleanMethod(e, revision, equal, (*e)->GetObjectField(e, previous, access.revision))) return -1;
+        cursor ← (*e)->GetObjectField(e, previous, access.cursor);
+    }
+    jmethodID init ← (*e)->GetMethodID(e, type, "<init>", "()V");
+    jobject job ← init ? (*e)->NewObject(e, type, init) : NULL;
+    if (!job || !cursor || (*e)->ExceptionCheck(e)) return -1;
+    (*e)->SetObjectField(e, job, access.owner, activity);
+    (*e)->SetObjectField(e, job, access.query, query);
+    (*e)->SetObjectField(e, job, access.revision, revision);
+    (*e)->SetObjectField(e, job, access.cursor, cursor);
+    jclass thread ← (*e)->FindClass(e, "java/lang/Thread");
+    jmethodID constructor ← thread ? (*e)->GetMethodID(e, thread, "<init>", "(Ljava/lang/Runnable;)V") : NULL;
+    jobject worker ← constructor ? (*e)->NewObject(e, thread, constructor, job) : NULL;
+    jmethodID start ← worker ? (*e)->GetMethodID(e, thread, "start", "()V") : NULL;
+    if (!start || (*e)->ExceptionCheck(e)) return -1;
+    (*e)->CallVoidMethod(e, worker, start);
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); return -1; }
+    /* The main looper cannot consume the completion before this returns. */
+    (*e)->CallVoidMethod(e, more, access.bind, job);
+    (*e)->CallVoidMethod(e, more, access.enabled, JNI_FALSE);
+    (*e)->CallVoidMethod(e, find, access.enabled, JNI_FALSE);
+    return 0;
+}
+
+static void scan_visits(JNIEnv *e, jobject job, const visit_access *access) {
+    jstring text ← (*e)->GetObjectField(e, job, access->query);
+    jstring cursor ← (*e)->GetObjectField(e, job, access->cursor);
+    char number[16], query[513] ← {0};
+    int ok ← text && ascii(e, cursor, number, sizeof(number));
+    if (ok && (*e)->GetStringLength(e, text)) {
+        size_t size ← 0;
+        unsigned char *bytes ← browser_utf8(e, text, &size);
+        ok ← bytes && size < sizeof(query);
+        if (ok) memcpy(query, bytes, size);
+        free(bytes);
+    }
+    int root ← ok ? root_fd() : -1;
+    ib_visit_page page;
+    ok ← root >= 0 && !ib_visit_find(root, query, (uint32_t)strtoul(number, NULL, 10), &page);
+    if (root >= 0) close(root);
+    jstring rows ← ok ? source_text(e, (const unsigned char *)page.rows, strlen(page.rows), 1) : NULL;
+    if (!rows || (*e)->ExceptionCheck(e)) {
+        if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+        rows ← (*e)->NewStringUTF(e, "!");
+        page.next ← 0;
+    }
+    snprintf(number, sizeof(number), "%u", page.next);
+    (*e)->SetObjectField(e, job, access->cursor, (*e)->NewStringUTF(e, number));
+    (*e)->SetObjectField(e, job, access->rows, rows);
+    if (rows) (void)post_main(e, job);
+}
+
+JNIEXPORT void JNICALL
+Java_org_isomorphisms_ib_ReaderVisitTask_run(JNIEnv *e, jobject job) {
+    visit_access access;
+    if (!visit_methods(e, (*e)->GetObjectClass(e, job), &access)) return;
+    jstring rows ← (*e)->GetObjectField(e, job, access.rows);
+    if (!rows) { scan_visits(e, job, &access); return; }
+    jobject activity ← (*e)->GetObjectField(e, job, access.owner);
+    if (!ib_reader_activity_current(e, activity)) return;
+    jobject more ← (*e)->CallObjectMethod(e, activity, access.view, VISIT_OLDER_VIEW);
+    jobject find ← (*e)->CallObjectMethod(e, activity, access.view, VISIT_FIND_VIEW);
+    if (!more || !find || !(*e)->IsSameObject(e, job, (*e)->CallObjectMethod(e, more, access.tag))) return;
+    jstring revision ← (*e)->GetObjectField(e, job, access.revision);
+    char cursor[16];
+    int next ← ascii(e, (*e)->GetObjectField(e, job, access.cursor), cursor, sizeof(cursor)) && strcmp(cursor, "0");
+    (*e)->CallVoidMethod(e, more, access.enabled, next ? JNI_TRUE : JNI_FALSE);
+    (*e)->CallVoidMethod(e, find, access.enabled, JNI_TRUE);
+    jmethodID show ← (*e)->GetStaticMethodID(e, application.generated, "reader_visit_results",
+        "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V");
+    if (show) (*e)->CallStaticVoidMethod(e, application.generated, show, activity, revision, rows);
 }

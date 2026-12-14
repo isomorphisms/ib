@@ -168,6 +168,55 @@ static void checkpoint_cases(int root) {
     puts("PASS independent investigation checkpoint durability, bounds and refusal");
 }
 
+static void visit_cases(int root) {
+    ib_visit_page page ← {0};
+    ib_reader_index a ← occurrence("A", 1), b ← occurrence("B", 2), c ← occurrence("C", 3);
+    const char *moon ← "Same title\thttps://harbor.example/\tOld verse 東京";
+    assert(!ib_visit_find(root, "", 0, &page) && page.count == 0);
+    assert(!ib_visit_append(root, &a, "Other\thttps://other.example/\tIntroduction"));
+    assert(!ib_visit_append(root, &b, moon));
+    assert(!ib_visit_append(root, &c, "Same title\thttps://second.example/\tNew verse"));
+    for (unsigned i ← 0; i < 131; ++i) {
+        ib_reader_index newer ← occurrence("B", 4 + i);
+        assert(!ib_visit_append(root, &newer, "More\thttps://later.example/\tNew revision"));
+    }
+    for (unsigned i ← 0; i < 3; ++i) {
+        const char *query ← i == 0 ? "HARBOR" : i == 1 ? "old VERSE" : "東京";
+        assert(!ib_visit_find(root, query, 0, &page) && page.count == 1 && !page.next);
+        assert(!strcmp(page.rows, "2\tB\t2\tSame title\thttps://harbor.example/\tOld verse 東京\n"));
+    }
+    assert(!ib_visit_find(root, "same title", 0, &page) && page.count == 2);
+    assert(!strncmp(page.rows, "3\tC\t3\t", 6) && strstr(page.rows, "\n2\tB\t2\t"));
+    uint32_t cursor ← 0, counted ← 0;
+    do {
+        assert(!ib_visit_find(root, "", cursor, &page));
+        assert(page.count && page.count <= IB_VISIT_ROWS && (!cursor || page.next < cursor));
+        counted ← counted + page.count;
+        cursor ← page.next;
+    } while (cursor);
+    assert(counted == 134);
+    assert(ib_visit_append(root, &a, "title\tsite\ttext\nforged") == -1);
+    fault ← PARTIAL_FULL;
+    writes ← 0;
+    assert(ib_visit_append(root, &b, moon) == -1);
+    fault ← NONE;
+    assert(!ib_visit_find(root, "harbor", 0, &page) && page.count == 1);
+    assert(!ib_visit_append(root, &b, moon));
+    assert(!ib_visit_find(root, "harbor", 0, &page) && page.count == 2);
+    assert(!strncmp(page.rows, "135\tB\t2\t", 8));
+    assert(!linkat(root, "reader-visits", root, "visit-alias", 0));
+    assert(ib_visit_find(root, "harbor", 0, &page) == -1 && !page.count && !*page.rows);
+    assert(!unlinkat(root, "visit-alias", 0));
+    assert(!fchmodat(root, "reader-visits", 0644, 0));
+    assert(ib_visit_find(root, "", 0, &page) == -1);
+    assert(!fchmodat(root, "reader-visits", 0600, 0));
+    int fd ← openat(root, "reader-visits", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    assert(fd >= 0 && pwrite(fd, "x", 1, IB_VISIT_FRAME + 10) == 1 && !close(fd));
+    assert(ib_visit_find(root, "harbor", 0, &page) == -1 && !page.count && !*page.rows);
+    current(root, "legacy", 1, 0);
+    puts("PASS 135 archived visits, repeated generations, pagination, torn tail, unsafe files and corruption");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     char directory[] = "/tmp/ib-reader-index-test.XXXXXX";
@@ -254,6 +303,7 @@ int main(void) {
     assert(ib_reader_index_read(root, 0, &observed) == 0 && !strcmp(observed.journal, migrated.journal));
     assert(ib_reader_index_read(root, 1, &observed) == 0 && !observed.journal[0]);
     checkpoint_cases(root);
+    visit_cases(root);
     close(root);
     puts("PASS actual reader index durability faults and previous-head recovery");
     return 0;

@@ -1,5 +1,29 @@
 # Retained History through Pensieve
 
+## Search after branching or pruning
+
+The 128-slot cursor keeps its ordered Back and Forward path. A second view of
+History searches a private, append-only sequence of presentations. The source
+owner remains the same Arena. The visit ordinal, source identifier and
+generation distinguish rows even when their addresses or titles coincide.
+
+* `visit_fields : Text → Text → Text → Text` projects a bounded title,
+  neutral origin and excerpt from an admitted ordinary document. There is
+  no input from the protected browser, denied reads or speculative targets.
+* `archived_label : Text → Either Text Text` projects a single checked
+  occurrence through Pensieve. It makes no assertion about comprehension.
+* `select_archived_source : Text → Text → Text → Either Text BrowserHistory`
+  checks the displayed cursor revision, current revision and immutable
+  occurrence. A selection already on the path moves its cursor. Reopening
+  an abandoned visit branches from the current position.
+* The JNI adapter appends checked records after presentation. Its worker
+  scans the private log in reverse and returns bounded pages. The current
+  Activity, job identity and row parent must still match before any action.
+  A displayed label never supplies the source identity. The normal retained
+  open rechecks the selected generation through the source owner.
+
+## Navigation path
+
 The reader acknowledges a source only after presenting it. Each checked
 `IBH1` occurrence therefore supplies an observed exposure of its source
 identity and generation. It provides no evidence of a save, a human

@@ -36,8 +36,12 @@ data EncoderReference : Type where [external]
 apply_native_theme : ActivityReference → PrimIO ()
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchBegin:(Landroid/app/Activity;Ljava/lang/String;)V"
 begin_workbench_projection : ActivityReference → Text → PrimIO ()
-%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchItem:(Landroid/app/Activity;ILjava/lang/String;)V"
-present_workbench_source : ActivityReference → Int32 → Text → PrimIO ()
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchItem:(Landroid/app/Activity;ILjava/lang/String;Ljava/lang/String;)V"
+present_workbench_source : ActivityReference → Int32 → Text → Text → PrimIO ()
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchBinding:(Landroid/view/View;)Ljava/lang/String;"
+workbench_binding : ViewReference → PrimIO Text
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:findVisits:(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;I)I"
+find_visits : ActivityReference → Text → Text → Int32 → PrimIO Int32
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchRevision:(Landroid/app/Activity;Landroid/view/View;)Ljava/lang/String;"
 workbench_projection_revision : ActivityReference → ViewReference → PrimIO Text
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchVisible:(Landroid/app/Activity;I)V"
@@ -143,8 +147,8 @@ retained_history_text : PrimIO Text
 open_history_source : Text → Int32 → Text → PrimIO Int32
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:openVerified:(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"
 open_verified_source : Text → Int32 → Text → Text → Text → PrimIO Int32
-%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:acknowledge:(Ljava/lang/String;ILjava/lang/String;)I"
-acknowledge_presented_source : Text → Int32 → Text → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:acknowledge:(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;)I"
+acknowledge_presented_source : Text → Int32 → Text → Text → PrimIO Int32
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:refused:(Ljava/lang/String;I)V"
 refuse_acquired_source : Text → Int32 → PrimIO ()
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:presentText:(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"
@@ -566,7 +570,8 @@ present_bound_document activity document history projection target source_id gen
       write_view_text activity reader_input input
       positioned ← primIO (scroll_fragment_target activity target)
       saved ← if positioned ≟ 0
-        then primIO (acknowledge_presented_source source_id generation (history_text history))
+        then primIO (acknowledge_presented_source source_id generation (history_text history)
+          (visit_fields title document.source_result.evidence.resolved_url (projected_source projection)))
         else pure (-1)
       if saved ≟ 0 then show_history_controls activity history
         else do
@@ -831,7 +836,7 @@ receive_reader_new_intent activity delivered = do
 present_workbench_sources : ActivityReference → Int32 → List RetainedSource → IO ()
 present_workbench_sources _ _ [] = pure ()
 present_workbench_sources activity position (source :: rest) = do
-  primIO (present_workbench_source activity position (projected_source_label source))
+  primIO (present_workbench_source activity position (projected_source_label source) "")
   present_workbench_sources activity (position + 1) rest
 
 open_workbench : ActivityReference → IO ()
@@ -842,8 +847,39 @@ open_workbench activity = do
     Right history ⇒ do
       primIO (hide_protected_page activity)
       primIO (begin_workbench_projection activity wire)
+      write_view_text activity 2130903068 "Current path. Leave the search empty to browse all visits."
       present_workbench_sources activity 0 (history_sources history)
       primIO (show_workbench_projection activity 1)
+
+present_archived_visits : ActivityReference → Int32 → List Text → IO ()
+present_archived_visits _ _ [] = pure ()
+present_archived_visits _ _ [""] = pure ()
+present_archived_visits activity position (wire :: rest) = case archived_label wire of
+  Left reason ⇒ write_view_text activity 2130903068 reason
+  Right label ⇒ do
+    primIO (present_workbench_source activity position label wire)
+    present_archived_visits activity (position + 1) rest
+
+%export "dex:reader_visit_results"
+reader_visit_results : ActivityReference → Text → Text → IO ()
+reader_visit_results activity expected rows = do
+  current ← primIO retained_history_text
+  if expected /= current then write_view_text activity 2130903068 "History changed. Search again."
+    else do
+      primIO (begin_workbench_projection activity current)
+      write_view_text activity 2130903068 (if rows ≟ "" then "No matching visits."
+        else if rows ≟ "!" then "The visit archive is unavailable."
+        else "Matching visits, newest first")
+      if rows ≟ "!" then pure ()
+        else present_archived_visits activity 0 (forget (split (≟ '\n') rows))
+
+search_visits : ActivityReference → Int32 → IO ()
+search_visits activity older = do
+  current ← primIO retained_history_text
+  query ← read_view_text activity 2130903065
+  started ← primIO (find_visits activity (trim query) current older)
+  write_view_text activity 2130903068 (if started ≟ 0 then "Searching saved visits…"
+    else "Could not start the search. Try Find in all visits again.")
 
 open_workbench_source : ActivityReference → ViewReference → Int32 → IO ()
 open_workbench_source activity clicked position = do
@@ -851,7 +887,9 @@ open_workbench_source activity clicked position = do
   -- A detached button has no authority to present even a failure message.
   if expected ≟ "" then pure () else do
     current ← primIO retained_history_text
-    case select_projected_source expected current position of
+    binding ← primIO (workbench_binding clicked)
+    case (if binding ≟ "" then select_projected_source expected current position
+          else select_archived_source expected current binding) of
       Left reason ⇒ reader_acquisition_failed activity reason
       Right selected ⇒ case history_current selected of
         Nothing ⇒ reader_acquisition_failed activity "That retained occurrence has no source."
@@ -867,6 +905,8 @@ receive_reader_action activity clicked = do
   identity ← primIO (clicked_view_identity clicked)
   if identity >= 15794176 && identity < 15794304
     then open_workbench_source activity clicked (identity - 15794176)
+    else if identity ≟ 2130903066 then search_visits activity 0
+    else if identity ≟ 2130903067 then search_visits activity 1
     else if identity ≟ 2130903055
       then do
         label ← read_view_text activity 2130903055

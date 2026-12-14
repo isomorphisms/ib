@@ -20,6 +20,11 @@
     <public type="id" name="workbench_button" id="0x7f03000f" />
     <public type="id" name="workbench_scroll" id="0x7f030010" />
     <public type="id" name="workbench_entries" id="0x7f030011" />
+    <public type="id" name="visits_panel" id="0x7f030018" />
+    <public type="id" name="visits_query" id="0x7f030019" />
+    <public type="id" name="visits_find" id="0x7f03001a" />
+    <public type="id" name="visits_older" id="0x7f03001b" />
+    <public type="id" name="visits_status" id="0x7f03001c" />
     <public type="id" name="investigation_status" id="0x7f030017" />
     <public type="id" name="protected_open_button" id="0x7f030012" />
     <public type="id" name="protected_resume_button" id="0x7f030013" />

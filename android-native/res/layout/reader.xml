@@ -70,6 +70,23 @@
         android:saveEnabled="false" />
     <FrameLayout android:id="@id/google_acquisition_panel" android:layout_width="match_parent"
         android:layout_height="0dp" android:layout_weight="1" android:visibility="gone" />
+    <LinearLayout android:id="@id/visits_panel" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:orientation="vertical"
+        android:visibility="gone" android:paddingHorizontal="12dp">
+        <EditText android:id="@id/visits_query" android:layout_width="match_parent"
+            android:layout_height="48dp" android:saveEnabled="false" android:singleLine="true"
+            android:maxLength="128" android:importantForAutofill="noExcludeDescendants"
+            android:inputType="textNoSuggestions" android:hint="Title, site or excerpt" android:textColorHint="#B4B4B4" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="horizontal">
+            <Button android:id="@id/visits_find" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="48dp" android:text="Find in all visits" android:onClick="onClick" />
+            <Button android:id="@id/visits_older" android:layout_width="wrap_content"
+                android:layout_height="48dp" android:text="Older" android:enabled="false" android:onClick="onClick" />
+        </LinearLayout>
+        <TextView android:id="@id/visits_status" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:accessibilityLiveRegion="polite" />
+    </LinearLayout>
     <ScrollView android:id="@id/workbench_scroll" android:layout_width="match_parent"
         android:layout_height="0dp" android:layout_weight="1" android:visibility="gone"
         android:fillViewport="true" android:padding="16dp">
