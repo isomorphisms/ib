@@ -26,6 +26,25 @@ check label False = do
 
 main : IO ()
 main = do
+  let chart = "<pre>  C     <span>G7</span><br>one  &amp;  two\n\n  Am    F\nnext    line</pre><p>still    prose</p>"
+  let original = "  C     G7\none  &  two\n\n  Am    F\nnext    line\n\nstill prose"
+  let chart_evidence = HtmlSourceEvidence "arena:chart" "9" digest digest
+        (cast (length (unpack chart))) (cast (length (unpack chart)))
+        "https://example.org/song" "https://example.org/song" "text/html" "utf-8" "200" True True
+  for_ [promptly, evenly] $ \mode ⇒
+    for_ [8, 64] $ \width ⇒
+      case prepare_committed_document_advances chart_evidence chart (Requirements width mode)
+          "independent-unit-advance-fixture" (\_ ⇒ 1) of
+        Left reason ⇒ check ("chart layout " ++ reason) False
+        Right document ⇒ case selection_projection document.revision_layout of
+          Left reason ⇒ check ("chart selection " ++ reason) False
+          Right projection ⇒ do
+            let display = projected_display projection
+            check "preformatted chord columns and verse breaks survive display and copy"
+              (projected_source projection ≟ original &&
+               (width < 64 || display ≟ original ++ "\n") &&
+               copy_source_selection original display (projected_coordinates projection)
+                 0 (cast (length (unpack display))) ≟ original)
   let evidence = HtmlSourceEvidence "arena:fixture" "7" digest digest
         (cast (length (unpack html))) (cast (length (unpack html)))
         "https://google.com/search?q=chords" "https://www.google.com/search?q=chords"

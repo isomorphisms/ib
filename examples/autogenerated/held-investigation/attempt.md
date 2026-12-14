@@ -24,6 +24,14 @@ claim the device lost access to all networks.
 
 ## Execution
 
+The chart case exercises an ordinary ICU read on this same installation.
+It uses the held endpoint twice within a host control to prove that the
+same URL can serve two different chords. On Android it changes the fixture
+after the first successful read. The server must still have exactly one GET
+after a reflow. A cold offline open must show the original chord columns,
+and the original receipt must still match the first body. This isolates
+document retention from live Google and the external Tablature handoff.
+
 `verify-native.grease` runs `observe.grease --fixture-check` with the pinned
 ai-ci checkout and qualified host ICK. This verifies the actual GET barrier,
 two request and release counts, byte equality and the observer's refusal

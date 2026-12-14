@@ -1,5 +1,16 @@
 # Google result semantics over retained source
 
+### Retained chart check
+
+The destination test passes an admitted HTML source through
+`prepare_committed_document_advances` and `selection_projection`. In a
+preformatted block, a printed space is a column and an explicit line break
+belongs to the decoded source. A narrow viewport can introduce other breaks.
+For both reader layout modes the complete selection must reproduce the same
+decoded chart, including the blank verse separator. An ordinary paragraph
+still collapses whitespace. This host check covers content, layout and copy.
+The Android search handoff and the number of requests are separate observations.
+
 `HtmlPrepaintResult → Either Text (Maybe GoogleResults)` consumes an already
 admitted ICU response and its maintained recovered document log. Non-search
 documents retain their ordinary projection. A Google search must yield actual

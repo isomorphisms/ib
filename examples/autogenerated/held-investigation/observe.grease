@@ -12,7 +12,14 @@ var evidence = ARGV[-1]
 if test -e "$evidence" { exit 2 }
 if (not evidence.startsWith('/') or not aici.startsWith('/')) { exit 2 }
 mkdir -p "$evidence"
-var bodies = "$aici/ib-source/reader/network-fixtures/bodies"
+var bodies = "$evidence/bodies"
+mkdir -p "$bodies"
+for fixture in valid malformed link-query {
+  cp "$aici/ib-source/reader/network-fixtures/bodies/$fixture.html" "$bodies/$fixture.html"
+}
+printf '%s\n' '<html><title>River song</title><body><pre>  C     G7<br>one     two</pre></body></html>' > "$bodies/chart.html"
+sed 's/G7/D7/' "$bodies/chart.html" > "$bodies/changed.html"
+if cmp -s "$bodies/chart.html" "$bodies/changed.html" { exit 1 }
 var server = "$evidence/fixture-server"
 var running = {}
 var rooted = false
@@ -119,6 +126,15 @@ if (host) {
     cmp "$bodies/malformed.html" "$evidence/$request.html"
   }
   finish check 2
+  serve chart 18491 chart
+  printf 'release\n' > "$evidence/chart/go"
+  for version in chart changed {
+    cp "$bodies/$version.html" "$evidence/chart/bodies/malformed.html"
+    curl --noproxy '*' --max-time 10 -fsS http://127.0.0.1:18491/held-uncommitted -o "$evidence/$version.html"
+    cmp "$bodies/$version.html" "$evidence/$version.html"
+  }
+  finish chart 2
+  echo 'PASS same chart URL delivers G7 then D7 in the host control.'
   for step in 1 2 {
     var file = "$evidence/attempt-$step"
     printf 'IBWORK1\n%048d\n%048d\n%048d\n7\n%s\nrunning\n%s\n' 3 4 "$step" "$step" "$held" > "$file"
@@ -202,7 +218,7 @@ proc sample_ui(label) {
   setglobal observation = observation + 1
   var path = "/data/local/tmp/ib-held-$label-$observation.xml"
   shell_user uiautomator dump "$path" > "$evidence/$label.dump"
-  device exec-out cat "$path" | tr '<' '\n' | sed -E 's/(&#10;|&#13;|[[:space:]])+/ /g' > "$evidence/$label.ui"
+  device exec-out cat "$path" | tr '<' '\n' | tee "$evidence/$label.raw" | sed -E 's/(&#10;|&#13;|[[:space:]])+/ /g' > "$evidence/$label.ui"
   rg -q -F "resource-id=\"$app:id/cancel_button\"" "$evidence/$label.ui"
 }
 proc document(label, body) {
@@ -212,10 +228,19 @@ proc document(label, body) {
     setvar title = 'Reader Two'
     setvar text = 'Second retained fixture'
   }
+  if (body === 'chart') {
+    setvar title = 'River song'
+    setvar text = 'C G7 one two'
+  }
   for attempt in @(seq 1 8) {
     sample_ui "$label"
     if rg -F "resource-id=\"$app:id/reader_title\"" "$evidence/$label.ui" | rg -q -F "text=\"$title\"" {
-      if rg -F "resource-id=\"$app:id/reader_body\"" "$evidence/$label.ui" | rg -q -F "$text" { return 0 }
+      if rg -F "resource-id=\"$app:id/reader_body\"" "$evidence/$label.ui" | rg -q -F "$text" {
+        if (body === 'chart') {
+          rg -F "resource-id=\"$app:id/reader_body\"" "$evidence/$label.raw" | rg -F '  C     G7' | rg -F 'one     two'
+        }
+        return 0
+      }
     }
   }
   echo "FAIL $label expected visible $title document" >&2
@@ -329,6 +354,21 @@ cmp "$evidence/replacement.first.task" "$evidence/replacement.new.task"
 release replacement
 complete replacement valid 1 1
 
+# Change the body only after the application has acknowledged the G7 edition.
+# Reflow and offline recovery must both keep that edition.
+start_read chart chart
+release chart
+checkpoint chart.visible presented 1 "$held"
+document chart.visible chart
+cp "$bodies/changed.html" "$evidence/chart/bodies/malformed.html"
+rg -F "resource-id=\"$app:id/reflow_button\"" "$evidence/chart.visible.ui" |
+  rg -F 'enabled="true"' |
+  sed -nE 's/.*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]".*/\1 \2 \3 \4/p' |
+  awk 'NR!=1 || $1>=$3 || $2>=$4 {exit 1} {print int(($1+$3)/2),int(($2+$4)/2)} END{if(NR!=1)exit 1}' > "$evidence/reflow.xy"
+shell_user input tap "$(cut -d ' ' -f 1 "$evidence/reflow.xy")" "$(cut -d ' ' -f 2 "$evidence/reflow.xy")"
+complete chart chart 1 1
+rg -F "resource-id=\"$app:id/reflow_button\"" "$evidence/chart.online.ui" | rg -i 'Reflow: Squared'
+
 # Use two different origins and bodies. The first response cannot have
 # arrived when Cancel is tapped or when the very next GET is submitted.
 serve cancelled 18492 link-query
@@ -421,4 +461,5 @@ find "$evidence" -maxdepth 1 -type f -name '*.task' -exec sha256sum '{}' + >> "$
 printf 'schema\tib-held-investigation-v1\napi\t%s\nhost_loss_and_authority_return\tPASS\nActivity_replacement_same_attempt\tPASS\ncancel_and_immediate_read\tPASS\nBinder_worker_death\tPASS\nrevocation_and_restoration\tPASS\none_publication_each\tPASS\norigin_down_offline_history_and_original_bytes\tPASS\nphysical_C67\tNOT_RUN\nphysical_TAB_P10\tNOT_RUN\n' \
   "$[ENV.AICI_EXPECTED_ANDROID_API]" > "$evidence/receipt.tsv"
 printf 'protected_lost_reply_once\tPASS\noffline_reader_after_protected_loss\tPASS\n' >> "$evidence/receipt.tsv"
+printf 'chart_reflow_single_GET\tPASS\nchart_cold_offline_original_columns\tPASS\n' >> "$evidence/receipt.tsv"
 cat "$evidence/receipt.tsv"

@@ -396,6 +396,12 @@ capture_target (CaptureCell name) = name
 append_capture_text : Text → List Char → List Char
 append_capture_text text chars = reverse (decode_entity_chars (unpack text)) ++ chars
 
+-- Columns and hard line endings in a chart are part of the decoded text.
+-- Anchor offsets must count those same characters.
+captured_text : Capture → Text → Text
+captured_text (CaptureText "pre") text = text
+captured_text _ text = clean_text text
+
 finish_capture : Capture → Text → Text → List InformationItem → Maybe (List Text) →
   (Text, List InformationItem, Maybe (List Text))
 finish_capture NoCapture text title items row = (title, items, row)
@@ -468,7 +474,7 @@ collect_information : List LocatedInformationToken → SkipState → Capture →
   Maybe (List Text) → Text → List InformationItem → List InformationAnchor →
   (Text, List InformationItem, List InformationAnchor)
 collect_information [] skip capture chars row title items anchors =
-  let text = clean_text (pack (reverse chars)) in
+  let text = captured_text capture (pack (reverse chars)) in
   let (final_title, final_items, final_row) = finish_capture capture text title items row in
   (final_title, reverse (finish_open_row final_row final_items), reverse anchors)
 collect_information (SemanticToken (TextToken text) :: rest) (Skipping target depth) capture chars row title items anchors =
@@ -490,11 +496,13 @@ collect_information (LocateInformationAnchor element label identifier :: rest) s
               CaptureCell _ ⇒ False
               CaptureForm _ ⇒ False
               _ ⇒ True)
-          preceding_text = clean_text (pack (reverse chars) ++ "x")
+          preceding_text = captured_text capture (pack (reverse chars) ++ "x")
           point = length (unpack preceding_text) `minus` 1
           anchor = LocatedInformationAnchor label identifier (length items) point supported in
       collect_information rest skip capture chars row title items (anchor :: anchors)
 
+collect_information (SemanticToken (OpenTag "br" tag) :: rest) NotSkipping (CaptureText "pre") chars row title items anchors =
+  collect_information rest NotSkipping (CaptureText "pre") ('\n' :: chars) row title items anchors
 collect_information (SemanticToken (OpenTag name tag) :: rest) skip capture chars row title items anchors =
   case skip of
     Skipping target depth ⇒
@@ -508,7 +516,7 @@ collect_information (SemanticToken (OpenTag name tag) :: rest) skip capture char
               then collect_information rest NotSkipping CaptureTitle [] row title items anchors
               else if heading_tag name
                 then collect_information rest NotSkipping (CaptureHeading name) [] row title items anchors
-                else if name ≟ "p" || name ≟ "li"
+                else if name ≟ "p" || name ≟ "li" || name ≟ "pre"
                   then collect_information rest NotSkipping (CaptureText name) [] row title items anchors
                   else if name ≟ "figcaption"
                     then collect_information rest NotSkipping CaptureCaption [] row title items anchors
@@ -533,14 +541,14 @@ collect_information (SemanticToken (OpenTag name tag) :: rest) skip capture char
               then case capture of
                 CaptureLink _ _ _ ⇒ collect_information rest NotSkipping capture chars row title items anchors
                 _ ⇒
-                  let text = clean_text (pack (reverse chars)) in
+                  let text = captured_text capture (pack (reverse chars)) in
                   let (next_title, next_items, next_row) = finish_capture capture text title items row in
                   collect_information rest NotSkipping
                     (CaptureLink (attribute_or_empty "href" tag) False capture)
                     [] next_row next_title next_items anchors
               else if name ≟ "img"
                 then let next_capture = mark_link_image capture in
-                  let text = clean_text (pack (reverse chars)) in
+                  let text = captured_text capture (pack (reverse chars)) in
                   let (next_title, next_items, next_row) = finish_capture next_capture text title items row in
                   collect_information rest NotSkipping next_capture [] next_row next_title
                     (add_image (capture_link capture) tag next_items) anchors
@@ -557,7 +565,7 @@ collect_information (SemanticToken (CloseTag name) :: rest) skip capture chars r
             else collect_information rest NotSkipping NoCapture [] row title items anchors
         _ ⇒
           if name ≟ capture_target capture
-            then let text = clean_text (pack (reverse chars)) in
+            then let text = captured_text capture (pack (reverse chars)) in
               let (next_title, next_items, next_row) = finish_capture capture text title items row in
               collect_information rest NotSkipping (capture_parent capture) [] next_row next_title next_items anchors
             else collect_information rest NotSkipping capture chars row title items anchors
