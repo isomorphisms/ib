@@ -23,6 +23,29 @@ mkdir -p "$evidence"
   -o "$evidence/appendfat-arena"
 "$compiler" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
   "$repository/native/android/ib_arena_slice.c" -o "$evidence/arena-slice"
+# Keep fault injection confined to this executable. Reuse the real Arena,
+# reader and DOM implementations, including durable publication and PFDs.
+"$compiler" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -pthread \
+  -I "$appendfat/lib" "$appendfat/lib/appendfat_arena.c" \
+  "$repository/native/android/ib_reader_pfd.c" \
+  "$repository/native/android/ib_shizuku_arena_ingress.c" \
+  "$repository/native/android/ib_shizuku_arena_publish.c" \
+  "$repository/native/android/ib_arena_source_owner.c" \
+  "$repository/native/android/ib_browser_dom_source.c" \
+  "$repository/native/android/ib_search_stage.c" "$repository/tests/test_search_stage.c" \
+  -Wl,--wrap=fstatvfs64,--wrap=pwrite64,--wrap=appendfat_arena_append,--wrap=appendfat_arena_commit \
+  -o "$evidence/search-stage-test"
+mkdir -m 700 "$evidence/search-arena"
+timeout 90 "$evidence/search-stage-test" "$evidence/search-arena" > "$evidence/search-stage.txt"
+cat "$evidence/search-stage.txt"
+rg -x -F 'PASS interrupted growth, quota refusal and retry, staged search and retained readback' "$evidence/search-stage.txt"
+mkdir -m 700 "$evidence/search-arena/staging"
+for identity in prior selected retry {
+  sh "$repository/.tools/reader-acceptance/ib-source/verify.sh" \
+    "$evidence/search-arena" "$identity" 7 https://example.org/music \
+    >> "$evidence/search-independent.tsv"
+}
+test "$(rg -c '^PASS\tib-source-v2-admitted\t' "$evidence/search-independent.tsv")" = 3
 "$compiler" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -pthread \
   -I "$appendfat/lib" "$appendfat/lib/appendfat_arena.c" \
   "$repository/native/android/ib_reader_pfd.c" \

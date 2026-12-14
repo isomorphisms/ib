@@ -9,6 +9,8 @@
 #include "ib_arena_source_owner.h"
 #include "ib_browser_dom_source.h"
 #include "ib_google_discovery.h"
+#include "ib_arena_capacity.h"
+#include "ib_search_stage.h"
 #include "appendfat_arena.h"
 #include "ib_reader_index.h"
 #include "ib_reader_writeback.h"
@@ -38,7 +40,6 @@
 
 #define BODY_VIEW 2130903040
 #define INITIAL_ARENA_BYTES (4U * 1024U * 1024U)
-#define AVAILABLE_RESERVE_BYTES (8U * 1024U * 1024U)
 #define GOOGLE_PANEL_VIEW 2130903052
 #define READER_SCROLL_VIEW 2130903054
 
@@ -68,6 +69,8 @@ typedef struct {
     size_t pending_dom_bytes;
     char pending_dom_url[2049];
     ib_browser_dom_metadata dom;
+    ib_search_stage *stage;
+    int storage_full;
     reader_target targets[IB_DOM_MAX_TARGETS];
 } reader_job;
 
@@ -192,9 +195,7 @@ static int initialize_arena(const char *files, char root[4096]) {
         return ok ? 0 : -1;
     }
     if (errno != ENOENT) { close(files_fd); return -1; }
-    struct statvfs space;
-    if (fstatvfs(files_fd, &space) != 0 || !space.f_frsize ||
-        space.f_bavail < (INITIAL_ARENA_BYTES + AVAILABLE_RESERVE_BYTES) / space.f_frsize + 1U) {
+    if (ib_arena_room(files_fd, INITIAL_ARENA_BYTES)) {
         close(files_fd); return -1;
     }
     char identity[IB_READER_REQUEST_ID_CAP + 1U], leaf[80], temporary[4096], arena[4096];
@@ -766,11 +767,33 @@ static int authorization_current(JNIEnv *e, uint64_t expected) {
         uid == 2000 && epoch == expected;
 }
 
+/* ib_ingress_finish holds the publication fence here. Binder retains only
+ * the process-owned publisher, never a job or a temporary workspace. */
+static int publish_read(void *owner, const char *id, uint64_t generation,
+                        const char *url, const unsigned char *frame, size_t length,
+                        const char digest[65]) {
+    reader_job *job = application.active;
+    if (!current_work_locked(job) || generation != job->source_generation) return -1;
+    int result;
+    if (job->stage) {
+        const ib_dom_target_reference *target = &job->dom.targets[0];
+        if (!job->browser_pending || strcmp(target->request_id, id) ||
+            strcmp(target->requested_url, url)) return -1;
+        result = ib_search_stage_capture(job->stage, id, generation, url, frame, length, digest);
+    } else {
+        if (strcmp(job->work.result, id) || strcmp(job->work.url, url)) return -1;
+        result = ib_ingress_arena_publish_frame(owner, id, generation, url, frame, length, digest);
+    }
+    if (result == IB_ARENA_NO_SPACE) job->storage_full = 1;
+    return result;
+}
+
 static int acquire_network_source(JNIEnv *e, reader_job *job, const char *id, const char *url) {
+    if (job->storage_full) return 0;
     uid_t uid;
     uint64_t epoch;
     if (ib_shizuku_client_authorization(e, &uid, &epoch) != IB_SHIZUKU_AUTHORIZED || uid != 2000) return 0;
-    ib_ingress_capability *capability = ib_ingress_capability_new(ib_ingress_arena_publish_frame, &application.arena);
+    ib_ingress_capability *capability = ib_ingress_capability_new(publish_read, &application.arena);
     ib_shizuku_arena_ingress *session = ib_ingress_capability_session(capability);
     if (session) {
         session->publication_lock = &application.mutex;
@@ -841,6 +864,16 @@ static int checked_receipt(void *opaque, const ib_reader_checkpoint *expected, c
 static void dispatch_read(void *opaque, const ib_reader_checkpoint *work) {
     reader_execution *execution = opaque;
     (void)acquire_network_source(execution->env, execution->job, work->result, work->url);
+    if (execution->job->storage_full) {
+        pthread_mutex_lock(&application.mutex);
+        int root = root_fd();
+        if (root >= 0) {
+            if (current_work_locked(execution->job))
+                (void)ib_reader_set_phase(root, &execution->job->work, "manual");
+            close(root);
+        }
+        pthread_mutex_unlock(&application.mutex);
+    }
 }
 
 static int run_investigation(JNIEnv *e, reader_job *job) {
@@ -895,7 +928,8 @@ static int load_target_source(JNIEnv *e, reader_job *job, unsigned index, int di
     ib_reader_source_want(&target->source, job->navigation);
     int fd = -1;
     size_t max_bytes = discovering ? IB_GOOGLE_DISCOVERY_MAX_BYTES : IB_READER_SOURCE_MAX_BYTES;
-    int ok = ib_arena_source_owner_open_bounded_decode_input(&application.sources, reference->request_id,
+    ib_arena_source_owner *owner = discovering ? &job->stage->reads : &application.sources;
+    int ok = ib_arena_source_owner_open_bounded_decode_input(owner, reference->request_id,
         job->dom.source_generation, job->navigation, max_bytes, &target->ticket, &target->observations, &fd) == 0;
     if (ok) ok = ib_reader_source_accept_fd(&target->source, &target->ticket, fd) == IB_READER_PFD_ACCEPTED &&
         !strcmp(reference->requested_url, target->observations.requested_url);
@@ -1185,7 +1219,7 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "source completion current=%d activity=%d result=%d bytes=%zu",
         current, activity != NULL, job ? job->result : -1, job ? job->source.byte_count : 0U);
     if (current && activity && !job->retained)
-        work_status(e, job->outcome == IB_WORK_WAIT ? 3 : job->outcome == IB_WORK_MANUAL ? 5 :
+        work_status(e, job->storage_full ? 0 : job->outcome == IB_WORK_WAIT ? 3 : job->outcome == IB_WORK_MANUAL ? 5 :
             job->outcome == IB_WORK_ERROR ? 7 : 0);
     if (current && activity && job->result == 0) {
         jstring evidence = job->is_dom ? dom_source_fields(e, job) :
@@ -1218,18 +1252,20 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
             if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
             if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
         }
-    } else if (current && activity && !job->retained &&
+    } else if (current && activity && !job->retained && !job->storage_full &&
                (job->outcome == IB_WORK_WAIT || (job->recovering && job->outcome == IB_WORK_MANUAL))) {
         /* Restore the previous source without losing the pending task. */
         pthread_mutex_lock(&application.mutex);
         application.restore_after_retirement = 1;
         pthread_mutex_unlock(&application.mutex);
     } else if (current && activity) {
-        if (!job->retained && job->outcome == IB_WORK_READY) finish_refused(job);
+        if (!job->retained && (job->outcome == IB_WORK_READY || job->storage_full)) finish_refused(job);
         const char *message = job->browser_started ?
             "Google acquisition did not produce verified public results. The previous document is retained." :
             "Acquisition or verified source readback failed. The previous document is retained.";
         if (job->google_verification_seen && !job->dom.target_count) message = google_verification_message;
+        if (job->storage_full)
+            message = "Insufficient free storage. Saved pages are intact. Free space and retry.";
         jstring reason = (*e)->NewStringUTF(e, message);
         if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
     }
@@ -1726,7 +1762,11 @@ static int probe_google_target(void *context, unsigned index) {
     ib_dom_target_reference *target = &job->dom.targets[0];
     *target = discovery->candidates[index];
     if (random_identity(target->request_id) != 0) return -1;
+    int room = ib_arena_room(job->stage->directory, IB_GOOGLE_DISCOVERY_MAX_BYTES);
+    if (room == IB_ARENA_NO_SPACE) job->storage_full = 1;
+    if (room != 0) return -1;
     int acquired = acquire_network_source(e, job, target->request_id, target->requested_url);
+    if (job->storage_full) return -1;
     int readable = acquired && load_target_source(e, job, 0, 1);
     if (!readable) ib_reader_source_clear(&job->targets[0].source);
     if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); return -1; }
@@ -1762,7 +1802,13 @@ static void browser_snapshot_worker(JNIEnv *e, reader_job *job) {
         pthread_mutex_unlock(&application.mutex);
         memcpy(job->dom.resolved_url, actual, sizeof(actual));
         dom_identity(&job->work, job->dom.request_id);
-        ok = ib_browser_dom_append(&application.sources, job->navigation, &job->dom, bytes, count) == 0;
+        job->stage = calloc(1, sizeof(*job->stage));
+        int status = job->stage ?
+            ib_search_stage_begin(job->stage, application.root, job->navigation, count) : -1;
+        if (!status) status = ib_browser_dom_stage(&application.sources, &job->stage->reads,
+            job->navigation, &job->dom, bytes, count);
+        if (status == IB_ARENA_NO_SPACE) job->storage_full = 1;
+        ok = status == 0;
     }
     free(bytes);
     ib_dom_target_reference *references = NULL;
@@ -1773,7 +1819,7 @@ static void browser_snapshot_worker(JNIEnv *e, reader_job *job) {
         memcpy(job->id, job->dom.request_id, sizeof(job->id));
         job->is_dom = 1;
         int fd = -1;
-        ok = ib_arena_source_owner_open_representation_range(&application.sources, job->id,
+        ok = ib_arena_source_owner_open_representation_range(&job->stage->reads, job->id,
             job->navigation, job->dom.arena_offset, job->dom.byte_count, job->dom.sha256, &job->ticket, &fd) == 0;
         if (ok) ok = ib_reader_source_accept_fd(&job->source, &job->ticket, fd) == IB_READER_PFD_ACCEPTED;
         if (fd >= 0) close(fd);
@@ -1793,10 +1839,21 @@ static void browser_snapshot_worker(JNIEnv *e, reader_job *job) {
         ok = job->dom.target_count > 0 && current_job_locked(job) && job->browser_pending &&
             now >= 0 && now < job->browser_deadline;
         if (ok) job->browser_pending = 0;
-        /* Acquired bytes are already in this job through verified Arena PFDs.
-         * Sealing checks the DOM, parent and target again before publication. */
-        if (ok) ok = ib_browser_dom_seal(&application.sources, job->navigation, &job->dom) == 0;
+        /* Only the selected, independently checked destination and its
+         * rendered source cross into the retained Arena. */
+        if (ok) {
+            int status = ib_search_promote(job->stage, &application.arena, &application.sources,
+                job->navigation, &job->dom, &job->source);
+            if (status == IB_ARENA_NO_SPACE) job->storage_full = 1;
+            ok = status == 0;
+        }
         pthread_mutex_unlock(&application.mutex);
+    }
+    if (job->stage) {
+        if (job->stage->directory >= 0 && ib_search_stage_end(job->stage))
+            __android_log_print(ANDROID_LOG_WARN, "IBReader", "Discovery cleanup deferred");
+        free(job->stage);
+        job->stage = NULL;
     }
     free(references);
     if ((*e)->ExceptionCheck(e)) { log_reader_exception(e); ok = 0; }

@@ -2,6 +2,7 @@
 #define _FILE_OFFSET_BITS 64
 #include "ib_browser_dom_source.h"
 #include "appendfat_arena.h"
+#include "ib_arena_capacity.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -100,11 +101,12 @@ static int dom_parent(ib_arena_source_owner *owner, uint64_t navigation,
     return ok;
 }
 
-int ib_browser_dom_append(ib_arena_source_owner *owner, uint64_t navigation,
+int ib_browser_dom_stage(ib_arena_source_owner *parent, ib_arena_source_owner *owner,
+                         uint64_t navigation,
                          ib_browser_dom_metadata *m,
                          const unsigned char *bytes, size_t count) {
-    if (!owner || !dom_basic(m, 0) || !bytes || !count || count > IB_DOM_MAX_BYTES ||
-        !dom_parent(owner, navigation, m)) return -1;
+    if (!owner || !parent || !dom_basic(m, 0) || !bytes || !count || count > IB_DOM_MAX_BYTES ||
+        !dom_parent(parent, navigation, m)) return -1;
     int root = -1, locks = -1, result = -1, opened = 0;
     appendfat_arena arena = {0};
     char path[IB_ARENA_PRIVATE_ROOT_CAP + 32U];
@@ -114,13 +116,14 @@ int ib_browser_dom_append(ib_arena_source_owner *owner, uint64_t navigation,
     if (!dom_directory(root) || !dom_regular(root, "responses.arena") ||
         !dom_regular(root, "responses.arena.used") || !dom_regular(root, "responses.arena.lock")) goto done;
     locks = openat(root, "locks", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (!dom_directory(locks) || mkdirat(locks, m->request_id, 0700) != 0) goto done;
+    if (!dom_directory(locks)) goto done;
     if (appendfat_arena_open(&arena, path, 1) != 0) goto done;
     opened = 1;
     uint64_t offset = appendfat_arena_committed(&arena);
-    if (offset > appendfat_arena_capacity(&arena) ||
-        count > appendfat_arena_capacity(&arena) - offset ||
-        navigation != atomic_load(&owner->wanted_navigation_generation)) goto done;
+    if (navigation != atomic_load(&owner->wanted_navigation_generation)) goto done;
+    int admission = ib_arena_prepare_append(&arena, count);
+    if (admission) { result = admission; goto done; }
+    if (mkdirat(locks, m->request_id, 0700) != 0) goto done;
     if (appendfat_arena_append(&arena, bytes, count) != 0) {
         appendfat_arena_discard_uncommitted(&arena);
         goto done;
@@ -148,6 +151,11 @@ done:
     if (locks >= 0) close(locks);
     if (root >= 0) close(root);
     return result;
+}
+
+int ib_browser_dom_append(ib_arena_source_owner *owner, uint64_t navigation,
+                          ib_browser_dom_metadata *m, const unsigned char *bytes, size_t count) {
+    return ib_browser_dom_stage(owner, owner, navigation, m, bytes, count);
 }
 
 static int dom_write_receipt(FILE *f, const ib_browser_dom_metadata *m) {
