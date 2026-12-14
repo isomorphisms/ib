@@ -103,6 +103,16 @@ proc compare_attempt(first, second, kind) {
     END {if(NR!=18 || FNR!=9)exit 1}
   ' "$first" "$second"
 }
+proc checked_reflow(before, after) {
+  awk '
+      { split($3,nav,"="); n=nav[2]+0 }
+      NR==FNR { if (n>prior) prior=n; next }
+      n>prior && /^retained layout .* worker_us=[0-9]+$/ { prepared[n]=1 }
+      n>prior && /^reader timing .* retained=1 callback_us=[0-9]+ request_to_return_us=[0-9]+$/ { shown[n]=1 }
+      n>prior && /^retained storage .* durable=1 storage_us=[0-9]+$/ { saved[n]=1 }
+      END { for (i in prepared) if (shown[i] && saved[i]) exit 0; exit 1 }
+    ' "$before" "$after"
+}
 var held = 'http://10.0.2.2:18491/held-uncommitted'
 var stale = 'http://10.0.2.2:18492/held-uncommitted'
 if (host) {
@@ -150,6 +160,17 @@ if (host) {
   sed '2s/3/9/' "$evidence/attempt-2" > "$evidence/changed-task"
   try { compare_attempt "$evidence/attempt-1" "$evidence/changed-task" retry }
   test "$[_error.code]" = 1
+  printf '%s\n' 'reader timing navigation=8 retained=0 callback_us=9 request_to_return_us=13' > "$evidence/before"
+  printf '%s\n' 'retained layout navigation=9 pass=1 worker_us=21' \
+    'reader timing navigation=9 retained=1 callback_us=7 request_to_return_us=31' \
+    'retained storage navigation=9 durable=1 storage_us=100' > "$evidence/after"
+  checked_reflow "$evidence/before" "$evidence/after"
+  for change in 's/navigation=9/navigation=8/' '3s/navigation=9/navigation=10/' 's/durable=1/durable=0/' {
+    sed "$change" "$evidence/after" > "$evidence/bad-timing"
+    try { checked_reflow "$evidence/before" "$evidence/bad-timing" }
+    test "$[_error.code]" = 1
+  }
+  echo 'PASS retained reflow timing correlation rejects stale, cross-navigation and failed writes.'
   echo 'PASS fixture host barrier, original bytes, attempt and changed-task controls. Android NOT_RUN.'
   exit 0
 }
@@ -324,6 +345,26 @@ proc start_read(label, body) {
   await_count "$label" HELD_REQUEST 1
   checkpoint "$label.first" running 1 "$held"
 }
+
+# A changed button caption alone does not establish that a retained layout
+# was prepared, displayed and saved. Correlate the new navigation across the
+# three independent events, filtering out any other process and prior reads.
+proc chart_timings(label) {
+  device logcat -d --pid="$(cat "$evidence/chart.pid")" -v raw -s IBReader:I '*:S' |
+    tr -d '\r' | awk '/^(retained layout|reader timing|retained storage) navigation=[0-9]+ /' > "$evidence/$label.timing"
+}
+proc await_reflow {
+  for attempt in @(seq 1 80) {
+    chart_timings reflow
+    if checked_reflow "$evidence/before-reflow.timing" "$evidence/reflow.timing" {
+      device shell dumpsys gfxinfo "$app" framestats > "$evidence/frames.txt"
+      return 0
+    }
+    sleep 0.1
+  }
+  echo 'FAIL no new retained reflow reached durable storage' >&2
+  exit 1
+}
 # The pinned observer has already killed the target PID with a GET held. Use
 # its retained data, instead of submitting the same URL to a new investigation.
 cp "$lifecycle/killed-during-ICU-arena/investigation" "$evidence/host.first.task"
@@ -361,12 +402,16 @@ release chart
 checkpoint chart.visible presented 1 "$held"
 document chart.visible chart
 cp "$bodies/changed.html" "$evidence/chart/bodies/malformed.html"
+chart_timings before-reflow
+rg -q '^reader timing navigation=[0-9]+ retained=0 ' "$evidence/before-reflow.timing"
 rg -F "resource-id=\"$app:id/reflow_button\"" "$evidence/chart.visible.ui" |
   rg -F 'enabled="true"' |
   sed -nE 's/.*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]".*/\1 \2 \3 \4/p' |
   awk 'NR!=1 || $1>=$3 || $2>=$4 {exit 1} {print int(($1+$3)/2),int(($2+$4)/2)} END{if(NR!=1)exit 1}' > "$evidence/reflow.xy"
 shell_user input tap "$(cut -d ' ' -f 1 "$evidence/reflow.xy")" "$(cut -d ' ' -f 2 "$evidence/reflow.xy")"
+await_reflow
 complete chart chart 1 1
+rg -F "resource-id=\"$app:id/reader_status\"" "$evidence/chart.online.ui" | rg -F 'Static HTML'
 rg -F "resource-id=\"$app:id/reflow_button\"" "$evidence/chart.online.ui" | rg -i 'Reflow: Squared'
 
 # Use two different origins and bodies. The first response cannot have

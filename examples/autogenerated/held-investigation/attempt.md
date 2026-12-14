@@ -32,6 +32,15 @@ after a reflow. A cold offline open must show the original chord columns,
 and the original receipt must still match the first body. This isolates
 document retention from live Google and the external Tablature handoff.
 
+The Android observer matches the new navigation number in the worker,
+presentation callback and completed disk write before stopping the
+process. It records individual durations and raw frame statistics.
+Callback return time alone cannot establish when a frame reached the
+screen. The host control rejects stale, mixed-navigation and failed
+storage events. After the protected request test, a History search for
+“river” must open the same generation offline. The full archive must
+remain unchanged after selecting that visit and going Forward.
+
 `verify-native.grease` runs `observe.grease --fixture-check` with the pinned
 ai-ci checkout and qualified host ICK. This verifies the actual GET barrier,
 two request and release counts, byte equality and the observer's refusal

@@ -1,5 +1,25 @@
 # Checked retained navigation in the maintained reader
 
+## Offline navigation and storage
+
+For retained HTTP reads, the UI snapshots a copy of Paint, the available
+width and the selected reflow mode. A worker checks the retained bytes and
+builds the selection, passage and layout for those metrics. Before it
+applies that layout, the Activity checks the current navigation, owner,
+width, Paint and mode. A changed viewport gets at most two retries using
+the same bytes. Browser DOM and new network responses keep their existing
+presentation path.
+
+A retained navigation can be visible before it reaches disk. A single
+writer accepts up to eight outstanding cursors, in order. Back and Forward
+read its newest accepted cursor. A verified result tap also writes one
+searchable visit. The archive scan waits for that writer off the UI thread.
+The writer reports a failure to the corresponding Activity if still current.
+Process death can leave the previous durable selection, which can be
+reopened independently of any network request. The blocked-sync test
+holds a real publication at fsync, fills the queue, checks the ninth
+refusal and verifies the disk heads and the single new visit after release.
+
 ## Citation return (#179)
 
 The link tap is a UTF-16 boundary in an admitted SelectionProjection. Idriç
