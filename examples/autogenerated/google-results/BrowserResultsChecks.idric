@@ -6,6 +6,10 @@ import Data.Maybe
 import IB.HtmlPrepaint
 import IB.Reader.Document
 import IB.Reader.Navigation
+import IB.Reader.Selection
+import IB.Prepaint.Reflow
+import IB.Reflow
+import IB.Reflow.SourceBreaks
 import IB.WebSearch.Results
 import System
 
@@ -78,8 +82,57 @@ request_addresses wire = mapMaybe (\row ⇒ case forget (split (≟ '\t') row) o
   [_, _, address] ⇒ Just address
   _ ⇒ Nothing) (forget (split (≟ '\n') wire))
 
+-- Same URL and byte count. The two original byte digests correspond to the
+-- G7 and D7 HTTP controls in held-investigation/observe.grease. This checks
+-- the selected native link and retained identity without a network request.
+chart_address : Text
+chart_address = "https://example.org/river"
+
+chart_link : Text → Text → Text → Either Text (Text, Text)
+chart_link generation chord sha = do
+  let chart = "<html><title>River song</title><body><pre>  C     " ++ chord ++
+              "<br>one     two</pre></body></html>\n"
+  let size : Integer = cast (length (unpack chart))
+  let response = { source_key := "arena:chart-" ++ generation, source_generation := generation,
+                   claimed_sha256 := sha, reopened_sha256 := sha, resolved_url := chart_address,
+                   claimed_bytes := size, reopened_bytes := size } target_evidence
+  let search = { source_key := "arena-dom:result-" ++ generation,
+                 source_generation := generation, parent_source_generation := generation } dom_evidence
+  source ← convert_committed_browser_dom search html
+  destination ← verify_google_destination source (source_occurrence source) href response chart
+  document ← prepare_committed_dom_advances source [destination] (Requirements 16 promptly)
+    "independent-unit-advance-fixture" (\_ ⇒ 1)
+  projection ← selection_projection document.revision_layout
+  -- Offset 7 is the first character of the linked heading after "music\n\n".
+  let address = selection_link_at (projected_source projection) (projected_display projection)
+        (projected_coordinates projection) 7
+  if address /= chart_address then Left "Wrong chart link after layout"
+    else Right (address, verified_link_bindings [destination])
+
+chart_revisions : Either Text Bool
+chart_revisions = do
+  let first_sha = "ed32521580e0a4f4c16d7ca753277515f4e45f7285aea369a66dcbe3a68152b2"
+  let later_sha = "312a6946bd6c6bb30b147f594071572bb449e9dca9a39d0c739061ac0215156c"
+  (address, original) ← chart_link "7" "G7" first_sha
+  (same_address, later) ← chart_link "8" "D7" later_sha
+  first ← retained_source "result-7" "7"
+  second ← retained_source "result-8" "8"
+  history ← read_history (history_text (history_arrive second (history_arrive first empty_history)))
+  previous ← case history_back history of
+    Just value ⇒ Right value
+    Nothing ⇒ Left "Missing first search after restart"
+  (old_chart, old_sha) ← verified_link_target previous original address
+  (new_chart, new_sha) ← verified_link_target history later same_address
+  let stale = case verified_link_target previous later address of
+        Left _ ⇒ True
+        Right _ ⇒ False
+  Right (stale && address ≟ same_address && retained_identity old_chart ≟ "chart-7" &&
+    retained_identity new_chart ≟ "chart-8" && old_sha ≟ first_sha && new_sha ≟ later_sha)
+
 main : IO ()
 main = do
+  check "Back to an earlier result selects G7 even after D7 was verified at the same URL"
+    (chart_revisions ≟ Right True)
   let addresses = map (\name ⇒ "https://example.org/" ++ name)
         ["one","two","three","four","five","six","seven","eight","nine"]
   let page = candidate_page ("https://example.org/one" :: addresses)
