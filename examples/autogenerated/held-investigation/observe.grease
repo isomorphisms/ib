@@ -349,13 +349,13 @@ proc start_read(label, body) {
 # A changed button caption alone does not establish that a retained layout
 # was prepared, displayed and saved. Correlate the new navigation across the
 # three independent events, filtering out any other process and prior reads.
-proc chart_timings(label) {
-  device logcat -d --pid="$(cat "$evidence/chart.pid")" -v raw -s IBReader:I '*:S' |
-    tr -d '\r' | awk '/^(retained layout|reader timing|retained storage) navigation=[0-9]+ /' > "$evidence/$label.timing"
+proc reader_timings(label, process) {
+  device logcat -d --pid="$(cat "$evidence/$process.pid")" -v raw -s IBReader:I '*:S' |
+    tr -d '\r' | awk '/^(retained layout|reader timing|retained storage|frame committed) navigation=[0-9]+ /' > "$evidence/$label.timing"
 }
 proc await_reflow {
   for attempt in @(seq 1 80) {
-    chart_timings reflow
+    reader_timings reflow chart
     if checked_reflow "$evidence/before-reflow.timing" "$evidence/reflow.timing" {
       device shell dumpsys gfxinfo "$app" framestats > "$evidence/frames.txt"
       return 0
@@ -402,7 +402,7 @@ release chart
 checkpoint chart.visible presented 1 "$held"
 document chart.visible chart
 cp "$bodies/changed.html" "$evidence/chart/bodies/malformed.html"
-chart_timings before-reflow
+reader_timings before-reflow chart
 rg -q '^reader timing navigation=[0-9]+ retained=0 ' "$evidence/before-reflow.timing"
 rg -F "resource-id=\"$app:id/reflow_button\"" "$evidence/chart.visible.ui" |
   rg -F 'enabled="true"' |
@@ -413,6 +413,7 @@ await_reflow
 complete chart chart 1 1
 rg -F "resource-id=\"$app:id/reader_status\"" "$evidence/chart.online.ui" | rg -F 'Static HTML'
 rg -F "resource-id=\"$app:id/reflow_button\"" "$evidence/chart.online.ui" | rg -i 'Reflow: Squared'
+reader_timings cold-chart chart.offline
 
 # Use two different origins and bodies. The first response cannot have
 # arrived when Cancel is tapped or when the very next GET is submitted.
@@ -553,6 +554,8 @@ for step in immediate worker restored {
 }
 cp "$baseline/last-source" "$evidence/tail.index"
 await_cursor after-forward tail
+reader_timings archive-and-forward after-protected
+device shell dumpsys gfxinfo "$app" framestats > "$evidence/archive-frames.txt"
 device exec-out cat "$arena/reader-visits" > "$evidence/after-forward.visits"
 cmp "$baseline/reader-visits" "$evidence/after-forward.visits"
 printf 'offline_archive_title_search\tPASS\nretained_chart_generation\tPASS\nforward_without_new_visit\tPASS\n' > "$evidence/archive.tsv"

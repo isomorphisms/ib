@@ -8,7 +8,9 @@ permissions:
 jobs:
   source-to-dex:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # A cold PR also builds the pinned ICK and Idriç compilers before the
+    # repeated DEX controls. Keep the emulator timeouts separate.
+    timeout-minutes: 150
     outputs:
       artifact_id: ${{ steps.candidate_archive.outputs.artifact-id }}
       artifact_digest: ${{ steps.candidate_archive.outputs.artifact-digest }}
