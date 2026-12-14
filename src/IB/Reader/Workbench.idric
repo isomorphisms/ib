@@ -2,6 +2,55 @@ module IB.Reader.Workbench
 
 import Data.Text
 import IB.Reader.Navigation
+import IB.HumanDecisions
+import IB.PensieveHome
+
+-- An acknowledged visit establishes presentation, never a human decision.
+-- IBH1 contains just the source and generation. Only this metadata is
+-- available to display until the Arena owner rechecks the original bytes.
+visit_evidence : IB.Reader.Navigation.RetainedSource → SourceReference
+visit_evidence source =
+  let identity = retained_identity source in
+    IB.HumanDecisions.RetainedSource identity (retained_generation source)
+      (TargetReference source_target identity)
+
+exposure : SourceReference → RetainedActivity
+exposure evidence = ActivityReference
+  ("presented:" ++ evidence.source_identity ++ ":" ++ evidence.revision_identity)
+  evidence observed_exposure
+
+descriptor : SourceReference → SourcePresentation
+descriptor evidence = ReadableSource evidence
+  ("Read source " ++ evidence.source_identity) "" ("Generation " ++ evidence.revision_identity)
+
+-- Project each visit independently. History owns occurrence order and can
+-- contain the same exact source twice. Home ranks and deduplicates sources.
+visit_row : SourceReference → Either Text HomeRow
+visit_row evidence =
+  case project_home default_home_budget [evidence] [] [exposure evidence] [descriptor evidence] of
+    Left _ ⇒ Left "History projection refused."
+    Right home ⇒ case home.rows of
+      [row] ⇒ Right row
+      _ ⇒ Left "Retained source unavailable."
+
+export
+projected_source_label : IB.Reader.Navigation.RetainedSource → Text
+projected_source_label source = case visit_row (visit_evidence source) of
+  Left reason ⇒ reason
+  Right row ⇒ row.title ++ "\n" ++ row.source_label ++ " · " ++ row.explanation
+
+checked_selection : BrowserHistory → Either Text BrowserHistory
+checked_selection selected = do
+  source ← case history_current selected of
+    Nothing ⇒ Left "That retained occurrence has no source."
+    Just source ⇒ Right source
+  let evidence = visit_evidence source
+  row ← visit_row evidence
+  case prepare_source_open default_home_budget [evidence] [] [exposure evidence]
+         [descriptor evidence] row.candidate of
+    Left _ ⇒ Left "Pensieve could not reopen that source."
+    Right reopened ⇒ if same_evidence reopened evidence then Right selected
+      else Left "The retained source changed."
 
 -- A projected occurrence has authority only while its exact browser-owned
 -- metadata revision is current. Labels and Android view identities carry no
@@ -14,4 +63,4 @@ select_projected_source expected current position = do
   if position < 0 || position >= 128 then Left "Invalid retained occurrence position" else Right ()
   case history_select (cast position) history of
     Nothing ⇒ Left "That retained occurrence is unavailable."
-    Just selected ⇒ Right selected
+    Just selected ⇒ checked_selection selected

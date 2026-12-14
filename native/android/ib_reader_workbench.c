@@ -1,5 +1,7 @@
 #include "material.h"
 
+int ib_reader_activity_current(JNIEnv *e, jobject activity);
+
 enum { WB_BUTTON = 0x7f03000f, WB_SCROLL = 0x7f030010,
        WB_ENTRIES = 0x7f030011, READER_SCROLL = 0x7f03000e,
        WB_FIRST_SOURCE = 0x00f10000, WB_LIMIT = 128 };
@@ -88,9 +90,19 @@ Java_org_isomorphisms_ib_ReaderBridge_workbenchItem(JNIEnv *e, jclass ignored,
 }
 
 JNIEXPORT jstring JNICALL
-Java_org_isomorphisms_ib_ReaderBridge_workbenchRevision(JNIEnv *e, jclass ignored, jobject activity) {
+Java_org_isomorphisms_ib_ReaderBridge_workbenchRevision(JNIEnv *e, jclass ignored, jobject activity,
+        jobject clicked) {
     (void)ignored;
+    /* A delayed click must never inherit another projection's revision just
+     * because that projection reused the numeric row position. */
+    if (!clicked || !ib_reader_activity_current(e, activity))
+        return (*e)->NewStringUTF(e, "");
     jobject entries ← workbench_view(e, activity, WB_ENTRIES);
+    jobject parent ← (*e)->CallObjectMethod(e, clicked,
+        m3_method(e, clicked, "getParent", "()Landroid/view/ViewParent;"));
+    if (!entries || !(*e)->IsSameObject(e, parent, entries) ||
+        !(*e)->CallBooleanMethod(e, clicked, m3_method(e, clicked, "isShown", "()Z")))
+        return (*e)->NewStringUTF(e, "");
     return (jstring)(*e)->CallObjectMethod(e, entries, m3_method(e, entries, "getTag", "()Ljava/lang/Object;"));
 }
 

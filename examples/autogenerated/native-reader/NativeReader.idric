@@ -37,8 +37,8 @@ apply_native_theme : ActivityReference → PrimIO ()
 begin_workbench_projection : ActivityReference → Text → PrimIO ()
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchItem:(Landroid/app/Activity;ILjava/lang/String;)V"
 present_workbench_source : ActivityReference → Int32 → Text → PrimIO ()
-%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchRevision:(Landroid/app/Activity;)Ljava/lang/String;"
-workbench_projection_revision : ActivityReference → PrimIO Text
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchRevision:(Landroid/app/Activity;Landroid/view/View;)Ljava/lang/String;"
+workbench_projection_revision : ActivityReference → ViewReference → PrimIO Text
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchVisible:(Landroid/app/Activity;I)V"
 show_workbench_projection : ActivityReference → Int32 → PrimIO ()
 
@@ -724,8 +724,7 @@ receive_reader_new_intent activity delivered = do
 present_workbench_sources : ActivityReference → Int32 → List RetainedSource → IO ()
 present_workbench_sources _ _ [] = pure ()
 present_workbench_sources activity position (source :: rest) = do
-  primIO (present_workbench_source activity position
-    ("Read source " ++ retained_identity source ++ "\nGeneration " ++ retained_generation source))
+  primIO (present_workbench_source activity position (projected_source_label source))
   present_workbench_sources activity (position + 1) rest
 
 open_workbench : ActivityReference → IO ()
@@ -738,26 +737,28 @@ open_workbench activity = do
       present_workbench_sources activity 0 (history_sources history)
       primIO (show_workbench_projection activity 1)
 
-open_workbench_source : ActivityReference → Int32 → IO ()
-open_workbench_source activity position = do
-  expected ← primIO (workbench_projection_revision activity)
-  current ← primIO retained_history_text
-  case select_projected_source expected current position of
-    Left reason ⇒ reader_acquisition_failed activity reason
-    Right selected ⇒ case history_current selected of
-          Nothing ⇒ reader_acquisition_failed activity "That retained occurrence has no source."
-          Just source ⇒ do
-            accepted ← primIO (open_history_source (retained_identity source)
-              (cast (retained_generation source)) (history_text selected))
-            if accepted ≟ 0 then primIO (show_workbench_projection activity 0)
-              else reader_acquisition_failed activity "Retained source is busy or unavailable."
+open_workbench_source : ActivityReference → ViewReference → Int32 → IO ()
+open_workbench_source activity clicked position = do
+  expected ← primIO (workbench_projection_revision activity clicked)
+  -- A detached button has no authority to present even a failure message.
+  if expected ≟ "" then pure () else do
+    current ← primIO retained_history_text
+    case select_projected_source expected current position of
+      Left reason ⇒ reader_acquisition_failed activity reason
+      Right selected ⇒ case history_current selected of
+        Nothing ⇒ reader_acquisition_failed activity "That retained occurrence has no source."
+        Just source ⇒ do
+          accepted ← primIO (open_history_source (retained_identity source)
+            (cast (retained_generation source)) (history_text selected))
+          if accepted ≟ 0 then primIO (show_workbench_projection activity 0)
+            else reader_acquisition_failed activity "Retained source is busy or unavailable."
 
 %export "dex:receive_reader_action"
 receive_reader_action : ActivityReference → ViewReference → IO ()
 receive_reader_action activity clicked = do
   identity ← primIO (clicked_view_identity clicked)
   if identity >= 15794176 && identity < 15794304
-    then open_workbench_source activity (identity - 15794176)
+    then open_workbench_source activity clicked (identity - 15794176)
     else if identity ≟ 2130903055
       then do
         label ← read_view_text activity 2130903055

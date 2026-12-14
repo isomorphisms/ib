@@ -1,0 +1,41 @@
+module HistoryRows
+
+import Data.Text
+import Data.List
+import IB.Reader.Navigation
+import IB.Reader.Workbench
+import System
+
+require : Text → Bool → IO ()
+require label True = pure ()
+require label False = do
+  putStrLn ("FAIL " ++ label)
+  exitFailure
+
+ordered_labels : Text → List Text
+ordered_labels wire = case read_history wire of
+  Left _ ⇒ []
+  Right history ⇒ map projected_source_label (history_sources history)
+
+selected : Text → Text → Int32 → Text
+selected expected current position = case select_projected_source expected current position of
+  Left _ ⇒ "refused"
+  Right history ⇒ history_text history
+
+main : IO ()
+main = do
+  let entries = "same\t4\nsame\t5\nsame\t4\n"
+  let wire = "IBH1\n1\n" ++ entries
+  let changed = "IBH1\n1\nsame\t7\nsame\t5\nsame\t4\n"
+  let first = "Read source same\nGeneration 4 · This was visible"
+  let second = "Read source same\nGeneration 5 · This was visible"
+  require "project acknowledged visits in order" (ordered_labels wire ≟ [first, second, first])
+  require "same identity and revision can recur" (selected wire wire 2 ≟ ("IBH1\n2\n" ++ entries))
+  require "stale row must refuse" (selected wire changed 0 ≟ "refused")
+  require "cursor-only revision change must refuse" (selected wire ("IBH1\n0\n" ++ entries) 2 ≟ "refused")
+  require "no available source" (selected "IBH1\n0\n" "IBH1\n0\n" 0 ≟ "refused")
+  let many = concat (replicate 128 "repeat\t2147483647\n")
+  let full = "IBH1\n0\n" ++ many
+  require "History retains its whole bound" (length (ordered_labels full) ≟ 128 &&
+    selected full full 127 ≟ ("IBH1\n127\n" ++ many))
+  putStrLn "PASS Pensieve history exposures, repeated visits, revision binding and 128 occurrences"

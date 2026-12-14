@@ -145,7 +145,7 @@ reader_bridge_plan = do
     , native "style" [object "Landroid/app/Activity;"] VoidValue
     , native "workbenchBegin" [object "Landroid/app/Activity;", ExistingValue TextValue] VoidValue
     , native "workbenchItem" [object "Landroid/app/Activity;", ExistingValue IntegerValue, ExistingValue TextValue] VoidValue
-    , native "workbenchRevision" [object "Landroid/app/Activity;"] (ExistingValue TextValue)
+    , native "workbenchRevision" [object "Landroid/app/Activity;", object "Landroid/view/View;"] (ExistingValue TextValue)
     , native "workbenchVisible" [object "Landroid/app/Activity;", ExistingValue IntegerValue] VoidValue
     , native "resume" [object "Landroid/app/Activity;"] (ExistingValue IntegerValue)
     , native "detach" [object "Landroid/app/Activity;"] VoidValue
