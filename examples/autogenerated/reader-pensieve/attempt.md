@@ -31,5 +31,6 @@ and its executable passed repeated-source, revision, empty and 128-entry
 checks. The ai-ci WorkbenchAcceptance host test passed and the revision
 guard bypass failed at the stale projection assertion. Both observers
 emitted direct DEX. The reader workbench object compiled with the pinned
-ICK and NDK for arm64-v8a, armeabi-v7a and x86_64. Linking requires the
-reader's current-Activity guard. ART and physical C67 were not run here.
+ICK and NDK for arm64-v8a, armeabi-v7a and x86_64. All three libraries
+linked with the reader's current-Activity guard and were packaged into
+the signed reader. ART and physical C67 were not run here.

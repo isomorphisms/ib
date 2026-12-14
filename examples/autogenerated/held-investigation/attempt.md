@@ -40,6 +40,15 @@ interruption. The second GET in the worker-death case is the sole permitted
 restart. Each successful case closes the origin, stops Shizuku, restarts the
 reader and compares retained bytes and history before continuing.
 
+The same installation then opens a protected loopback page. A synthetic
+server applies a change and drops its response. The observer checks the
+journal and effect count after killing the attributed WebView renderer,
+reopening offline and explicitly resuming the origin. The count must stay
+at one and the original Arena and investigation must remain unchanged.
+The test uses an HTTP exception for 127.0.0.1 only. It cannot qualify
+methods that WebView never presents for interception or side effects
+disguised as reads.
+
 The local SDK provides build tools but no adb or emulator. Android and C67
 execution remain unverified. The Android observer must fail if emulator-only
 privileged readback or the shell UID boundary is unavailable.
