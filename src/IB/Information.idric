@@ -136,7 +136,7 @@ entity_character name =
     '#' :: digits ⇒ map (chr . cast) (entity_number 10 0 digits)
     _ ⇒ named_character name
 
-scan_entity : Nat → List Char → List Char → Maybe (Text, List Char)
+scan_entity : Number → List Char → List Char → Maybe (Text, List Char)
 scan_entity Z collected remaining = Nothing
 scan_entity (S fuel) collected [] = Nothing
 scan_entity (S fuel) collected (';' :: rest) = Just (pack (reverse collected), rest)
@@ -146,7 +146,7 @@ scan_entity (S fuel) collected (value :: rest) =
 -- Each recursive call consumes one fuel unit even if an entity scan
 -- discards several input characters. This is total regardless of the scanner
 -- implementation, and source-length fuel suffices for every input code point.
-decode_entity_chars_fuel : Nat → List Char → List Char
+decode_entity_chars_fuel : Number → List Char → List Char
 decode_entity_chars_fuel Z remaining = remaining
 decode_entity_chars_fuel (S fuel) [] = []
 decode_entity_chars_fuel (S fuel) ('&' :: rest) =
@@ -169,7 +169,7 @@ decode_html_entities value = pack (decode_entity_chars (unpack value))
 public export
 clean_text : Text → Text
 clean_text text =
-  let collapsed = collapse_space_chars False (decode_entity_chars (unpack text)) in
+  let collapsed = collapse_space_chars False (unpack text) in
   let left_trimmed = drop_space_chars collapsed in
   pack (reverse (drop_space_chars (reverse left_trimmed)))
 
@@ -391,8 +391,10 @@ capture_target (CaptureLink _ _ _) = "a"
 capture_target (CaptureForm _) = "form"
 capture_target (CaptureCell name) = name
 
+-- Decode each HTML text token once, before joining across inline tags.
+-- Anchor positions and finished items then use the same decoded characters.
 append_capture_text : Text → List Char → List Char
-append_capture_text text chars = reverse (unpack text) ++ chars
+append_capture_text text chars = reverse (decode_entity_chars (unpack text)) ++ chars
 
 finish_capture : Capture → Text → Text → List InformationItem → Maybe (List Text) →
   (Text, List InformationItem, Maybe (List Text))
@@ -422,7 +424,7 @@ finish_open_row (Just cells) items = TableRow (reverse cells) :: items
 add_standalone_text : Text → Maybe (List Text) → List InformationItem → List InformationItem
 add_standalone_text text (Just _) items = items
 add_standalone_text text Nothing items =
-  let cleaned = clean_text text in
+  let cleaned = clean_text (decode_html_entities text) in
   if cleaned ≟ "" then items else TextBlock cleaned :: items
 
 capture_parent : Capture → Capture
