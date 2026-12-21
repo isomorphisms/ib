@@ -64,9 +64,9 @@ emergency_source_breaks width advance text = do
 export
 reflow_emergency_advances : ReflowRequirements → (Char → Number) → Text → Either Text (List SourceLine)
 reflow_emergency_advances request@(Requirements width _) advance text = do
-  normal ← reflow_source_advances request advance text
-  if all (\line ⇒ run_advance advance (unpack line.visible_text) <= width) normal
-    then Right normal
-    else do
+  normal ← fitting_source_advances request advance text
+  case normal of
+    Just lines ⇒ Right lines
+    Nothing ⇒ do
       cuts ← emergency_source_breaks width advance text
       reflow_at_breaks_advances request advance text cuts

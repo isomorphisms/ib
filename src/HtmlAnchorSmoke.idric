@@ -76,7 +76,11 @@ passage_cases = do
   -- The source has a hidden discretionary hyphen and a two-unit emoji.
   -- Source codepoint 14 begins "notes" on either projection.
   let tap : Int32 = 16
+  let revisit = restored_passage (projected_source opened) (projected_display opened)
   Right (hit 0 ≟ "" && hit 7 ≟ "" && hit (-1) ≟ "" &&
+    revisit (projected_coordinates opened) 14 99 ≟ Just 14 &&
+    revisit (projected_coordinates opened) (-1) 99 ≟ Just 99 &&
+    revisit "IBP1\ntampered\n" 14 99 ≟ Nothing &&
     hit tap ≟ ("14\t2\t" ++ address) && passage_display_offset origin 14 (-1) ≟ tap &&
     passage_display_offset opened 14 (-1) ≟ 14 &&
     passage_display_offset opened 1 99 ≟ 99 &&

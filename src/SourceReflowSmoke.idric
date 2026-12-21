@@ -5,6 +5,7 @@ import IB.Reflow
 import IB.Reflow.Source
 import IB.Reflow.SourceBreaks
 import IB.Reflow.Arithmetic
+import IB.Reflow.Emergency
 import System
 
 codepoint_width : Text → Number
@@ -153,6 +154,20 @@ unequal_advance character = if ord character > 127 then 3 else 1
 zero_advance : Char → Number
 zero_advance _ = 0
 
+-- The exhaustive callback measures the rendered line. Use that independent
+-- spelling to test the additive provider's decision to request a retry.
+same_fit : ReflowRequirements → (Char → Number) → Text →
+  Either Text (List SourceLine) → Bool
+same_fit request advance source exhaustive =
+  case (exhaustive, fitting_source_advances request advance source) of
+    (Left reason, Left observed) ⇒ reason ≟ observed
+    (Right lines, Right decision) ⇒
+      let fits = all (\line ⇒ sum (map advance (unpack line.visible_text)) <= request.available_width) lines in
+      case decision of
+        Nothing ⇒ not fits
+        Just selected ⇒ fits && same_lines lines selected
+    _ ⇒ False
+
 compare_widths : Number → reflow_adverb → (Char → Number) → Text → Bool
 compare_widths Z mode advance source = True
 compare_widths (S width) mode advance source =
@@ -160,6 +175,7 @@ compare_widths (S width) mode advance source =
   let exhaustive = reflow_source request
         (\text ⇒ sum (map advance (unpack text))) source in
   same_projection exhaustive (reflow_source_advances request advance source) &&
+  same_fit request advance source exhaustive &&
   compare_widths width mode advance source
 
 compare_modes : List reflow_adverb → (Char → Number) → Text → Bool
@@ -180,6 +196,9 @@ advance_contract_cases : Bool
 advance_contract_cases =
   compare_sources ["", "red blue green", "ab­cd ef", "a\r\n\nb",
     "漢字漢字", "👩‍💻 x é", "a b c", " a  b  ", "ab​cd"] &&
+  matches ["ABC", "DEF", "G"] (reflow_emergency_advances (Requirements 3 promptly) one_advance "ABCDEFG") &&
+  matches ["a", "b"] (reflow_emergency_advances (Requirements 1 evenly) unequal_advance "a   \r\nb") &&
+  refused (reflow_emergency_advances (Requirements 0 promptly) one_advance "abc") &&
   refused (reflow_source_advances (Requirements 0 promptly) one_advance "abc") &&
   refused (reflow_source_advances (Requirements 4 streamingly) one_advance "abc") &&
   refused (reflow_source_advances (Requirements 4 typographically) one_advance "abc")

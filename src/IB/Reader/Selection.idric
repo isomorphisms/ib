@@ -359,3 +359,11 @@ passage_display_offset (Projected source _ rows _) original fallback =
     else case passage_row source (cast original) rows of
       Nothing ⇒ fallback
       Just point ⇒ cast point
+
+-- On Back the last link departure can be newer than the prepared page.
+-- Reuse the checked selection mapping without parsing HTML or reflowing.
+export
+restored_passage : Text → Text → Text → Int32 → Int32 → Maybe Int32
+restored_passage source displayed coordinates original fallback = do
+  rows ← read_projection source displayed coordinates
+  Just (passage_display_offset (Projected source displayed rows []) original fallback)
