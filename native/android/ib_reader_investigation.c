@@ -9,6 +9,19 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* A launch or resize may already be preparing the old page when the user
+ * presses Read. Never preempt a pending acquisition or history selection.
+ * The caller publishes this generation only after its checkpoint succeeds. */
+uint32_t ib_reader_next_navigation(uint32_t selected, int active, int fresh_read) {
+    if (selected >= INT32_MAX) return 0;
+    if (active != IB_READER_IDLE && !(fresh_read && active == IB_READER_RESTORE)) return 0;
+    return selected + 1U;
+}
+
+int ib_reader_worker_layout(int result, int is_dom, int needs_browser, int browser_started) {
+    return result == 0 && !is_dom && !needs_browser && !browser_started;
+}
+
 int ib_reader_may_present(uint64_t original_epoch, uint64_t attached_epoch,
                           uint32_t original_navigation, uint32_t selected_navigation) {
     return original_epoch && original_epoch == attached_epoch &&

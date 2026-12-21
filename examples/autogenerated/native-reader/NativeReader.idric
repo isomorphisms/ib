@@ -364,10 +364,12 @@ reader_link_at = selection_link_at
 reader_link_departure : Text → Text → Text → Int32 → Text
 reader_link_departure = link_departure
 
-layout_fits : MetricsReference → Int32 → PrepaintLayout → Bool
-layout_fits metric width layout =
-  all (\block => all (\line => metric_measure metric line.visible_text <= width) block.text_lines)
-    layout.block_plans
+native_advance : MetricsReference → Char → Number
+native_advance metric character = cast (metric_measure metric (pack [character]))
+
+fit_native_layout : MetricsReference → HtmlPrepaintLayout → Either Text HtmlPrepaintLayout
+fit_native_layout metric =
+  fit_measured_layout (native_advance metric) (\line ⇒ cast (metric_measure metric line))
 
 existing_history : Text → Either Text BrowserHistory
 existing_history "" = Right empty_history -- Explicit pre-journal index migration.
@@ -639,17 +641,23 @@ stage_document document history projection target source_id bindings = do
   stage_styles plan 0 (projected_regions projection)
   pure plan
 
-refused_plan : Text → IO SavedStateReference
-refused_plan reason = do
+refused_plan : Text → Bool → IO SavedStateReference
+refused_plan reason terminal = do
   plan ← primIO new_projection_plan
   primIO (stage_text plan "error" reason)
+  primIO (stage_integer plan "refuse" (if terminal then 1 else 0))
   pure plan
 
 %export "dex:reader_present_layout"
 reader_present_layout : ActivityReference → SavedStateReference → Text → Int32 → IO ()
 reader_present_layout activity plan source_id generation = do
   reason ← primIO (staged_text plan "error")
-  if reason /= "" then reader_acquisition_failed activity reason
+  -- Commit a terminal refusal only after the main thread has rechecked
+  -- the owner and the exact metrics used to prepare this plan.
+  if reason /= "" then do
+      terminal ← primIO (staged_integer plan "refuse")
+      if terminal ≟ 1 then primIO (refuse_acquired_source source_id generation) else pure ()
+      reader_acquisition_failed activity reason
     else do
       displayed ← primIO (staged_text plan "text")
       source ← primIO (staged_text plan "source")
@@ -664,8 +672,13 @@ reader_present_layout activity plan source_id generation = do
           title ← primIO (staged_text plan "title")
           primIO (set_document_title activity title)
           write_view_text activity reader_title title
-          input ← primIO (staged_text plan "input")
-          write_view_text activity reader_input input
+          -- A slow restore can finish after the user has started editing
+          -- the next address. The open Sources panel owns that draft.
+          panel ← primIO (find_reader_view activity sources_panel)
+          visibility ← primIO (reader_view_visibility panel)
+          if visibility ≟ 0 then pure () else do
+            input ← primIO (staged_text plan "input")
+            write_view_text activity reader_input input
           target ← primIO (staged_integer plan "target")
           positioned ← primIO (scroll_fragment_target activity target)
           history ← primIO (staged_text plan "history")
@@ -693,7 +706,10 @@ reader_layout_mode activity = do
 
 %export "dex:reader_prepare_layout"
 reader_prepare_layout : MetricsReference → Int32 → Text → Text → Text → Text → Int32 → IO SavedStateReference
-reader_prepare_layout metric reflow_mode observations html source_id current_history kind = do
+reader_prepare_layout metric reflow_mode observations html source_id planned_history kind = do
+  -- Fresh arrivals append to the checked current cursor. Retained reads
+  -- already carry their selected history, including Back and Forward.
+  current_history ← if kind ≟ 0 then primIO retained_history_text else pure planned_history
   let width = metric_width metric
   let manner = if reflow_mode ≟ 1 then evenly else promptly
   let prepared : Either Text (HtmlPrepaintLayout, BrowserHistory, SelectionProjection, Int32) =
@@ -705,21 +721,19 @@ reader_prepare_layout metric reflow_mode observations html source_id current_his
             Nothing ⇒ Right ()
           source ← retained_source source_id evidence.source_generation
           history ← presented_history source kind current_history
-          document ← prepare_committed_document_advances evidence html (Requirements (cast width) manner)
+          initial ← prepare_committed_document_advances evidence html (Requirements (cast width) manner)
             "android-Paint-codepoint-advances-pixels-times-64-v1"
-            (\character ⇒ cast (metric_measure metric (pack [character])))
-          if not (layout_fits metric width document.revision_layout)
-            then Left "An unbreakable source run exceeds the native viewport"
-            else do
-              projection ← selection_projection document.revision_layout
-              fragment ← requested_html_fragment evidence.requested_url
-              target ← case fragment of
-                Nothing ⇒ Right 0
-                Just "" ⇒ Right 0
-                Just label ⇒ html_fragment_display_offset document label
-              Right (document, history, projection, target)
+            (native_advance metric)
+          document ← fit_native_layout metric initial
+          projection ← selection_projection document.revision_layout
+          fragment ← requested_html_fragment evidence.requested_url
+          target ← case fragment of
+            Nothing ⇒ Right 0
+            Just "" ⇒ Right 0
+            Just label ⇒ html_fragment_display_offset document label
+          Right (document, history, projection, target)
   case prepared of
-    Left reason ⇒ refused_plan (document_refusal_message observations reason)
+    Left reason ⇒ refused_plan (document_refusal_message observations reason) (kind ≟ 0 && width > 0)
     Right (document, history, projection, target) ⇒
       stage_document document history projection target source_id ""
 
@@ -728,11 +742,7 @@ reader_acquisition_ready : ActivityReference → Text → Text → Text → Int3
 reader_acquisition_ready activity observations html source_id generation planned_history kind = do
   metric ← primIO (snapshot_reader_metrics activity)
   reflow_mode ← reader_layout_mode activity
-  current_history ← if kind ≟ 0 then primIO retained_history_text else pure planned_history
-  plan ← reader_prepare_layout metric reflow_mode observations html source_id current_history kind
-  reason ← primIO (staged_text plan "error")
-  if reason /= "" && kind ≟ 0 && metric_width metric > 0
-    then primIO (refuse_acquired_source source_id generation) else pure ()
+  plan ← reader_prepare_layout metric reflow_mode observations html source_id planned_history kind
   reader_present_layout activity plan source_id generation
 
 %export "dex:reader_dom_acquisition_ready"
@@ -760,11 +770,10 @@ reader_dom_acquisition_ready activity observations dom source_id generation plan
             verified ← destinations
             retained ← retained_source source_id source.evidence.source_generation
             history ← presented_history retained kind current_history
-            document ← prepare_committed_dom_advances source verified (Requirements (cast width) manner)
+            initial ← prepare_committed_dom_advances source verified (Requirements (cast width) manner)
               "android-Paint-codepoint-advances-pixels-times-64-v1"
-              (\character ⇒ cast (metric_measure metric (pack [character])))
-            if not (layout_fits metric width document.revision_layout)
-              then Left "An unbreakable source run exceeds the native viewport" else Right ()
+              (native_advance metric)
+            document ← fit_native_layout metric initial
             projection ← selection_projection document.revision_layout
             Right (document, history, projection, verified_link_bindings verified)
       case prepared of

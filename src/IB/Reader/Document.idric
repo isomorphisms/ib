@@ -34,7 +34,7 @@ decode_committed_html_source evidence html =
   do
     admitted ← if evidence.charset ≟ "utf-8" || evidence.charset ≟ "UTF-8"
       then convert_admitted_html evidence html
-      else if not (windows_1252_label evidence.charset) then Left "unsupported-charset"
+      else if evidence.charset /= "UNOBSERVED" && not (windows_1252_label evidence.charset) then Left "unsupported-charset"
       else do
         octets ← source_octet_carrier html
         convert_committed_html_octets evidence octets

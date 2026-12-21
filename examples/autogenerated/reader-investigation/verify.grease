@@ -48,6 +48,22 @@ rg -xF 'PASS host investigation driver, Idric worker policy, canonical Arena v2,
 test "$(find "$evidence/arena/receipts" -name '*.tsv' | wc -l)" -eq 7
 # Timeouts, compilation errors and unrelated assertions cannot satisfy a control.
 ulimit -c 0
+proc build_restore(name, investigation) {
+  "$compiler" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -pthread \
+    -I "$native" "$native/ib_reader_pfd.c" "$native/ib_reader_index.c" "$investigation" \
+    "$repository/tests/test_reader_restore.c" -o "$evidence/$name"
+}
+build_restore restore "$driver"
+"$evidence/restore" "$evidence/restore-arena" > "$evidence/restore.txt"
+rg -xF 'PASS explicit Read during restore, late PFD and presentation refused, waiting read protected' "$evidence/restore.txt"
+# Restore the old busy check. It must reject the explicit request, not fail
+# later on an unrelated checkpoint, descriptor or permission assertion.
+sed 's/active == IB_READER_RESTORE/active == IB_READER_IDLE/' "$driver" > "$evidence/busy-restore.c"
+build_restore busy-restore "$evidence/busy-restore.c"
+try { "$evidence/busy-restore" "$evidence/busy-restore-arena" > "$evidence/busy-restore.log" 2>&1 }
+if (_error.code !== 134) { echo 'FAIL busy restore missed expected abort' >&2; exit 1 }
+rg -F 'Assertion' "$evidence/busy-restore.log" | rg -F 'restoring == 1 && requested == 2'
+printf 'busy-restore\tREJECTED\n' >> "$evidence/controls.tsv"
 proc reject(name, transport, investigation, assertion) {
   build "$name" "$transport" "$investigation"
   try {

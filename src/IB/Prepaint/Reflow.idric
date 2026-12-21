@@ -81,6 +81,12 @@ reflow_html_prepaint request metric measure result = do
   layout ← reflow_prepaint request metric measure result.revision
   Right (PreparedHtml result layout)
 
+plan_advances : ReflowRequirements → (Char → Number) → Text → Either Text (List SourceLine)
+plan_advances request advance text =
+  if is_address_text text
+    then reflow_address_advances request advance text
+    else reflow_emergency_advances request advance text
+
 -- The provider measures individual code-point advances. Its identity describes
 -- that additive model explicitly, rather than promising whole-string shaping.
 public export
@@ -93,10 +99,45 @@ reflow_prepaint_advances request@(Requirements width manner) metric advance revi
     typographically ⇒ Left "Source-bound typographic reflow is unavailable"
     _ ⇒ if width ≟ 0 then Left "Reflow width must be positive"
       else do
-        prepared ← prepare_blocks (\text ⇒ if is_address_text text
-          then reflow_address_advances request advance text
-          else reflow_emergency_advances request advance text) 0 revision.blocks
+        prepared ← prepare_blocks (plan_advances request advance) 0 revision.blocks
         Right (PreparedRevision revision request metric prepared)
+
+-- Shaping a whole line can add width even when the advance plan fits.
+-- For each overflowing line, budget for the observed difference. A retry
+-- always excludes that line, even if its advance sum was below the limit.
+line_budget : (Char → Number) → (Text → Number) → Number → Number → SourceLine → Number
+line_budget advance measure viewport budget line =
+  let actual = measure line.visible_text in
+  if actual <= viewport then budget else
+    let additive = foldl (\total_width, c ⇒ total_width + advance c) 0 (unpack line.visible_text)
+        allowance = viewport `minus` (actual `minus` additive) in
+    if additive > viewport then 0 else min budget (min allowance (additive `minus` 1))
+
+fit_block : (Char → Number) → (Text → Number) → ReflowRequirements →
+  Number → Number → BlockReflow → Either Text BlockReflow
+fit_block advance measure request budget 0 block =
+  if all (\line ⇒ measure line.visible_text <= request.available_width) block.text_lines
+    then Right block else Left "An unbreakable source run exceeds the native viewport"
+fit_block advance measure request budget (S remaining) block =
+  let reduced = foldl (line_budget advance measure request.available_width) budget block.text_lines in
+  if reduced ≟ budget then Right block
+  else case block.decoded_text of
+    Just text ⇒ do
+      if reduced ≟ 0 then Left "An unbreakable source run exceeds the native viewport" else Right ()
+      rows ← plan_advances (Requirements reduced request.how) advance text
+      fit_block advance measure request reduced remaining ({ text_lines := rows } block)
+    Nothing ⇒ Left "An unbreakable source run exceeds the native viewport"
+
+-- Retry only the affected blocks, always from their original decoded text.
+-- Keep the viewport, block identity and source revision intact for selection.
+export
+fit_measured_layout : (Char → Number) → (Text → Number) →
+  HtmlPrepaintLayout → Either Text HtmlPrepaintLayout
+fit_measured_layout advance measure page = do
+  let layout = page.revision_layout
+  let request = layout.requirements
+  checked ← traverse (fit_block advance measure request request.available_width 3) layout.block_plans
+  Right (PreparedHtml page.source_result ({ block_plans := checked } layout))
 
 public export
 reflow_html_prepaint_advances : ReflowRequirements → Text → (Char → Number) →

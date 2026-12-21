@@ -74,6 +74,25 @@ anchor_after_entities =
       has_exact_item_text "A&lt; 🌍 here" view
     _ ⇒ False
 
+explicit_breaks : Bool
+explicit_breaks =
+  let view = extract_html "" ""
+        ("<body>Loose<br><i>text</i><h2>First<BR>Second</h2>" ++
+         "<p>  A\r\n  B  <bR/>   <b>C</b> <BR />\r\n<br>D<br></p>" ++
+         "<li>&frac12; + &frac12;<br>= 1</li>" ++
+         "<p><a href='/more'>One<br>two</a></p>" ++
+         "<pre>  A  <br>  B\r\n C</pre>" ++
+         "<table><tr><td>Row<br>one</td><td>2</td></tr></table>" ++
+         "<p>Visible<script>omit<br>this</script> text.</p></body>") in
+  has_exact_item_text "Loose\ntext" view &&
+  has_exact_item_text "First\nSecond" view &&
+  has_exact_item_text "A B\nC\n\nD\n" view &&
+  has_exact_item_text "½ + ½\n= 1" view &&
+  has_link "One\ntwo" "/more" view &&
+  has_exact_item_text "  A  \n  B\r\n C" view &&
+  has_table_row ["Row\none", "2"] view &&
+  has_exact_item_text "Visible text." view
+
 main : IO ()
 main = do
   let early = extract_html "https://console.test/deployments" "https://console.test/deployments" heavy_prefix
@@ -119,6 +138,7 @@ main = do
   putStrLn ("html-entities-decode-once=" ++ show html_entities_decode_once)
   putStrLn ("plain-entities-stay-literal=" ++ show plain_entities_stay_literal)
   putStrLn ("anchor-after-entities=" ++ show anchor_after_entities)
+  putStrLn ("explicit-html-breaks=" ++ show explicit_breaks)
 
   let article_retains_content =
         has_exact_item_text "The first paragraph is the useful first paint." article &&
@@ -134,6 +154,6 @@ main = do
         not (cheap_http_url "/relative") &&
         not (cheap_http_url "https://example.test/a b")
   if article_retains_content && plain_links_are_candidates &&
-      html_entities_decode_once && plain_entities_stay_literal && anchor_after_entities
+      html_entities_decode_once && plain_entities_stay_literal && anchor_after_entities && explicit_breaks
     then pure ()
     else exitFailure

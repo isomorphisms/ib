@@ -60,7 +60,7 @@ typedef struct {
     int verified_visit;
     char verified_sha256[65];
     ib_reader_checkpoint work;
-    int outcome, recovering;
+    int outcome, recovering, replaced_restore;
     char id[IB_READER_REQUEST_ID_CAP + 1U], url[2049];
     ib_reader_index index;
     ib_reader_source source;
@@ -445,7 +445,7 @@ static int layout_matches(JNIEnv *e, reader_job *job, jobject activity, jobject 
 
 static int start_job(JNIEnv *e, reader_job *job) {
     jobject runnable = task(e, job, application.acquire_task);
-    if (!runnable || (job->retained && !snapshot_layout(e, job, runnable))) return -1;
+    if (!runnable || (!job->browser_checking && !snapshot_layout(e, job, runnable))) return -1;
     jclass type = (*e)->FindClass(e, "java/lang/Thread");
     jmethodID constructor = type ? (*e)->GetMethodID(e, type, "<init>", "(Ljava/lang/Runnable;)V") : NULL;
     jobject thread = runnable && constructor ? (*e)->NewObject(e, type, constructor, runnable) : NULL;
@@ -646,12 +646,15 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
             strlen(job->verified_sha256) == 64U && ascii(e, url_text, job->url, sizeof(job->url));
     }
     pthread_mutex_lock(&application.mutex);
-    ok = ok && application.ready && application.activity && !application.active &&
-        application.navigation < INT32_MAX && application.activity_epoch < UINT64_MAX;
+    reader_job *previous = application.active;
+    int fresh_read = !retained && !saved;
+    job->navigation = ib_reader_next_navigation(application.navigation,
+        previous ? previous->retained : IB_READER_IDLE, fresh_read);
+    ok = ok && application.ready && application.activity && job->navigation &&
+        application.activity_epoch < UINT64_MAX;
     if (ok) {
-        job->navigation = ++application.navigation;
         job->epoch = application.activity_epoch;
-        if (!retained && !saved) {
+        if (fresh_read) {
             job->work.generation = job->source_generation = job->navigation;
             strcpy(job->work.result, job->id);
             strcpy(job->work.url, job->url);
@@ -664,6 +667,16 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
     }
     int queued = !retained && application.transfers != 0;
     if (ok) {
+        /* Keep the old selection alive on any refusal above. A successful
+         * claim fences both the old PFD and an already posted UI callback.
+         * Its worker and Binder anchors retain their own references. */
+        if (previous) {
+            previous->cancelled = 1;
+            ib_reader_source_want(&previous->source, 0);
+            job->replaced_restore = 1;
+            application.restore_after_retirement = 0;
+        }
+        application.navigation = job->navigation;
         application.active = job;
         if (!saved && application.presented.block &&
             application.presented_epoch == application.activity_epoch) {
@@ -675,6 +688,7 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
         ib_reader_source_want(&job->source, job->navigation);
     }
     pthread_mutex_unlock(&application.mutex);
+    if (ok && previous) job_release(previous);
     if (ok && start_job(e, job) == 0) {
         if (!retained) work_status(e, queued ? 6 : saved ? 4 : 0);
         return 0;
@@ -1254,14 +1268,14 @@ static void post_job_completion(JNIEnv *e, reader_job *job) {
 
 /* The SDK task holds the immutable projected strings until the checked main
  * Looper handoff. Neither the doc nor its layout is re-parsed there. */
-static void prepare_retained_layout(JNIEnv *e, reader_job *job, jobject self) {
+static void prepare_http_layout(JNIEnv *e, reader_job *job, jobject self, jstring evidence, jstring body) {
     int64_t started = reader_micros();
     ++job->layout_passes;
     jfieldID field = layout_metrics(e, application.acquire_task);
     jobject metrics = field ? (*e)->GetObjectField(e, self, field) : NULL;
-    jstring evidence = metrics ? http_source_fields(e, &job->ticket, &job->observations, &job->source) : NULL;
-    jstring body = evidence ? http_source_body(e, &job->observations, &job->source) : NULL;
-    jstring id = body ? (*e)->NewStringUTF(e, job->id) : NULL;
+    if (metrics && !evidence) evidence = http_source_fields(e, &job->ticket, &job->observations, &job->source);
+    if (metrics && evidence && !body) body = http_source_body(e, &job->observations, &job->source);
+    jstring id = metrics && body && !(*e)->ExceptionCheck(e) ? (*e)->NewStringUTF(e, job->id) : NULL;
     jstring journal = id ? (*e)->NewStringUTF(e, job->index.journal) : NULL;
     jobject layout = journal && !(*e)->ExceptionCheck(e) ? (*e)->CallStaticObjectMethod(e,
         application.generated, application.prepare_layout, metrics, (jint)job->layout_mode,
@@ -1272,8 +1286,8 @@ static void prepare_retained_layout(JNIEnv *e, reader_job *job, jobject self) {
         layout = NULL;
     }
     __android_log_print(ANDROID_LOG_INFO, "IBReader",
-        "retained layout navigation=%u pass=%u worker_us=%" PRId64,
-        job->navigation, job->layout_passes, reader_micros() - started);
+        "%s layout navigation=%u pass=%u worker_us=%" PRId64,
+        job->retained ? "retained" : "fresh", job->navigation, job->layout_passes, reader_micros() - started);
     post_layout_completion(e, job, metrics, layout);
 }
 
@@ -1294,7 +1308,7 @@ Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
     }
     if (job->layout_passes) {
         /* Viewport changed during preparation. Reuse the admitted bytes. */
-        prepare_retained_layout(e, job, self);
+        prepare_http_layout(e, job, self, NULL, NULL);
         AIBinder_decStrong(anchor);
         (*e)->PopLocalFrame(e, NULL);
         return;
@@ -1333,9 +1347,10 @@ Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
     /* Source admission and Google classification can traverse a real response.
      * Run this pure checked decision on the acquisition thread. The UI only
      * creates framework views after the current job is checked again. */
+    jstring fields = NULL, body = NULL;
     if (job->result == 0 && !job->retained && !job->is_dom && !job->browser_started) {
-        jstring fields = http_source_fields(e, &job->ticket, &job->observations, &job->source);
-        jstring body = fields ? http_source_body(e, &job->observations, &job->source) : NULL;
+        fields = http_source_fields(e, &job->ticket, &job->observations, &job->source);
+        body = fields ? http_source_body(e, &job->observations, &job->source) : NULL;
         job->needs_browser = body && !(*e)->ExceptionCheck(e) ?
             (*e)->CallStaticIntMethod(e, application.generated, application.browser_needed, fields, body) : 0;
         if (job->needs_browser == 1 && !(*e)->ExceptionCheck(e)) {
@@ -1356,7 +1371,13 @@ Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
     if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); job->result = -1; }
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "committed source acquired=%d result=%d bytes=%zu navigation=%u source_generation=%u rendered_dom=%d",
         acquired, job->result, job->source.byte_count, job->navigation, job->source_generation, job->is_dom);
-    if (job->retained && !job->is_dom && !job->result) prepare_retained_layout(e, job, self);
+    /* Reuse the admitted response and the classification carrier. A stale
+     * Activity cannot present, but its completed receipt is still recoverable. */
+    pthread_mutex_lock(&application.mutex);
+    int attached = current_job_locked(job);
+    pthread_mutex_unlock(&application.mutex);
+    if (attached && ib_reader_worker_layout(job->result, job->is_dom, job->needs_browser, job->browser_started))
+        prepare_http_layout(e, job, self, fields, body);
     else post_job_completion(e, job);
     AIBinder_decStrong(anchor);
     (*e)->PopLocalFrame(e, NULL);
@@ -1488,7 +1509,7 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
         }
         if (!id || (*e)->ExceptionCheck(e)) {
             log_reader_exception(e);
-            jstring reason = (*e)->NewStringUTF(e, "The retained layout changed or failed. Reopen the document to retry.");
+            jstring reason = (*e)->NewStringUTF(e, "The document layout changed or failed. Reopen the document to retry.");
             if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
             if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
         }
@@ -1530,11 +1551,15 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
         application.restore_after_retirement = 1;
         pthread_mutex_unlock(&application.mutex);
     } else if (current && activity) {
-        if (!job->retained && (job->outcome == IB_WORK_READY || job->storage_full)) finish_refused(job);
+        /* A worker failure is not a checked content refusal. Preserve the
+         * committed receipt for an offline retry through recover_read. */
+        if (!job->retained && !job->layout_passes && (job->outcome == IB_WORK_READY || job->storage_full)) finish_refused(job);
         const char *message = job->browser_started ?
             "Google acquisition did not produce verified public results. The previous document is retained." :
             "Acquisition or verified source readback failed. The previous document is retained.";
         if (job->google_verification_seen && !job->dom.target_count) message = google_verification_message;
+        if (job->layout_passes)
+            message = "The document layout failed. The committed source is retained for retry.";
         if (job->storage_full)
             message = "Insufficient free storage. Saved pages are intact. Free space and retry.";
         jstring reason = (*e)->NewStringUTF(e, message);
@@ -1542,7 +1567,8 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
     }
     /* Refused network documents are terminal. On a cold recovery the
      * replacement still needs the earlier readable page beneath the notice. */
-    int fallback = current && job && job->recovering && !strcmp(job->work.phase, "refused");
+    int fallback = current && job && (job->recovering || job->replaced_restore) &&
+        !strcmp(job->work.phase, "refused");
     retire_job(e, job, 1);
     if (fallback) (void)enqueue(e, NULL, 1, NULL, 0, NULL);
     if (anchor) AIBinder_decStrong(anchor);
