@@ -546,11 +546,13 @@ Java_org_isomorphisms_ib_ReaderBridge_resume(JNIEnv *e, jclass type, jobject act
     return result;
 }
 
+void ib_chart_detach(JNIEnv *e, jobject activity);
 /* A late destroy callback from an older Activity cannot detach a newer owner. */
 JNIEXPORT void JNICALL
 Java_org_isomorphisms_ib_ReaderBridge_detach(JNIEnv *e, jclass type, jobject activity) {
     (void)type;
     if (!activity || (*e)->ExceptionCheck(e)) return;
+    ib_chart_detach(e, activity);
     if (application.browser_job && application.activity && (*e)->IsSameObject(e, activity, application.activity))
         browser_cancel_owner(e, application.browser_job);
     pthread_mutex_lock(&application.mutex);

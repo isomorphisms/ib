@@ -9,6 +9,8 @@ static jobject workbench_view(JNIEnv *e, jobject activity, jint identity) {
         m3_method(e, activity, "findViewById", "(I)Landroid/view/View;"), identity);
 }
 
+#include "ib_chart_picker.h"
+
 static void style_branch(JNIEnv *e, jobject view, M3Theme theme, int depth, unsigned *remaining) {
     if (!view || depth > 16 || !*remaining || (*e)->ExceptionCheck(e)) return;
     *remaining ← *remaining - 1;
@@ -43,6 +45,11 @@ Java_org_isomorphisms_ib_ReaderBridge_style(JNIEnv *e, jclass ignored, jobject a
     (void)ignored;
     if ((*e)->PushLocalFrame(e, 64) < 0) return;
     M3Theme theme ← m3_theme(e, activity);
+    if (workbench_view(e, activity, CHART_ROOT)) {
+        m3_window(e, activity, theme);
+        (*e)->PopLocalFrame(e, NULL);
+        return;
+    }
     jobject root ← workbench_view(e, activity, 0x01020002); /* android.R.id.content */
     unsigned budget ← 384;
     style_branch(e, root, theme, 0, &budget);

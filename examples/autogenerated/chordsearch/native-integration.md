@@ -4,6 +4,25 @@ This extends the maintained native reader, using IB.WebSearch.google_icu_url
 and the same checked navigation, worker, Arena and Prepaint path. It does not
 add a network client, an external browser fallback or a Java application.
 
+## Interactive chart selection
+
+The explicit extra `org.isomorphisms.ib.pick_chart` with string value `1`
+opts an authenticated caller into an interactive IB surface. It opens the
+same checked Google address in Android System WebView with JavaScript and DOM
+storage enabled. There is no external browser launch. It uses the browser
+profile directly, independently of the text reader's Shizuku transport.
+Search can still require verification. The user navigates to a song and taps
+**Use chart**. Back navigates the page stack and Cancel leaves without a result.
+
+The renderer has no JavaScript interface to the application. File, content and
+mixed-content access are disabled. A fixed script reads a selection, visible
+preformatted blocks or page text on demand. It refuses Google search and
+verification hosts and oversized selections. Navigation or destruction invalidates
+a pending capture. The returned `org.isomorphisms.ib.chart_snapshot` is JSON
+from evaluateJavascript and is treated as untrusted editor input. It is outside
+the verified source history and requires explicit review and save. An interrupted
+chooser may need to be reopened after Activity recreation.
+
 ## Type and identity boundary
 
 The framework Activity entry receives ActivityReference and SavedStateReference;

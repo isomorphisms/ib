@@ -106,6 +106,10 @@ current_acquisition_capability : PrimIO Int32
 request_acquisition_permission : PrimIO Int32
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:attach:(Landroid/app/Activity;)I"
 attach_reader_host : ActivityReference → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:pickSong:(Landroid/app/Activity;Ljava/lang/String;)I"
+open_song_picker : ActivityReference → Text → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:chartAction:(Landroid/app/Activity;I)V"
+chart_action : ActivityReference → Int32 → PrimIO ()
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:resume:(Landroid/app/Activity;)I"
 resume_reader_host : ActivityReference → PrimIO Int32
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:detach:(Landroid/app/Activity;)V"
@@ -266,6 +270,7 @@ consume_initial_request : ActivityReference → IntentReference → IO ()
 consume_initial_request activity intent = do
   _ ← primIO (set_request_action intent "android.intent.action.MAIN")
   primIO (remove_request_extra intent "query")
+  primIO (remove_request_extra intent "org.isomorphisms.ib.pick_chart")
   primIO (remove_request_extra intent "android.intent.extra.TEXT")
   primIO (retain_request_intent activity intent)
 
@@ -657,8 +662,19 @@ process_fresh_reader_request activity intent = do
       case requested of
         Left reason ⇒ reader_acquisition_failed activity reason
         Right address ⇒ do
-          write_view_text activity reader_input address
-          search_from_sources activity address
+          picker ← primIO (incoming_text intent "org.isomorphisms.ib.pick_chart")
+          absent ← primIO (raw_text_is_empty picker)
+          case absent ≟ 0 of
+            False ⇒ do
+              write_view_text activity reader_input address
+              search_from_sources activity address
+            True ⇒ case picker ≟ "1" of
+              False ⇒ reader_acquisition_failed activity "Unknown chart picker request."
+              True ⇒ do
+                consume_initial_request activity intent
+                opened ← primIO (open_song_picker activity address)
+                if opened ≟ 0 then pure () else
+                  reader_acquisition_failed activity "Cannot open the song picker. Check Android System WebView."
     else do
       raw_text ← primIO (incoming_text intent "android.intent.extra.TEXT")
       empty ← primIO (raw_text_is_empty raw_text)
@@ -743,7 +759,9 @@ open_workbench_source activity position = do
 receive_reader_action : ActivityReference → ViewReference → IO ()
 receive_reader_action activity clicked = do
   identity ← primIO (clicked_view_identity clicked)
-  if identity >= 15794176 && identity < 15794304
+  if identity >= 15794401 && identity <= 15794403
+    then primIO (chart_action activity identity)
+    else if identity >= 15794176 && identity < 15794304
     then open_workbench_source activity (identity - 15794176)
     else if identity ≟ 2130903055
       then do
