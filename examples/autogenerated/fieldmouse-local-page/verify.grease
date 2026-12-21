@@ -51,6 +51,31 @@ printf '%s\n' '<p id="status">Waiting</p><!-- <script>unsupported();</script> --
 printf '%s\n' 'title: ' "url: $evidence/comment.html" 'Finished' > "$evidence/comment.expected"
 cmp "$evidence/comment.expected" "$evidence/comment.actual"
 
+# Plain-text recovery must preserve the distinct chord and lyric rows. The
+# script contains literal HTML syntax and a literal character reference.
+printf '%s\n' '<p>Ordinary   paragraph.</p>' \
+  '<pre id="chart">  C      Dm' '    Old &amp; text</pre>' \
+  '<script>const chords = "  F♯m    B7\n";' \
+  'document.getElementById("chart").textContent = chords + "\tA & <B>\n\n  &lt;";</script>' \
+  '<p>Other   text.</p>' > "$evidence/chart.html"
+cp "$evidence/chart.html" "$evidence/chart.original"
+"$command" "$evidence/chart.html" > "$evidence/chart.static"
+"$command" --fieldmouse "$evidence/chart.html" > "$evidence/chart.active"
+cmp "$evidence/chart.original" "$evidence/chart.html"
+printf '%s\n' 'title: ' "url: $evidence/chart.html" 'Ordinary paragraph.' \
+  '  C      Dm' '    Old & text' 'Other text.' > "$evidence/chart.static.expected"
+printf '%s\n' 'title: ' "url: $evidence/chart.html" 'Ordinary paragraph.' \
+  '  F♯m    B7' b'\tA & <B>' '' '  &lt;' 'Other text.' > "$evidence/chart.active.expected"
+cmp "$evidence/chart.static.expected" "$evidence/chart.static"
+cmp "$evidence/chart.active.expected" "$evidence/chart.active"
+
+printf '%s\n' '<p>Before<pre>C<span>♯</span>   G<br>  lyric</pre><p>After</p>' \
+  > "$evidence/recover.html"
+"$command" "$evidence/recover.html" > "$evidence/recover.actual"
+printf '%s\n' 'title: ' "url: $evidence/recover.html" 'Before' 'C♯   G' \
+  '  lyric' 'After' > "$evidence/recover.expected"
+cmp "$evidence/recover.expected" "$evidence/recover.actual"
+
 try { "$command" --fieldmouse > "$evidence/usage.actual" 2> "$evidence/usage.stderr" }
 var usage_status = _error.code
 test "$usage_status" -ne 0

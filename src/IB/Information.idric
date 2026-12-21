@@ -369,12 +369,22 @@ capture_target (CaptureCell name) = name
 append_capture_text : Text → List Char → List Char
 append_capture_text text chars = reverse (unpack text) ++ (' ' :: chars)
 
+-- Preformatted fragments have already been decoded at their token boundary.
+-- Keep the literal columns, even across spans, and decode entities only once.
+captured_text : Capture → List Char → Text
+captured_text (CaptureText "pre") chars = pack (reverse chars)
+captured_text _ chars = clean_html_text (pack (reverse chars))
+
 finish_capture : Capture → Text → Text → List InformationItem → Maybe (List Text) →
   (Text, List InformationItem, Maybe (List Text))
 finish_capture NoCapture text title items row = (title, items, row)
 finish_capture CaptureTitle text title items row = (text, items, row)
 finish_capture (CaptureHeading _) text title items row =
   if text ≟ "" then (title, items, row) else (title, Heading text :: items, row)
+finish_capture (CaptureText "pre") text title items row =
+  -- Give each physical line its own width and item budget in phone_lines.
+  if all is_space_char (unpack text) then (title, items, row)
+    else (title, reverse (map TextBlock (lines text)) ++ items, row)
 finish_capture (CaptureText _) text title items row =
   if text ≟ "" then (title, items, row) else (title, TextBlock text :: items, row)
 finish_capture (CaptureLink href has_image parent) text title items row =
@@ -438,15 +448,20 @@ update_skip name closing (Skipping target depth) =
 collect_information : List InformationToken → SkipState → Capture → List Char →
   Maybe (List Text) → Text → List InformationItem → (Text, List InformationItem)
 collect_information [] skip capture chars row title items =
-  let text = clean_html_text (pack (reverse chars)) in
+  let text = captured_text capture chars in
   let (final_title, final_items, final_row) = finish_capture capture text title items row in
   (final_title, reverse (finish_open_row final_row final_items))
 collect_information (TextToken text :: rest) (Skipping target depth) capture chars row title items =
   collect_information rest (Skipping target depth) capture chars row title items
 collect_information (TextToken text :: rest) NotSkipping NoCapture chars row title items =
   collect_information rest NotSkipping NoCapture [] row title (add_standalone_text text row items)
+collect_information (TextToken text :: rest) NotSkipping (CaptureText "pre") chars row title items =
+  let literal = reverse (unpack (decode_html_entities text)) ++ chars in
+  collect_information rest NotSkipping (CaptureText "pre") literal row title items
 collect_information (TextToken text :: rest) NotSkipping capture chars row title items =
   collect_information rest NotSkipping capture (append_capture_text text chars) row title items
+collect_information (OpenTag "br" _ :: rest) NotSkipping (CaptureText "pre") chars row title items =
+  collect_information rest NotSkipping (CaptureText "pre") ('\n' :: chars) row title items
 collect_information (OpenTag name tag :: rest) skip capture chars row title items =
   case skip of
     Skipping target depth ⇒
@@ -460,7 +475,7 @@ collect_information (OpenTag name tag :: rest) skip capture chars row title item
               then collect_information rest NotSkipping CaptureTitle [] row title items
               else if heading_tag name
                 then collect_information rest NotSkipping (CaptureHeading name) [] row title items
-                else if name ≟ "p" || name ≟ "li"
+                else if name ≟ "p" || name ≟ "li" || name ≟ "pre"
                   then collect_information rest NotSkipping (CaptureText name) [] row title items
                   else if name ≟ "a"
                     then collect_information rest NotSkipping
@@ -483,14 +498,14 @@ collect_information (OpenTag name tag :: rest) skip capture chars row title item
               then case capture of
                 CaptureLink _ _ _ ⇒ collect_information rest NotSkipping capture chars row title items
                 _ ⇒
-                  let text = clean_html_text (pack (reverse chars)) in
+                  let text = captured_text capture chars in
                   let (next_title, next_items, next_row) = finish_capture capture text title items row in
                   collect_information rest NotSkipping
                     (CaptureLink (attribute_or_empty "href" tag) False capture)
                     [] next_row next_title next_items
               else if name ≟ "img"
                 then let next_capture = mark_link_image capture in
-                  let text = clean_html_text (pack (reverse chars)) in
+                  let text = captured_text next_capture chars in
                   let (next_title, next_items, next_row) = finish_capture next_capture text title items row in
                   collect_information rest NotSkipping next_capture [] next_row next_title
                     (add_image (capture_link capture) tag next_items)
@@ -507,7 +522,7 @@ collect_information (CloseTag name :: rest) skip capture chars row title items =
             else collect_information rest NotSkipping NoCapture [] row title items
         _ ⇒
           if name ≟ capture_target capture
-            then let text = clean_html_text (pack (reverse chars)) in
+            then let text = captured_text capture chars in
               let (next_title, next_items, next_row) = finish_capture capture text title items row in
               collect_information rest NotSkipping (capture_parent capture) [] next_row next_title next_items
             else collect_information rest NotSkipping capture chars row title items

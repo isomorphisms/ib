@@ -21,6 +21,19 @@ precede the inline script in source order. The adapter accepts one classic
 inline script, bounded input, and a structural HTML subset. Fieldmouse writes
 affect the derived reading projection.
 
+## Preformatted text
+
+The reader now keeps one text block per physical line of a nonblank `<pre>`.
+Spaces, tabs and blank rows between lines survive, and `<br>` starts a new
+line. Each line consumes the existing item and width budgets. HTML references
+are decoded once per text token, so an assignment containing `&lt;` stays
+literal. The existing paragraph rules still collapse ordinary whitespace.
+
+The chart regression in `verify.grease` checks both a static fallback and a
+script that replaces the text of the same `<pre>`. It compares the bytes of
+the original input after both runs. It also covers a paragraph boundary
+before a preformatted block and text split across inline spans.
+
 ## Host acceptance
 
 The host change was replayed on IB main at
