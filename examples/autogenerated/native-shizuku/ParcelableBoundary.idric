@@ -270,6 +270,14 @@ reader_metrics_plan = do
       , native_method "measure" [ExistingValue TextValue] (ExistingValue IntegerValue)
       ] } base)
 
+reader_memory_plan : Either Text FilePlan
+reader_memory_plan = framework_class_plan
+  (Subclass "Lorg/isomorphisms/ib/ReaderMemoryListener;" "Ljava/lang/Object;" (Just "ib_reader")
+    [ Callback "onTrimMemory" "V" ["I"]
+    , Callback "onLowMemory" "V" []
+    , Callback "onConfigurationChanged" "V" ["Landroid/content/res/Configuration;"] ])
+  ["Landroid/content/ComponentCallbacks2;"]
+
 reader_layout_plan : Either Text FilePlan
 reader_layout_plan = framework_class_plan
   (Subclass "Lorg/isomorphisms/ib/ReaderLayoutListener;" "Ljava/lang/Object;" (Just "ib_reader")
@@ -351,13 +359,14 @@ client_bytes = do
   longview_recovery ← longview_observer_plan "Lorg/isomorphisms/ib/LongViewRecoveryTask;"
     "run" [] "Ljava/lang/Runnable;"
   metrics ← reader_metrics_plan
+  memory ← reader_memory_plan
   layout ← reader_layout_plan
   anchor ← reader_anchor_plan
   projection ← reader_projection_plan
   text_view ← reader_text_plan
   encode_dex_classes [container, creator, provider, application, death, client, ingress, connection,
     worker, reader, acquire, complete, authority, visit_task, google_client, google_dom, google_poll,
-    metrics, layout, anchor, projection, text_view,
+    metrics, memory, layout, anchor, projection, text_view,
     longview_bridge, longview_client, longview_timing, longview_recovery]
 
 parcelable_bytes : Either Text (List Int)

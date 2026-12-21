@@ -92,8 +92,9 @@ static struct {
     uint32_t failed_write;
     uint64_t failed_epoch;
     jmethodID ready_callback, error_callback, history_validator;
-    jmethodID layout_mode, prepare_layout, present_layout;
-    jmethodID next_attempt, accept_receipt, work_status;
+    jmethodID layout_mode, prepare_layout, revisit_layout, present_layout;
+    int memory_listener;
+    jmethodID next_attempt, accept_receipt, work_status, permission_changed;
     jclass google_client, google_dom, google_poll;
     jmethodID dom_ready_callback, browser_needed, browser_allowed, snapshot_ready, candidate_wire, target_admitted, target_readable, progress_callback;
     jobject browser;
@@ -426,12 +427,8 @@ static int snapshot_layout(JNIEnv *e, reader_job *job, jobject runnable) {
     return !(*e)->ExceptionCheck(e);
 }
 
-static int layout_matches(JNIEnv *e, reader_job *job, jobject activity, jobject original) {
-    if (!original || (*e)->ExceptionCheck(e)) return 0;
-    jobject current = Java_org_isomorphisms_ib_ReaderBridge_metrics(e, NULL, activity);
-    if (!current || (*e)->ExceptionCheck(e)) return 0;
-    jint choice = (*e)->CallStaticIntMethod(e, application.generated, application.layout_mode, activity);
-    if ((*e)->ExceptionCheck(e) || choice != job->layout_mode ||
+static int metrics_match(JNIEnv *e, jobject original, jobject current) {
+    if (!original || !current || (*e)->ExceptionCheck(e) ||
         Java_org_isomorphisms_ib_ReaderMetrics_width(e, original) !=
         Java_org_isomorphisms_ib_ReaderMetrics_width(e, current)) return 0;
     jclass type = (*e)->GetObjectClass(e, current);
@@ -441,6 +438,47 @@ static int layout_matches(JNIEnv *e, reader_job *job, jobject activity, jobject 
     jmethodID equal = after ? method(e, "android/graphics/Paint", "equalsForTextMeasurement",
         "(Landroid/graphics/Paint;)Z") : NULL;
     return equal && (*e)->CallBooleanMethod(e, before, equal, after) && !(*e)->ExceptionCheck(e);
+}
+
+static int layout_matches(JNIEnv *e, reader_job *job, jobject activity, jobject original) {
+    if (!original || (*e)->ExceptionCheck(e)) return 0;
+    jobject current = Java_org_isomorphisms_ib_ReaderBridge_metrics(e, NULL, activity);
+    if (!current || (*e)->ExceptionCheck(e)) return 0;
+    jint choice = (*e)->CallStaticIntMethod(e, application.generated, application.layout_mode, activity);
+    return !(*e)->ExceptionCheck(e) && choice == job->layout_mode && metrics_match(e, original, current);
+}
+
+#include "ib_reader_layout_cache.h"
+
+JNIEXPORT void JNICALL
+Java_org_isomorphisms_ib_ReaderMemoryListener_onLowMemory(JNIEnv *e, jobject listener) {
+    (void)listener;
+    layout_cache_clear(e);
+    ib_shizuku_worker_trim();
+}
+
+JNIEXPORT void JNICALL
+Java_org_isomorphisms_ib_ReaderMemoryListener_onTrimMemory(JNIEnv *e, jobject listener, jint level) {
+    (void)level;
+    Java_org_isomorphisms_ib_ReaderMemoryListener_onLowMemory(e, listener);
+}
+
+JNIEXPORT void JNICALL
+Java_org_isomorphisms_ib_ReaderMemoryListener_onConfigurationChanged(JNIEnv *e, jobject listener, jobject configuration) {
+    (void)listener;
+    (void)configuration;
+    layout_cache_clear(e);
+}
+
+static int register_memory_listener(JNIEnv *e, jobject context) {
+    jclass type = (*e)->FindClass(e, "org/isomorphisms/ib/ReaderMemoryListener");
+    jmethodID constructor = type ? (*e)->GetMethodID(e, type, "<init>", "()V") : NULL;
+    jobject listener = constructor ? (*e)->NewObject(e, type, constructor) : NULL;
+    jmethodID add = listener ? method(e, "android/content/Context", "registerComponentCallbacks",
+        "(Landroid/content/ComponentCallbacks;)V") : NULL;
+    if (add) (*e)->CallVoidMethod(e, context, add, listener);
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); return 0; }
+    return add != NULL;
 }
 
 static int start_job(JNIEnv *e, reader_job *job) {
@@ -736,9 +774,10 @@ static int recover_read(JNIEnv *e, int restore) {
         if (!strcmp(work.phase, "manual")) status = 5;
         else {
             uid_t uid;
-            uint64_t epoch;
+            /* This hint only schedules work. The worker and ingress guard
+             * still perform fresh checks before each use. */
             if (!strcmp(work.phase, "waiting") &&
-                (ib_shizuku_client_authorization(e, &uid, &epoch) != IB_SHIZUKU_AUTHORIZED || uid != 2000))
+                (ib_shizuku_client_display(&uid) != IB_SHIZUKU_AUTHORIZED || uid != 2000))
                 status = 3;
             else return !enqueue_read(e, NULL, 0, NULL, 0, NULL, &work, NULL) ? 4 : 7;
         }
@@ -831,7 +870,9 @@ Java_org_isomorphisms_ib_ReaderBridge_attach(JNIEnv *e, jclass type, jobject act
             "reader_layout_mode", "(Landroid/app/Activity;)I") : NULL;
         application.prepare_layout = application.layout_mode ? (*e)->GetStaticMethodID(e, generated,
             "reader_prepare_layout", "(Lorg/isomorphisms/ib/ReaderMetrics;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Landroid/os/Bundle;") : NULL;
-        application.present_layout = application.prepare_layout ? (*e)->GetStaticMethodID(e, generated,
+        application.revisit_layout = application.prepare_layout ? (*e)->GetStaticMethodID(e, generated,
+            "reader_revisit_layout", "(Landroid/os/Bundle;Ljava/lang/String;ILjava/lang/String;I)I") : NULL;
+        application.present_layout = application.revisit_layout ? (*e)->GetStaticMethodID(e, generated,
             "reader_present_layout", "(Landroid/app/Activity;Landroid/os/Bundle;Ljava/lang/String;I)V") : NULL;
         application.error_callback = application.present_layout ? (*e)->GetStaticMethodID(e, generated, "reader_acquisition_failed",
             "(Landroid/app/Activity;Ljava/lang/String;)V") : NULL;
@@ -844,7 +885,9 @@ Java_org_isomorphisms_ib_ReaderBridge_attach(JNIEnv *e, jclass type, jobject act
             "reader_accept_receipt", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)I") : NULL;
         application.work_status = application.accept_receipt ? (*e)->GetStaticMethodID(e, generated,
             "reader_investigation_status", "(Landroid/app/Activity;I)V") : NULL;
-        application.dom_ready_callback = application.work_status ? (*e)->GetStaticMethodID(e, generated,
+        application.permission_changed = application.work_status ? (*e)->GetStaticMethodID(e, generated,
+            "reader_permission_changed", "(Landroid/app/Activity;I)V") : NULL;
+        application.dom_ready_callback = application.permission_changed ? (*e)->GetStaticMethodID(e, generated,
             "reader_dom_acquisition_ready", "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;I)V") : NULL;
         application.browser_needed = application.dom_ready_callback ? (*e)->GetStaticMethodID(e, generated,
             "reader_google_browser_needed", "(Ljava/lang/String;Ljava/lang/String;)I") : NULL;
@@ -878,6 +921,7 @@ Java_org_isomorphisms_ib_ReaderBridge_attach(JNIEnv *e, jclass type, jobject act
                 application.google_client && application.google_dom && application.google_poll && !(*e)->ExceptionCheck(e);
         }
         if (ok) {
+            application.memory_listener = register_memory_listener(e, application.context);
             ib_shizuku_client_set_revocation_handler(authority_revoked, NULL);
             ib_shizuku_client_set_observer(attachment_changed);
         }
@@ -1227,20 +1271,27 @@ static void cursor_written(uint32_t navigation, uint64_t epoch, int durable, int
 JNIEXPORT void JNICALL
 Java_org_isomorphisms_ib_ReaderAuthorityTask_run(JNIEnv *e, jobject self) {
     (void)self;
+    /* Read the current hint and current owner on the main Looper. A queued
+     * event carries neither a stale Activity nor a past authority decision. */
+    uid_t uid;
+    ib_shizuku_capability_state state = ib_shizuku_client_display(&uid);
+    int retry = state == IB_SHIZUKU_AUTHORIZED && uid == 2000;
     pthread_mutex_lock(&application.mutex);
     int busy = application.active != NULL;
-    if (busy && application.active->retained) application.refresh_after_retirement = 1;
-    jobject activity = !busy && application.activity ? (*e)->NewLocalRef(e, application.activity) : NULL;
+    if (retry && busy && application.active->retained) application.refresh_after_retirement = 1;
+    jobject activity = application.activity ? (*e)->NewLocalRef(e, application.activity) : NULL;
     int failed = application.failed_write && application.failed_write == application.navigation &&
         application.failed_epoch == application.activity_epoch;
     application.failed_write = 0;
     pthread_mutex_unlock(&application.mutex);
     if (activity && !ib_longview_surface_visible(e, activity)) {
+        (*e)->CallStaticVoidMethod(e, application.generated, application.permission_changed, activity, (jint)state);
+        if ((*e)->ExceptionCheck(e) || busy) return;
         if (failed) {
             jstring reason = (*e)->NewStringUTF(e, "The displayed history position could not be saved.");
             if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
         }
-        (void)recover_read(e, 0);
+        if (retry) (void)recover_read(e, 0);
     }
 }
 
@@ -1266,6 +1317,55 @@ static void post_job_completion(JNIEnv *e, reader_job *job) {
     post_layout_completion(e, job, NULL, NULL);
 }
 
+/* Keep the cached plan immutable. It contains only String and int values,
+ * so Bundle's shallow copy is sufficient for this visit's replacements. */
+static jobject revisit_layout(JNIEnv *e, reader_job *job, jobject metrics, jstring evidence,
+                              jstring id, jstring journal) {
+    jobject saved = layout_cache_find(e, job->id, job->source_generation, job->layout_mode, evidence, metrics);
+    jclass type = saved ? (*e)->GetObjectClass(e, saved) : NULL;
+    jmethodID copy = type ? (*e)->GetMethodID(e, type, "<init>", "(Landroid/os/Bundle;)V") : NULL;
+    jobject plan = copy ? (*e)->NewObject(e, type, copy, saved) : NULL;
+    jint ok = plan ? (*e)->CallStaticIntMethod(e, application.generated, application.revisit_layout,
+        plan, id, (jint)job->source_generation, journal, (jint)job->retained) : 0;
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); return NULL; }
+    return ok == 1 ? plan : NULL;
+}
+
+/* Limit expanded strings too. A small response can still produce many
+ * lines or a long link target repeated in the selection coordinates. */
+static int bounded_layout(JNIEnv *e, jobject plan) {
+    jmethodID integer = method(e, "android/os/Bundle", "getInt", "(Ljava/lang/String;)I");
+    jstring allowed = integer ? (*e)->NewStringUTF(e, "reusable") : NULL;
+    if (!allowed || (*e)->CallIntMethod(e, plan, integer, allowed) != 1 || (*e)->ExceptionCheck(e)) return 0;
+    jmethodID get = method(e, "android/os/Bundle", "getString", "(Ljava/lang/String;)Ljava/lang/String;");
+    const char *keys[] = { "source", "text", "coordinates", "history", "visit", "title", "input" };
+    jsize remaining = 98304;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        jstring key = get ? (*e)->NewStringUTF(e, keys[i]) : NULL;
+        jstring value = key ? (*e)->CallObjectMethod(e, plan, get, key) : NULL;
+        if (!value || (*e)->ExceptionCheck(e)) return 0;
+        remaining -= (*e)->GetStringLength(e, value);
+        (*e)->DeleteLocalRef(e, value);
+        (*e)->DeleteLocalRef(e, key);
+        if (remaining < 0) return 0;
+    }
+    return 1;
+}
+
+/* The measured Paint is immutable for one checked layout. Keep only
+ * single-character advances here. Whole shaped lines still reach Paint. */
+typedef struct {
+    jobject metrics;
+    jint advance[128];
+    unsigned measured, reused;
+    int64_t paint_us;
+} paint_pass;
+
+static pthread_key_t paint_key;
+static int paint_key_ready;
+static pthread_once_t paint_once = PTHREAD_ONCE_INIT;
+static void create_paint_key(void) { paint_key_ready = !pthread_key_create(&paint_key, NULL); }
+
 /* The SDK task holds the immutable projected strings until the checked main
  * Looper handoff. Neither the doc nor its layout is re-parsed there. */
 static void prepare_http_layout(JNIEnv *e, reader_job *job, jobject self, jstring evidence, jstring body) {
@@ -1274,20 +1374,40 @@ static void prepare_http_layout(JNIEnv *e, reader_job *job, jobject self, jstrin
     jfieldID field = layout_metrics(e, application.acquire_task);
     jobject metrics = field ? (*e)->GetObjectField(e, self, field) : NULL;
     if (metrics && !evidence) evidence = http_source_fields(e, &job->ticket, &job->observations, &job->source);
-    if (metrics && evidence && !body) body = http_source_body(e, &job->observations, &job->source);
-    jstring id = metrics && body && !(*e)->ExceptionCheck(e) ? (*e)->NewStringUTF(e, job->id) : NULL;
+    jstring id = metrics && evidence && !(*e)->ExceptionCheck(e) ? (*e)->NewStringUTF(e, job->id) : NULL;
     jstring journal = id ? (*e)->NewStringUTF(e, job->index.journal) : NULL;
-    jobject layout = journal && !(*e)->ExceptionCheck(e) ? (*e)->CallStaticObjectMethod(e,
-        application.generated, application.prepare_layout, metrics, (jint)job->layout_mode,
-        evidence, body, id, journal, (jint)job->retained) : NULL;
+    int eligible = application.memory_listener && !job->is_dom && job->source.byte_count <= 32768 &&
+        journal && !(*e)->ExceptionCheck(e);
+    uint64_t epoch = layout_cache_epoch();
+    jobject layout = eligible && job->retained ?
+        revisit_layout(e, job, metrics, evidence, id, journal) : NULL;
+    int reused = layout != NULL;
+    paint_pass pass = { .metrics = metrics };
+    if (!layout && journal && !(*e)->ExceptionCheck(e)) {
+        if (!body) body = http_source_body(e, &job->observations, &job->source);
+        if (body && !(*e)->ExceptionCheck(e)) {
+            pthread_once(&paint_once, create_paint_key);
+            if (paint_key_ready) pthread_setspecific(paint_key, &pass);
+            layout = (*e)->CallStaticObjectMethod(e, application.generated, application.prepare_layout,
+                metrics, (jint)job->layout_mode, evidence, body, id, journal, (jint)job->retained);
+            if (paint_key_ready) pthread_setspecific(paint_key, NULL);
+        }
+    }
     if (!layout || (*e)->ExceptionCheck(e)) {
         if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
         job->result = -1;
         layout = NULL;
+    } else if (eligible) {
+        if (bounded_layout(e, layout))
+            layout_cache_store(e, epoch, job->id, job->source_generation, job->layout_mode, evidence, metrics, layout);
+        /* Optional retention failure cannot invalidate an already prepared page. */
+        if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
     }
     __android_log_print(ANDROID_LOG_INFO, "IBReader",
-        "%s layout navigation=%u pass=%u worker_us=%" PRId64,
-        job->retained ? "retained" : "fresh", job->navigation, job->layout_passes, reader_micros() - started);
+        "%s layout navigation=%u pass=%u worker_us=%" PRId64
+        " layout_reused=%d paint_calls=%u advance_hits=%u paint_us=%" PRId64,
+        job->retained ? "retained" : "fresh", job->navigation, job->layout_passes, reader_micros() - started,
+        reused, pass.measured, pass.reused, pass.paint_us);
     post_layout_completion(e, job, metrics, layout);
 }
 
@@ -1615,13 +1735,32 @@ Java_org_isomorphisms_ib_ReaderMetrics_width(JNIEnv *e, jobject self) {
 JNIEXPORT jint JNICALL
 Java_org_isomorphisms_ib_ReaderMetrics_measure(JNIEnv *e, jobject self, jstring text) {
     if (!self || (*e)->ExceptionCheck(e)) return INT32_MAX;
+    pthread_once(&paint_once, create_paint_key);
+    paint_pass *pass = paint_key_ready ? pthread_getspecific(paint_key) : NULL;
+    if (pass && !(*e)->IsSameObject(e, pass->metrics, self)) pass = NULL;
+    jchar character = 128;
+    if (pass && text && (*e)->GetStringLength(e, text) == 1) {
+        (*e)->GetStringRegion(e, text, 0, 1, &character);
+        if ((*e)->ExceptionCheck(e)) return INT32_MAX;
+        if (character < 128 && pass->advance[character]) {
+            ++pass->reused;
+            return pass->advance[character] - 1;
+        }
+    }
+    int64_t started = pass ? reader_micros() : 0;
     jclass type = (*e)->GetObjectClass(e, self);
     jfieldID field = type ? (*e)->GetFieldID(e, type, "paint", "Landroid/graphics/Paint;") : NULL;
     jobject paint = field ? (*e)->GetObjectField(e, self, field) : NULL;
     jmethodID measure = method(e, "android/graphics/Paint", "measureText", "(Ljava/lang/String;)F");
     float width = paint && measure && text ? (*e)->CallFloatMethod(e, paint, measure, text) : NAN;
-    return !(*e)->ExceptionCheck(e) && isfinite(width) && width >= 0 && width < (float)INT32_MAX / 64.0f ?
+    jint result = !(*e)->ExceptionCheck(e) && isfinite(width) && width >= 0 && width < (float)INT32_MAX / 64.0f ?
         (jint)ceilf(width * 64.0f) : INT32_MAX;
+    if (pass) {
+        ++pass->measured;
+        pass->paint_us += reader_micros() - started;
+        if (character < 128 && result != INT32_MAX) pass->advance[character] = result + 1;
+    }
+    return result;
 }
 
 /* The WebView is an explicitly identified first-party Google acquisition

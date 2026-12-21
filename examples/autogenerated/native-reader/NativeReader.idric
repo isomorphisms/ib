@@ -259,12 +259,27 @@ capability_message 2 = "Shizuku permission required."
 capability_message 3 = "Shizuku authorized."
 capability_message _ = "Shizuku connection failed — restart Shizuku, then retry."
 
+search_retry_message : Int32 → Text
+search_retry_message 2 = "Tap Authorize Shizuku, allow IB, then tap Search Google to retry."
+search_retry_message state = capability_message state ++ " Tap Search Google to retry."
+
+-- An asynchronous reply must preserve provenance, unrelated refusals and
+-- the user's choice of when to retry a search.
+%export "dex:reader_permission_changed"
+reader_permission_changed : ActivityReference → Int32 → IO ()
+reader_permission_changed activity capability = do
+  previous ← read_view_text activity reader_status
+  let updated = if any (\state ⇒ capability_message state ≟ previous) [0, 1, 2, 3, 4]
+        then capability_message capability
+        else if any (\state ⇒ search_retry_message state ≟ previous) [0, 1, 2, 3, 4]
+          then search_retry_message capability
+          else previous
+  if updated ≟ previous then pure () else write_view_text activity reader_status updated
+
 refresh_acquisition_capability : ActivityReference → IO ()
 refresh_acquisition_capability activity = do
-  view ← primIO (find_reader_view activity reader_status)
-  text_view ← primIO (as_text_view view)
   capability ← primIO current_acquisition_capability
-  primIO (write_reader_text text_view (capability_message capability))
+  write_view_text activity reader_status (capability_message capability)
 
 %export "dex:present_source_text"
 present_source_text : ActivityReference → Text → IO ()
@@ -637,9 +652,48 @@ stage_document document history projection target source_id bindings = do
   primIO (stage_text plan "history" (history_text history))
   primIO (stage_text plan "visit" (visit_fields title document.source_result.evidence.resolved_url source))
   primIO (stage_integer plan "target" position)
+  primIO (stage_integer plan "fragment" target)
+  primIO (stage_integer plan "departure" origin)
   stage_history_controls plan history
   stage_styles plan 0 (projected_regions projection)
+  styles ← primIO (staged_integer plan "styles")
+  if styles <= 128 && bindings ≟ "" then primIO (stage_integer plan "reusable" 1) else pure ()
   pure plan
+
+-- Only the projection belongs to a document. The history cursor, Back
+-- label and most recent link departure belong to this particular visit.
+revisited_position : SavedStateReference → Int32 → IO (Maybe Int32)
+revisited_position plan origin = do
+  previous ← primIO (staged_integer plan "departure")
+  if origin ≟ previous then do
+      position ← primIO (staged_integer plan "target")
+      pure (Just position)
+    else do
+      fallback ← primIO (staged_integer plan "fragment")
+      source ← primIO (staged_text plan "source")
+      displayed ← primIO (staged_text plan "text")
+      coordinates ← primIO (staged_text plan "coordinates")
+      pure (restored_passage source displayed coordinates origin fallback)
+
+%export "dex:reader_revisit_layout"
+reader_revisit_layout : SavedStateReference → Text → Int32 → Text → Int32 → IO Int32
+reader_revisit_layout plan source_id generation journal kind = do
+  let selected : Either Text BrowserHistory = do
+        source ← retained_source source_id (cast generation)
+        presented_history source kind journal
+  case selected of
+    Left _ ⇒ pure 0
+    Right history ⇒ do
+      origin ← primIO (saved_link_passage source_id generation 0)
+      position ← revisited_position plan origin
+      case position of
+        Nothing ⇒ pure 0
+        Just target ⇒ do
+          primIO (stage_integer plan "target" target)
+          primIO (stage_integer plan "departure" origin)
+          primIO (stage_text plan "history" (history_text history))
+          stage_history_controls plan history
+          pure 1
 
 refused_plan : Text → Bool → IO SavedStateReference
 refused_plan reason terminal = do
@@ -848,9 +902,7 @@ search_from_sources activity address = do
       consume_initial_request activity intent
       panel ← primIO (find_reader_view activity sources_panel)
       primIO (set_reader_view_visibility panel 0)
-      write_view_text activity reader_status (if capability ≟ 2
-        then "Tap Authorize Shizuku, allow IB, then tap Search Google to retry."
-        else capability_message capability ++ " Tap Search Google to retry.")
+      write_view_text activity reader_status (search_retry_message capability)
 
 move_history : ActivityReference → Bool → IO ()
 move_history activity backward = do
@@ -894,9 +946,8 @@ create_reader : ActivityReference → SavedStateReference → IO ()
 create_reader activity saved_state = do
   primIO (apply_reader_layout activity reader_layout)
   primIO (apply_native_theme activity)
-  refresh_acquisition_capability activity
   attached ← primIO (attach_reader_host activity)
-  if attached ≟ 0 then pure ()
+  if attached ≟ 0 then refresh_acquisition_capability activity
     else reader_acquisition_failed activity "Private source storage or the native reader adapter is unavailable."
   intent ← primIO (incoming_intent activity)
   state_object ← primIO (saved_state_object saved_state)
@@ -911,13 +962,8 @@ create_reader activity saved_state = do
 resume_reader : ActivityReference → IO ()
 resume_reader activity = do
   primIO (apply_native_theme activity)
-  -- Preserve a document's provenance and specific refusal messages. Only
-  -- replace an old authority message when the foreground state changes.
-  previous ← read_view_text activity reader_status
   capability ← primIO current_acquisition_capability
-  if any (\state ⇒ capability_message state ≟ previous) [0, 1, 2, 3, 4]
-    then write_view_text activity reader_status (capability_message capability)
-    else pure ()
+  reader_permission_changed activity capability
   resumed ← primIO (resume_reader_host activity)
   if resumed ≟ 0 then pure ()
     else if resumed >= 3 then reader_investigation_status activity resumed
@@ -1051,8 +1097,8 @@ receive_reader_action activity clicked = do
             pure ()
         else if identity ≟ permission_button
           then do
-            _ ← primIO request_acquisition_permission
-            refresh_acquisition_capability activity
+            queued ← primIO request_acquisition_permission
+            if queued ≟ 0 then pure () else refresh_acquisition_capability activity
           else if identity ≟ reflow_button
             then do
               intent ← primIO (incoming_intent activity)

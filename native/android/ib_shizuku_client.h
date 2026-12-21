@@ -23,14 +23,17 @@ typedef void (*ib_shizuku_revocation_handler)(void *owner, uint64_t revoked_thro
  * legitimate connection's instances. */
 void ib_shizuku_client_set_revocation_handler(ib_shizuku_revocation_handler handler,
                                              void *owner);
-/* A notification schedules a recheck only. It does not grant permission. */
+/* Display and retry scheduling only. Neither a notification nor this
+ * snapshot grants permission. No JNI or Binder calls are made here. */
 void ib_shizuku_client_set_observer(void (*observer)(JNIEnv *));
+ib_shizuku_capability_state ib_shizuku_client_display(uid_t *server_uid);
 
 /* Every use rechecks actual Shizuku permission after a validated application
  * attachment. A cached permission callback is never sufficient authority. */
 ib_shizuku_capability_state ib_shizuku_client_authorization(JNIEnv *environment,
                                                             uid_t *server_uid,
                                                             uint64_t *capability_epoch);
+/* Enqueue an explicit user request for the current provider only. */
 int ib_shizuku_client_request_permission(JNIEnv *environment);
 
 /* App-owned native acquisition adapter only; never return this broad service
@@ -39,5 +42,9 @@ int ib_shizuku_client_request_permission(JNIEnv *environment);
 jobject ib_shizuku_client_authorized_server(JNIEnv *environment,
                                             uid_t *server_uid,
                                             uint64_t *capability_epoch);
+
+/* Signal from Android memory callbacks. Never wait for Binder or cancel the
+ * current read. Its connection will be released as soon as the slot is idle. */
+void ib_shizuku_worker_trim(void);
 
 #endif
