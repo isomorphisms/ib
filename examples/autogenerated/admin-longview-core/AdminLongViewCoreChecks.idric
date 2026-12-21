@@ -62,6 +62,12 @@ observe_first : Text → Int32 → Text
 observe_first encoded kind = observe_record encoded kind "task-1" "tab-1" "navigation-1"
   "host-1" "renderer-1" 1 1 1
 
+long_origin_attachment : Number → Text
+long_origin_attachment length =
+  let address = "https://" ++ pack (replicate length '🧰') ++ "/admin"
+      initial = start_record "task-1" "tab-1" "navigation-1" "host-1" address in
+  attach_record initial "renderer-1"
+
 main : IO ()
 main = do
   let initial = start_record "task-1" "tab-1" "navigation-1" "host-1"
@@ -116,6 +122,22 @@ main = do
   let committed = observe_first attached 1
   check "page commit remains unconfirmed without a usable action"
     (same_task committed && field committed 9 ≟ "page-not-confirmed" && field committed 7 ≟ "not-proven")
+  check "attachment snapshot validates without committing a page"
+    (snapshot_is_current attached attached && field attached 9 ≟ "pending")
+  check "attachment snapshot produces the same checked commit"
+    (observe_snapshot attached 1 attached ≟ committed && snapshot_is_current committed attached)
+  check "snapshot path rejects malformed records and unsupported observations"
+    (not (snapshot_is_current attached (attached ++ "\n")) &&
+     not (snapshot_is_current (attached ++ "\n") attached) &&
+     observe_snapshot attached 2 attached ≟ "")
+  let near_limit = long_origin_attachment 1989
+  let at_limit = long_origin_attachment 1991
+  check "snapshot path allows a long Unicode origin with room for the commit"
+    (snapshot_is_current near_limit near_limit &&
+     observe_snapshot near_limit 1 near_limit ≟ observe_first near_limit 1)
+  check "snapshot path retains refusal when the commit exceeds the UTF-8 record bound"
+    (field at_limit 5 ≟ "renderer-1" && not (snapshot_is_current at_limit at_limit) &&
+     observe_snapshot at_limit 1 at_limit ≟ "" && observe_first at_limit 1 ≟ "")
   check "unsupported action kind cannot assert authentication" (observe_first attached 2 ≟ "")
   check "wrong task callback refuses"
     (observe_record attached 1 "task-other" "tab-1" "navigation-1" "host-1" "renderer-1" 1 1 1 ≟ "")
@@ -131,6 +153,11 @@ main = do
     (observe_record attached 1 "task-1" "tab-1" "navigation-1" "host-1" "renderer-1" 2 1 1 ≟ "")
   check "wrong Activity generation refuses"
     (observe_record attached 1 "task-1" "tab-1" "navigation-1" "host-1" "renderer-1" 1 2 1 ≟ "")
+  let other_activity = change_field "activity_generation" "2"
+        (change_field "continuity" "activity-recreation" attached)
+  check "snapshot cannot substitute a different Activity for the same renderer"
+    (counter other_activity 1 ≟ 2 && field other_activity 5 ≟ field attached 5 &&
+     not (snapshot_is_current attached other_activity) && observe_snapshot attached 1 other_activity ≟ "")
   check "wrong renderer generation refuses"
     (observe_record attached 1 "task-1" "tab-1" "navigation-1" "host-1" "renderer-1" 1 1 2 ≟ "")
   let lost = observe_first committed 0
@@ -138,11 +165,18 @@ main = do
     (same_task lost && field lost 5 ≟ "" && field lost 6 ≟ "renderer-replacement" &&
      field lost 8 ≟ "repeat-required" && field lost 9 ≟ "pending" && counter lost 2 ≟ 1)
   check "late commit after loss refuses" (observe_first lost 1 ≟ "")
+  check "snapshot path preserves loss and refuses callbacks after loss"
+    (observe_snapshot committed 0 attached ≟ lost && not (snapshot_is_current lost attached) &&
+     observe_snapshot lost 1 attached ≟ "")
   let replacement = attach_record lost "renderer-2"
   check "replacement advances renderer while preserving task and uncertainty"
     (same_task replacement && counter replacement 2 ≟ 2 && field replacement 7 ≟ "not-proven" &&
      field replacement 8 ≟ "repeat-required")
   check "old renderer cannot commit replacement" (observe_first replacement 1 ≟ "")
+  check "snapshot path rejects stale renderer and accepts the replacement"
+    (not (snapshot_is_current replacement attached) &&
+     observe_snapshot replacement 1 attached ≟ "" &&
+     snapshot_is_current replacement replacement)
   check "replacement renderer commit uses exact current observation"
     (field (observe_record replacement 1 "task-1" "tab-1" "navigation-1" "host-1" "renderer-2" 1 1 2) 9 ≟
       "page-not-confirmed")
@@ -168,6 +202,9 @@ main = do
     (same_task host_renderer && field host_renderer 6 ≟ "host-process-restart" &&
      field host_renderer 7 ≟ "not-proven" && field host_renderer 9 ≟ "pending")
   check "old host observations cannot complete reopened task" (observe_first host_renderer 1 ≟ "")
+  check "snapshot path rejects earlier host and Activity generations"
+    (not (snapshot_is_current host_renderer attached) &&
+     not (snapshot_is_current (attach_record reopened_activity "renderer-2") attached))
   let exhausted = change_field "host_generation" "2147483647"
         (change_field "activity_generation" "2147483647" reopened_host)
   check "generation exhaustion refuses without wrapping" (open_record exhausted "host-3" ≟ "")

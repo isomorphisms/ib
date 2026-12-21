@@ -3,6 +3,7 @@ module IB.LongViewNative
 import Data.Text
 import Data.List
 import Data.List1
+import Data.Maybe
 import IB.LongViewTask
 import IB.LongViewLifecycle
 
@@ -159,21 +160,29 @@ utf8_width character =
   else if ord character < 0x800 then 2
   else if ord character < 0x10000 then 3 else 4
 
-within_manifest_limit : Text → Bool
-within_manifest_limit value =
+manifest_size : Text → Maybe Number
+manifest_size value =
   let characters = unpack value in
-  length characters <= maximum_record_bytes && all unicode_scalar characters &&
-  foldl (\count, character ⇒ count + utf8_width character) 0 characters <= maximum_record_bytes
+    if length characters <= maximum_record_bytes && all unicode_scalar characters
+      then let size = foldl (\count, character ⇒ count + utf8_width character) 0 characters in
+        if size <= maximum_record_bytes then Just size else Nothing
+      else Nothing
 
-read_record : Text → Maybe LongViewTask
-read_record encoded = do
-  admit (within_manifest_limit encoded)
+within_manifest_limit : Text → Bool
+within_manifest_limit value = isJust (manifest_size value)
+
+read_sized_record : Text → Maybe (LongViewTask, Number)
+read_sized_record encoded = do
+  size ← manifest_size encoded
   values ← read_rows record_fields (forget (split (≟ '\n') encoded))
   restored ← read_values values
   -- The existing serializer is canonical. This also refuses alternative
   -- numeric spellings, CRLF or material a permissive line reader might erase.
   admit (serialize_long_view_task restored ≟ encoded)
-  pure restored
+  pure (restored, size)
+
+read_record : Text → Maybe LongViewTask
+read_record encoded = map fst (read_sized_record encoded)
 
 write_result : Maybe LongViewTask → Text
 write_result Nothing = ""
@@ -251,6 +260,40 @@ observe_record : Text → Int32 → Text → Text → Text → Text → Text →
 observe_record encoded kind task tab navigation host renderer host_generation activity_generation renderer_generation =
   write_result (observe_task encoded kind task tab navigation host renderer
     host_generation activity_generation renderer_generation)
+
+-- The platform callbacks already hold an immutable, checked-format
+-- attachment snapshot. Decode its identities together instead of reading
+-- and reserializing the same record separately for each field and counter.
+snapshot_observation : Text → Text → Maybe (LongViewTask, RendererObservation, Number)
+snapshot_observation encoded snapshot = do
+  (task, size) ← read_sized_record encoded
+  observed ← if encoded ≟ snapshot then Just task else read_record snapshot
+  renderer ← observed.renderer_identity
+  admit (observed.activity_generation ≟ task.activity_generation)
+  pure (task, ObservedRenderer observed.task_identity observed.tab_identity
+    observed.navigation_identity observed.host_process_identity observed.host_generation
+    renderer observed.renderer_generation, size)
+
+export
+snapshot_is_current : Text → Text → Bool
+snapshot_is_current encoded snapshot =
+  case snapshot_observation encoded snapshot of
+    Just (task, observation, size) ⇒
+      -- Both admitted native form states survive a page commit unchanged.
+      -- In this codec only the ASCII reconstruction label can grow.
+      let before = length (unpack (reconstruction_text task.reconstruction))
+          after = length (unpack (reconstruction_text reconstructed_page_not_yet_confirmed)) in
+      observes_current_renderer observation task && size + after <= maximum_record_bytes + before
+    Nothing ⇒ False
+
+export
+observe_snapshot : Text → Int32 → Text → Text
+observe_snapshot encoded kind snapshot = write_result $ do
+  (task, observation, _) ← snapshot_observation encoded snapshot
+  case kind of
+    0 ⇒ record_renderer_loss observation task
+    1 ⇒ record_page_commit observation task
+    _ ⇒ Nothing
 
 field_value : LongViewTask → Int32 → Text
 field_value task 0 = identity_text task.task_identity

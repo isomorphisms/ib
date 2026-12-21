@@ -40,7 +40,7 @@ static struct {
     jobject browser;
     jstring record, started_url;
     jclass generated, client, timing, recovery;
-    jmethodID start, open, attach, observe, field, counter;
+    jmethodID start, open, attach, observe, is_current, field, counter;
 } protected_view ← { .store ← { -1, -1, -1 } };
 
 static jmethodID lv_method(JNIEnv *env, const char *owner, const char *name, const char *signature) {
@@ -263,8 +263,10 @@ static int lv_setup(JNIEnv *env, jobject activity) {
     protected_view.attach ← protected_view.open ? (*env)->GetStaticMethodID(env, generated, "longview_attach",
         "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") : NULL;
     protected_view.observe ← protected_view.attach ? (*env)->GetStaticMethodID(env, generated, "longview_observe",
-        "(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;III)Ljava/lang/String;") : NULL;
-    protected_view.field ← protected_view.observe ? (*env)->GetStaticMethodID(env, generated, "longview_field",
+        "(Ljava/lang/String;ILjava/lang/String;)Ljava/lang/String;") : NULL;
+    protected_view.is_current ← protected_view.observe ? (*env)->GetStaticMethodID(env, generated, "longview_is_current",
+        "(Ljava/lang/String;Ljava/lang/String;)I") : NULL;
+    protected_view.field ← protected_view.is_current ? (*env)->GetStaticMethodID(env, generated, "longview_field",
         "(Ljava/lang/String;I)Ljava/lang/String;") : NULL;
     protected_view.counter ← protected_view.field ? (*env)->GetStaticMethodID(env, generated, "longview_counter",
         "(Ljava/lang/String;I)I") : NULL;
@@ -345,22 +347,18 @@ static jstring lv_snapshot(JNIEnv *env, jobject observer) {
 }
 
 static jstring lv_observed(JNIEnv *env, jstring snapshot, jint kind) {
-    if (!lv_nonempty(env, snapshot) || !protected_view.record) return NULL;
-    jstring task ← lv_field(env, snapshot, 0), tab ← lv_field(env, snapshot, 1);
-    jstring navigation ← lv_field(env, snapshot, 2), host ← lv_field(env, snapshot, 4);
-    jstring renderer ← lv_field(env, snapshot, 5);
-    jint host_generation ← lv_counter(env, snapshot, 0), activity_generation ← lv_counter(env, snapshot, 1);
-    jint renderer_generation ← lv_counter(env, snapshot, 2);
-    return task && tab && navigation && host && renderer && !(*env)->ExceptionCheck(env) ?
+    return lv_nonempty(env, snapshot) && protected_view.record ?
         (*env)->CallStaticObjectMethod(env, protected_view.generated, protected_view.observe,
-            protected_view.record, kind, task, tab, navigation, host, renderer,
-            host_generation, activity_generation, renderer_generation) : NULL;
+            protected_view.record, kind, snapshot) : NULL;
 }
 
 static int lv_current(JNIEnv *env, jobject self, jobject web) {
     if (protected_view.broken || !protected_view.visible || !lv_main_thread(env) || !protected_view.browser ||
         (web && !(*env)->IsSameObject(env, web, protected_view.browser))) return 0;
-    return lv_nonempty(env, lv_observed(env, lv_snapshot(env, self), 1));
+    jstring snapshot ← lv_snapshot(env, self);
+    return lv_nonempty(env, snapshot) && protected_view.record &&
+        (*env)->CallStaticIntMethod(env, protected_view.generated, protected_view.is_current,
+            protected_view.record, snapshot) == 1 && !(*env)->ExceptionCheck(env);
 }
 
 /* Android's commit/finish/error callbacks carry a URL but no immutable

@@ -196,9 +196,13 @@ longview_attach : Text → Text → Text
 longview_attach encoded renderer = IB.LongViewNative.attach_record encoded renderer
 
 %export "dex:longview_observe"
-longview_observe : Text → Int32 → Text → Text → Text → Text → Text → Int32 → Int32 → Int32 → Text
-longview_observe encoded kind task tab navigation host renderer host_generation activity_generation renderer_generation =
-  IB.LongViewNative.observe_record encoded kind task tab navigation host renderer host_generation activity_generation renderer_generation
+longview_observe : Text → Int32 → Text → Text
+longview_observe encoded kind snapshot = IB.LongViewNative.observe_snapshot encoded kind snapshot
+
+%export "dex:longview_is_current"
+longview_is_current : Text → Text → Int32
+longview_is_current encoded snapshot =
+  if IB.LongViewNative.snapshot_is_current encoded snapshot then 1 else 0
 
 %export "dex:longview_field"
 longview_field : Text → Int32 → Text

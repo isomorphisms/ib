@@ -63,9 +63,13 @@ if (activity_status !== 0) { cat "$evidence/activity-compiler.txt"; exit "$activ
 if rg -n '(^Error:|INTERNAL ERROR|compiling hole)' "$evidence/activity-compiler.txt" { cat "$evidence/activity-compiler.txt"; exit 1 }
 test -s "$evidence/activity.dex"
 java -jar "$baksmali" disassemble "$evidence/activity.dex" -o "$evidence/activity-decoded"
-for declaration in longview_start longview_open longview_attach longview_observe longview_field longview_counter {
+for declaration in longview_start longview_open longview_attach longview_field longview_counter {
   rg -q -F ".method public static $declaration(" "$evidence/activity-decoded/Idric/Generated.smali"
 }
+rg -q -x -F '.method public static longview_observe(Ljava/lang/String;ILjava/lang/String;)Ljava/lang/String;' \
+  "$evidence/activity-decoded/Idric/Generated.smali"
+rg -q -x -F '.method public static longview_is_current(Ljava/lang/String;Ljava/lang/String;)I' \
+  "$evidence/activity-decoded/Idric/Generated.smali"
 rg -q -F 'Lorg/isomorphisms/ib/LongViewBridge;->open(' "$evidence/activity-decoded/Idric/Generated.smali"
 rg -q -F 'Lorg/isomorphisms/ib/LongViewBridge;->resume(' "$evidence/activity-decoded/Idric/Generated.smali"
 rg -q -F 'Lorg/isomorphisms/ib/LongViewBridge;->detach(' "$evidence/activity-decoded/Idric/Generated.smali"
