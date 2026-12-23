@@ -1,0 +1,60 @@
+#!/usr/bin/env grease
+if (len(ARGV) !== 3) {
+  echo 'usage: grease verify.grease ABSOLUTE_IB_LOCAL_HTML ABSOLUTE_FIXTURE ABSOLUTE_FRESH_EVIDENCE' >&2
+  exit 2
+}
+var command = ARGV[0]
+var fixture = ARGV[1]
+var evidence = ARGV[2]
+for path in "$command" "$fixture" "$evidence" {
+  if (path[0] !== '/') { echo 'FAIL absolute paths required' >&2; exit 2 }
+}
+test -x "$command"
+test -f "$fixture"
+if test -e "$evidence" { echo 'FAIL evidence already exists' >&2; exit 1 }
+mkdir "$evidence"
+
+cp "$fixture" "$evidence/positive.html"
+"$command" "$evidence/positive.html" > "$evidence/static.actual"
+"$command" --fieldmouse "$evidence/positive.html" > "$evidence/active.actual"
+cmp "$fixture" "$evidence/positive.html"
+printf '%s\n' 'title: Local reading test' "url: $evidence/positive.html" \
+  '# Document status' 'Waiting for the script' 'Keep this paragraph.' > "$evidence/static.expected"
+printf '%s\n' 'title: Local reading test' "url: $evidence/positive.html" \
+  '# Document status' 'Fieldmouse ran: <a> & done.' 'Keep this paragraph.' > "$evidence/active.expected"
+cmp "$evidence/static.expected" "$evidence/static.actual"
+cmp "$evidence/active.expected" "$evidence/active.actual"
+
+proc expect_refusal(name, message) {
+  try { "$command" --fieldmouse "$evidence/$name.html" > "$evidence/$name.actual" 2> "$evidence/$name.stderr" }
+  var status = _error.code
+  test "$status" -ne 0
+  test ! -s "$evidence/$name.actual"
+  grep -Fq "$message" "$evidence/$name.stderr"
+}
+
+printf '%s\n' '<p id="status">Unchanged</p><script>' \
+  'document.getElementById("status").textContent = "Must not appear";' \
+  'document.getElementById("absent").textContent = "Refuse";' '</script>' > "$evidence/refuse.html"
+expect_refusal refuse "page-script element not found: 'absent'"
+
+printf '%s\n' '<p id="status">Unchanged</p><script src="network.js"></script>' > "$evidence/external.html"
+expect_refusal external 'Only inline classic scripts are supported'
+
+printf '%s\n' '<script>document.getElementById("status").textContent = "Too early";</script>' \
+  '<p id="status">Waiting</p>' > "$evidence/late.html"
+expect_refusal late "page-script element not found: 'status'"
+
+printf '%s\n' '<p id="status">Waiting</p><!-- <script>unsupported();</script> -->' \
+  '<script>document.getElementById("status").textContent = "Finished";</script>' > "$evidence/comment.html"
+"$command" --fieldmouse "$evidence/comment.html" > "$evidence/comment.actual"
+printf '%s\n' 'title: ' "url: $evidence/comment.html" 'Finished' > "$evidence/comment.expected"
+cmp "$evidence/comment.expected" "$evidence/comment.actual"
+
+try { "$command" --fieldmouse > "$evidence/usage.actual" 2> "$evidence/usage.stderr" }
+var usage_status = _error.code
+test "$usage_status" -ne 0
+test ! -s "$evidence/usage.actual"
+grep -Fq 'usage: ib-local-html [--fieldmouse] FILE' "$evidence/usage.stderr"
+
+printf '\033[32mPASS\033[0m static and Fieldmouse projections, literal markup, document order and atomic refusal\n'

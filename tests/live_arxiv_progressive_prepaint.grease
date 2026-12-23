@@ -8,8 +8,25 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
+# Inspect exactly the source handed to the renderer. The site's header and
+# contents list can push the paper's first H1 beyond the 16 KiB prefix.
+. "$repository_root/lib/scientific_media.grease"
+fetch_preferred_arxiv_document 2203.11355 "$work_directory/source"
+test "$(source_kind_from_harvest_directory "$work_directory/source")" = html
+IB_ARXIV_PREPAINT_HTML=$(source_document_from_harvest_directory "$work_directory/source")
+IB_ARXIV_PREPAINT_RESOLVED_URL=$(source_url_from_harvest_directory "$work_directory/source")
+export IB_ARXIV_PREPAINT_HTML IB_ARXIV_PREPAINT_RESOLVED_URL
+heading_start=$(LC_ALL=C grep -aiboE '<h1[[:space:]>]' "$IB_ARXIV_PREPAINT_HTML" | head -1 | cut -d: -f1)
+heading_close=$(LC_ALL=C grep -aiboF '</h1>' "$IB_ARXIV_PREPAINT_HTML" | head -1 | cut -d: -f1)
+test -n "$heading_start" && test -n "$heading_close" || exit 1
+test "$heading_start" -lt "$heading_close"
+heading_end=$((heading_close + 5))
+test "$heading_end" -le 32768
+printf 'paper H1 byte range [%s,%s)\n' "$heading_start" "$heading_end"
+
 output="$work_directory/prepaint.txt"
-export IB_ARXIV_PREPAINT_PREFIXES='4096 16384 32768'
+IB_ARXIV_PREPAINT_PREFIXES=$(printf '%s\n' 4096 16384 "$heading_end" 32768 | sort -nu)
+export IB_ARXIV_PREPAINT_PREFIXES
 sh "$repository_root/bin/prepaint_arxiv_progressively.grease" 2203.11355 > "$output"
 
 stage_output() {
@@ -22,24 +39,46 @@ stage_output() {
   ' "$output"
 }
 
-stage_output 4096 > "$work_directory/4096.txt"
-stage_output 16384 > "$work_directory/16384.txt"
-stage_output 32768 > "$work_directory/32768.txt"
+for stage in $IB_ARXIV_PREPAINT_PREFIXES; do
+  stage_output "$stage" > "$work_directory/$stage.txt"
+  grep -Fx "stage-input-bytes=$stage" "$work_directory/$stage.txt" >/dev/null
+  grep -Fx 'prepaint-width-bounded=True' "$work_directory/$stage.txt" >/dev/null
+done
+
+# Keep the live paper's byte cutoffs and expected content fixed. Report
+# the failing stage before the exit trap removes the temporary output.
+expect_stage_text() {
+  if grep "$1" "$2" "$work_directory/$3.txt" >/dev/null; then
+    return 0
+  fi
+  printf 'Missing %s at the %s-byte stage\n' "$2" "$3" >&2
+  grep -E '^(stage-|information-|prepaint-width|# |Neural networks)' "$work_directory/$3.txt" |
+    cut -c 1-160 | head -n 16 >&2
+  return 1
+}
 
 grep -Fx 'source-kind=html' "$output" >/dev/null
 grep -Fx 'heavyweight-renderer-invocations=0' "$output" >/dev/null
-grep -Fx 'stage-input-bytes=4096' "$output" >/dev/null
-grep -Fx 'stage-input-bytes=16384' "$output" >/dev/null
-grep -Fx 'stage-input-bytes=32768' "$output" >/dev/null
-grep -F 'information-title=Origami in N dimensions' "$work_directory/4096.txt" >/dev/null
-grep -F '# Origami in N dimensions' "$work_directory/16384.txt" >/dev/null
-grep -Fx '# Abstract' "$work_directory/32768.txt" >/dev/null
-grep -F 'Neural networks can implement arbitrary functions.' "$work_directory/32768.txt" >/dev/null
-! grep -F 'initializeReadingPreferences' "$output" >/dev/null
-test "$(grep -c '^prepaint-width-bounded=True$' "$output")" -eq 3
-
+expect_stage_text -F 'information-title=Origami in N dimensions' 4096
+expect_stage_text -F '# Origami in N dimensions' "$heading_end"
+if test "$heading_end" -le 16384; then
+  expect_stage_text -F '# Origami in N dimensions' 16384
+elif test "$heading_start" -ge 16384; then
+  if grep -F '# Origami in N dimensions' "$work_directory/16384.txt" >/dev/null; then
+    printf 'Paper heading appeared before its source bytes\n' >&2
+    exit 1
+  fi
+  expect_stage_text -Fx 'link: Abstract -> #abstract1' 16384
+fi
+expect_stage_text -F '# Origami in N dimensions' 32768
+expect_stage_text -Fx '# Abstract' 32768
+expect_stage_text -F 'Neural networks can implement arbitrary functions.' 32768
+if grep -F 'initializeReadingPreferences' "$output" >/dev/null; then
+  printf 'A script was exposed as readable content\n' >&2
+  exit 1
+fi
 document_bytes=$(sed -n 's/^document-bytes=//p' "$output")
 test "$document_bytes" -gt 32768
 
-printf 'live arXiv progressive pre-paint: title at 4 KiB, paper heading at 16 KiB, abstract at 32 KiB of %s bytes\n' \
-  "$document_bytes"
+printf 'live arXiv progressive pre-paint: title at 4 KiB, paper heading at %s bytes, abstract at 32 KiB of %s bytes\n' \
+  "$heading_end" "$document_bytes"
