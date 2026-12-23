@@ -61,6 +61,8 @@ typedef struct {
     char verified_sha256[65];
     ib_reader_checkpoint work;
     int outcome, recovering, replaced_restore;
+    int acknowledged;
+    const char *notice_after_restore; /* Static text owned by this restore only. */
     char id[IB_READER_REQUEST_ID_CAP + 1U], url[2049];
     ib_reader_index index;
     ib_reader_source source;
@@ -617,6 +619,7 @@ Java_org_isomorphisms_ib_ReaderBridge_acknowledge(JNIEnv *e, jclass type, jstrin
         application.presented_epoch = job->epoch;
         strcpy(application.presented.source_id, job->id);
         application.presented.generation = ok ? job->source_generation : 0;
+        job->acknowledged ← ok;
         application.presented.block = 0;
         if (frame_trace.callback) (*e)->DeleteWeakGlobalRef(e, frame_trace.callback);
         frame_trace.callback = NULL;
@@ -656,7 +659,8 @@ Java_org_isomorphisms_ib_ReaderBridge_refused(JNIEnv *e, jclass type, jstring id
 }
 
 static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, jint generation,
-                        jstring journal, const ib_reader_checkpoint *saved, jstring verified_digest) {
+                        jstring journal, const ib_reader_checkpoint *saved, jstring verified_digest,
+                        const char *notice_after_restore) {
     reader_job *job = calloc(1, sizeof(*job));
     if (!job) return -1;
     atomic_init(&job->references, 1);
@@ -664,6 +668,7 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
     ib_reader_source_init(&job->source);
     for (unsigned i = 0; i < IB_DOM_MAX_TARGETS; ++i) ib_reader_source_init(&job->targets[i].source);
     job->retained = retained;
+    job->notice_after_restore ← notice_after_restore;
     int ok = saved ? 1 : retained == 1 ? last_source(job, 0) == 0 : retained == 2 ?
         generation > 0 && ascii(e, id, job->id, sizeof(job->id)) &&
         journal_text(e, journal, job->index.journal) :
@@ -743,7 +748,7 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
 }
 
 static int enqueue(JNIEnv *e, jstring url_text, int retained, jstring id, jint generation, jstring journal) {
-    return enqueue_read(e, url_text, retained, id, generation, journal, NULL, NULL);
+    return enqueue_read(e, url_text, retained, id, generation, journal, NULL, NULL, NULL);
 }
 
 /* Only the UI thread selects work. The reader may browse its verified local
@@ -782,7 +787,7 @@ static int recover_read(JNIEnv *e, int restore) {
             if (!strcmp(work.phase, "waiting") &&
                 (ib_shizuku_client_display(&uid) != IB_SHIZUKU_AUTHORIZED || uid != 2000))
                 status = 3;
-            else return !enqueue_read(e, NULL, 0, NULL, 0, NULL, &work, NULL) ? 4 : 7;
+            else return !enqueue_read(e, NULL, 0, NULL, 0, NULL, &work, NULL, NULL) ? 4 : 7;
         }
     }
     if (restore) {
@@ -842,7 +847,7 @@ Java_org_isomorphisms_ib_ReaderBridge_openVerified(JNIEnv *e, jclass type, jstri
                                                  jint generation, jstring journal,
                                                  jstring digest, jstring resolved) {
     (void)type;
-    return digest && resolved ? enqueue_read(e, resolved, 2, id, generation, journal, NULL, digest) : -1;
+    return digest && resolved ? enqueue_read(e, resolved, 2, id, generation, journal, NULL, digest, NULL) : -1;
 }
 
 JNIEXPORT jint JNICALL
@@ -1601,6 +1606,7 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
     jobject activity = current && application.activity ? (*e)->NewLocalRef(e, application.activity) : NULL;
     pthread_mutex_unlock(&application.mutex);
     if (current && ib_longview_surface_visible(e, activity)) current = 0;
+    const char *deferred_notice ← NULL;
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "source completion current=%d activity=%d result=%d bytes=%zu",
         current, activity != NULL, job ? job->result : -1, job ? job->source.byte_count : 0U);
     if (current && activity && !job->retained)
@@ -1685,7 +1691,20 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
             message = "The document layout failed. The committed source is retained for retry.";
         if (job->storage_full)
             message = "Insufficient free storage. Saved pages are intact. Free space and retry.";
-        jstring reason = (*e)->NewStringUTF(e, message);
+        if (ib_reader_restore_before_notice(job->retained, job->replaced_restore, job->outcome, job->storage_full))
+            deferred_notice ← message;
+        else {
+            jstring reason = (*e)->NewStringUTF(e, message);
+            if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
+        }
+    }
+    /* Only the restore that actually presented its title and body can
+     * report the original failure. A newer selection wins without a notice. */
+    if (current && activity && job->notice_after_restore && job->acknowledged && !(*e)->ExceptionCheck(e)) {
+        pthread_mutex_lock(&application.mutex);
+        int owned ← current_job_locked(job);
+        pthread_mutex_unlock(&application.mutex);
+        jstring reason ← owned ? (*e)->NewStringUTF(e, job->notice_after_restore) : NULL;
         if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
     }
     /* Refused network documents are terminal. On a cold recovery the
@@ -1693,7 +1712,13 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
     int fallback = current && job && (job->recovering || job->replaced_restore) &&
         !strcmp(job->work.phase, "refused");
     retire_job(e, job, 1);
-    if (fallback) (void)enqueue(e, NULL, 1, NULL, 0, NULL);
+    if (deferred_notice) {
+        if (enqueue_read(e, NULL, IB_READER_RESTORE, NULL, 0, NULL, NULL, NULL, deferred_notice) &&
+                ib_reader_activity_current(e, activity)) {
+            jstring reason ← (*e)->NewStringUTF(e, deferred_notice);
+            if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
+        }
+    } else if (fallback) (void)enqueue(e, NULL, 1, NULL, 0, NULL);
     if (anchor) AIBinder_decStrong(anchor);
     (*e)->PopLocalFrame(e, NULL);
 }

@@ -100,11 +100,23 @@ proc counts(label, expected, pages) {
 }
 var number = 0
 proc ui(label) {
-  setglobal number = number + 1
-  var remote = "/data/local/tmp/ib-guard-$host-$number.xml"
-  actor uiautomator dump "$remote" > "$evidence/$label.dump"
-  device exec-out cat "$remote" | tr '<' '\n' > "$evidence/$label.ui"
-  rg -q -F "resource-id=\"$app:id/cancel_button\"" "$evidence/$label.ui"
+  # During WebView startup the dump command can exit successfully with
+  # a null accessibility root and no XML. Retry only the observation.
+  for sample in @(seq 1 6) {
+    setglobal number = number + 1
+    var remote = "/data/local/tmp/ib-guard-$host-$number.xml"
+    try { actor uiautomator dump "$remote" >> "$evidence/$label.dump" 2>&1 }
+    if (_error.code === 0) {
+      try { device exec-out cat "$remote" | tr '<' '\n' > "$evidence/$label.ui" }
+      if (_error.code === 0) {
+        if rg -q -F "resource-id=\"$app:id/cancel_button\"" "$evidence/$label.ui" { return 0 }
+      }
+    }
+    sleep 0.2
+  }
+  cat "$evidence/$label.dump" >&2
+  echo "FAIL $label could not observe an IB accessibility root" >&2
+  exit 1
 }
 proc tap(label, needle) {
   for attempt in @(seq 1 5) {
@@ -120,8 +132,16 @@ proc tap(label, needle) {
 }
 proc control(name) { tap "$name" "resource-id=\"$app:id/$name\"" }
 proc warning(label) {
-  ui "$label"
-  rg -F "resource-id=\"$app:id/protected_status\"" "$evidence/$label.ui" | rg -F 'Protected change #2 unresolved.'
+  for attempt in @(seq 1 5) {
+    ui "$label"
+    if awk -v app="$app" '
+        index($0, "resource-id=\"" app ":id/protected_status\"") &&
+        index($0, "Protected change #2 unresolved.") { valid++ }
+        END { exit (valid!=1) }
+      ' "$evidence/$label.ui" { return 0 }
+  }
+  echo "FAIL $label missing warning about unresolved protected change #2" >&2
+  exit 1
 }
 proc selector(label) {
   device exec-out cat "$state/longview-current" > "$evidence/$label.selector"
@@ -165,10 +185,14 @@ selector submitted
 var task = $(sed -n '2p' "$evidence/submitted.selector")
 journal submitted "$task"
 # Stop only a uniquely attributed isolated renderer while retaining IB.
-var sandbox = $(device shell dumpsys activity services | tr -d '\r' | renderer "$host")
+device shell dumpsys activity services | tr -d '\r' > "$evidence/bound-services.txt"
+var sandbox = $(renderer "$host" < "$evidence/bound-services.txt")
 printf '%s\n' "$sandbox" | rg -x '[1-9][0-9]*' > "$evidence/renderer.pid"
-device shell ps -A -o PID,UID,NAME | tr -d '\r' |
-  awk -v pid="$sandbox" '$1==pid && $2>=90000 && $2<100000 && /sandboxed_process/{n++} END{exit n!=1}'
+device shell ps -A -o PID,NAME | tr -d '\r' > "$evidence/renderer.processes"
+awk -v pid="$sandbox" '$1==pid && /sandboxed_process/{n++} END{exit n!=1}' "$evidence/renderer.processes"
+device shell cat "/proc/$sandbox/status" | tr -d '\r' > "$evidence/renderer.status"
+awk '$1=="Uid:" && $2>=90000 && $2<100000 && $2==$3 && $3==$4 && $4==$5 {n++}
+     END {exit n!=1}' "$evidence/renderer.status"
 device shell kill -9 "$sandbox"
 for attempt in @(seq 1 100) {
   device exec-out cat "$state/tasks/$task/task.txt" > "$evidence/renderer-loss.task"

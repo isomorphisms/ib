@@ -57,6 +57,13 @@ build_restore restore "$driver"
 "$evidence/restore" "$evidence/restore-arena" > "$evidence/restore.txt"
 rg -xF 'PASS explicit Read during restore, late PFD and presentation refused, waiting read protected' "$evidence/restore.txt"
 rg -xF 'PASS offline history supersedes resume without losing the waiting read' "$evidence/restore.txt"
+rg -xF 'PASS failed replacement restores before reporting and yields to newer choices' "$evidence/restore.txt"
+sed 's/return kind == IB_READER_ACQUIRE && replaced_restore/return kind == IB_READER_RESTORE \&\& replaced_restore/' "$driver" > "$evidence/missed-fallback.c"
+build_restore missed-fallback "$evidence/missed-fallback.c"
+try { "$evidence/missed-fallback" "$evidence/missed-fallback-arena" > "$evidence/missed-fallback.log" 2>&1 }
+if (_error.code !== 134) { echo 'FAIL manual transport fallback missed expected abort' >&2; exit 1 }
+rg -F 'Assertion' "$evidence/missed-fallback.log" | rg -F 'ib_reader_restore_before_notice(IB_READER_ACQUIRE, 1, IB_WORK_MANUAL, 0)'
+printf 'missed-fallback\tREJECTED\n' >> "$evidence/controls.tsv"
 sed 's/ || requested == IB_READER_DESTINATION//' "$driver" > "$evidence/busy-history.c"
 build_restore busy-history "$evidence/busy-history.c"
 try { "$evidence/busy-history" "$evidence/busy-history-arena" > "$evidence/busy-history.log" 2>&1 }

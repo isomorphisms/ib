@@ -46,6 +46,18 @@ int main(int argc, char **argv) {
     assert(!ib_reader_may_present(5, 5, restoring, requested));
     assert(ib_reader_may_present(5, 5, requested, requested));
     assert(!ib_reader_may_present(5, 6, requested, requested));
+    assert(ib_reader_restore_before_notice(IB_READER_ACQUIRE, 1, IB_WORK_MANUAL, 0));
+    assert(!ib_reader_restore_before_notice(IB_READER_ACQUIRE, 0, IB_WORK_MANUAL, 0));
+    assert(!ib_reader_restore_before_notice(IB_READER_ACQUIRE, 1, IB_WORK_WAIT, 0));
+    assert(!ib_reader_restore_before_notice(IB_READER_ACQUIRE, 1, IB_WORK_READY, 0));
+    assert(!ib_reader_restore_before_notice(IB_READER_ACQUIRE, 1, IB_WORK_MANUAL, 1));
+    assert(!ib_reader_restore_before_notice(IB_READER_RESTORE, 1, IB_WORK_MANUAL, 0));
+    uint32_t fallback ← ib_reader_next_navigation(requested, IB_READER_IDLE, IB_READER_RESTORE);
+    uint32_t newer ← ib_reader_next_navigation(fallback, IB_READER_RESTORE, IB_READER_ACQUIRE);
+    assert(fallback == 3 && newer == 4 && ib_reader_may_present(5, 5, fallback, fallback));
+    assert(!ib_reader_may_present(5, 5, fallback, newer));
+    assert(!ib_reader_may_present(5, 6, fallback, fallback));
+    puts("PASS failed replacement restores before reporting and yields to newer choices");
 
     ib_reader_source old;
     ib_reader_source_init(&old);

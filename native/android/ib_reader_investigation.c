@@ -19,6 +19,13 @@ uint32_t ib_reader_next_navigation(uint32_t selected, int active, int requested)
     return selected + 1U;
 }
 
+/* A failed transport can exhaust the automatic attempts before the user
+ * ever saw the old page. Restore only the committed selection, never the
+ * manual network request. A waiting read has its own recovery path. */
+int ib_reader_restore_before_notice(int kind, int replaced_restore, int outcome, int storage_full) {
+    return kind == IB_READER_ACQUIRE && replaced_restore && outcome == IB_WORK_MANUAL && !storage_full;
+}
+
 int ib_reader_worker_layout(int result, int is_dom, int needs_browser, int browser_started) {
     return result == 0 && !is_dom && !needs_browser && !browser_started;
 }

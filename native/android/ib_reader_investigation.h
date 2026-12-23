@@ -26,6 +26,7 @@ enum { IB_WORK_ERROR = -1, IB_WORK_READY = 0, IB_WORK_WAIT = 1,
 enum { IB_READER_IDLE = -1, IB_READER_ACQUIRE = 0, IB_READER_RESTORE = 1,
        IB_READER_DESTINATION = 2, IB_READER_RECOVER = 3 };
 uint32_t ib_reader_next_navigation(uint32_t selected, int active, int requested);
+int ib_reader_restore_before_notice(int kind, int replaced_restore, int outcome, int storage_full);
 /* A verified ordinary HTTP source can use the copied Paint on the worker.
  * Browser acquisition and DOM projections keep their own callbacks. */
 int ib_reader_worker_layout(int result, int is_dom, int needs_browser, int browser_started);
