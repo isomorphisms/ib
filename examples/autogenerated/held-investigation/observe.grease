@@ -258,13 +258,15 @@ proc document(label, body) {
   }
   for attempt in @(seq 1 8) {
     sample_ui "$label"
-    if rg -F "resource-id=\"$app:id/reader_title\"" "$evidence/$label.ui" | rg -q -F "text=\"$title\"" {
-      if rg -F "resource-id=\"$app:id/reader_body\"" "$evidence/$label.ui" | rg -q -F "$text" {
-        if (body === 'chart') {
-          rg -F "resource-id=\"$app:id/reader_body\"" "$evidence/$label.raw" | rg -F '  C     G7' | rg -F 'one     two'
-        }
-        return 0
+    if awk -v app="$app" -v title="$title" -v body="$text" '
+      index($0, "resource-id=\"" app ":id/reader_title\"") && index($0, "text=\"" title "\"") { found_title=1 }
+      index($0, "resource-id=\"" app ":id/reader_body\"") && index($0, body) { found_body=1 }
+      END { exit !(found_title && found_body) }
+    ' "$evidence/$label.ui" {
+      if (body === 'chart') {
+        rg -F "resource-id=\"$app:id/reader_body\"" "$evidence/$label.raw" | rg -F '  C     G7' | rg -F 'one     two'
       }
+      return 0
     }
   }
   echo "FAIL $label expected visible $title document" >&2
@@ -274,7 +276,8 @@ proc checkpoint(label, phase, attempts, address) {
   var record = "$evidence/$label.task"
   for attempt in @(seq 1 200) {
     device exec-out cat "$arena/investigation" > "$record"
-    if test "$(sed -n '7p' "$record")" = "$phase" {
+    var observed_phase = $(sed -n '7p' "$record")
+    if (observed_phase === phase) {
       validate "$record" "$phase" "$attempts" "$address"
       return 0
     }
@@ -359,7 +362,8 @@ proc reader_timings(label, process) {
 proc await_reflow {
   for attempt in @(seq 1 80) {
     reader_timings reflow chart
-    if checked_reflow "$evidence/before-reflow.timing" "$evidence/reflow.timing" {
+    try { checked_reflow "$evidence/before-reflow.timing" "$evidence/reflow.timing" }
+    if (_error.code === 0) {
       device shell dumpsys gfxinfo "$app" framestats > "$evidence/frames.txt"
       return 0
     }
@@ -525,7 +529,8 @@ tap_history after-protected "resource-id=\"$app:id/workbench_button\""
 sample_ui visits
 tap_history visits "resource-id=\"$app:id/visits_query\""
 shell_user input text river
-if device shell dumpsys input_method | rg 'mInputShown=true' > /dev/null { shell_user input keyevent KEYCODE_BACK }
+device shell dumpsys input_method > "$evidence/visits.keyboard"
+if rg -q 'mInputShown=true' "$evidence/visits.keyboard" { shell_user input keyevent KEYCODE_BACK }
 sample_ui query
 rg -F "resource-id=\"$app:id/visits_query\"" "$evidence/query.ui" | rg -i -F 'text="river"'
 tap_history query "resource-id=\"$app:id/visits_find\""
@@ -533,9 +538,10 @@ for attempt in @(seq 1 8) {
   sample_ui matches
   if rg -F 'Matching visits, newest first' "$evidence/matches.ui" { break }
 }
-rg -F 'class="android.widget.Button"' "$evidence/matches.ui" | rg -F 'River song' |
+rg -F 'class="android.widget.Button"' "$evidence/matches.ui" > "$evidence/matches.buttons"
+rg -F 'River song' "$evidence/matches.buttons" |
   rg -F 'http://10.0.2.2:18491/' | rg -F "Generation $chart_generation " | rg -F 'G7'
-if rg -F 'class="android.widget.Button"' "$evidence/matches.ui" | rg 'Reader (One|Two)|D7' { exit 1 }
+if rg 'Reader (One|Two)|D7' "$evidence/matches.buttons" { exit 1 }
 tap_history matches 'River song'
 document archived chart
 var expected_index = "$evidence/chart-expected.prefix"

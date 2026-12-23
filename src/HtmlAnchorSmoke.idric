@@ -147,6 +147,17 @@ legacy_refused head = case legacy_read "UNOBSERVED" head of
   Left _ ⇒ True
   Right _ ⇒ False
 
+-- The same octets with and without a transport charset reach different
+-- refusal points. Neither may replace a previously displayed document.
+binary_refusal : Text → Text → Bool
+binary_refusal charset expected =
+  let bytes = pack (map chr [0, 255, 1, 66, 73, 78])
+      response = { mime_type := "application/octet-stream", charset := charset,
+                   utf8_decoded := False } (fixture_evidence_for bytes) in
+  case decode_committed_html_source response bytes of
+    Left reason ⇒ reason ≟ expected
+    Right _ ⇒ False
+
 legacy_charset : Bool
 legacy_charset =
   let meta = "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=iso-8859-1\">"
@@ -216,7 +227,9 @@ html_anchor_cases = do
   let measured = case (measured_cases promptly, measured_cases evenly) of
         (Right True, Right True) ⇒ True
         _ ⇒ False
-  let passed = passages && decoder_cases && breaks && legacy_charset && measured && case result of
+  let binaries = binary_refusal "UNOBSERVED" "unsupported-charset" &&
+        binary_refusal "utf-8" "unsupported-mime"
+  let passed = passages && decoder_cases && breaks && legacy_charset && binaries && measured && case result of
         Left _ ⇒ False
         Right value ⇒ value
   putStrLn (show passed)

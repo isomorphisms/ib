@@ -34,7 +34,11 @@ decode_committed_html_source evidence html =
   do
     admitted ← if evidence.charset ≟ "utf-8" || evidence.charset ≟ "UTF-8"
       then convert_admitted_html evidence html
-      else if evidence.charset /= "UNOBSERVED" && not (windows_1252_label evidence.charset) then Left "unsupported-charset"
+      -- Only an HTML response with no transport charset may supply its
+      -- encoding in the head. Never inspect unlabelled binary bytes as HTML.
+      else if not (windows_1252_label evidence.charset) &&
+          not (evidence.charset ≟ "UNOBSERVED" && evidence.mime_type ≟ "text/html")
+        then Left "unsupported-charset"
       else do
         octets ← source_octet_carrier html
         convert_committed_html_octets evidence octets

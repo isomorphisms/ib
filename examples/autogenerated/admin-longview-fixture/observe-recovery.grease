@@ -82,7 +82,8 @@ fork { exec "$evidence/server" 18493 "$fixture" > "$evidence/server.log" 2> "$ev
 setglobal pid = $!
 proc barrier(event, count) {
   for step in @(seq 1 200) {
-    if test "$(awk -v key="$event" '$0==key{n++} END{print n+0}' "$evidence/server.log")" = "$count" { return 0 }
+    var observed = $(awk -v key="$event" '$0==key{n++} END{print n+0}' "$evidence/server.log")
+    if (observed === count) { return 0 }
     sleep 0.1
   }
   echo "FAIL fixture barrier $event" >&2
@@ -146,7 +147,8 @@ for group in 1 2 3 4 5 6 {
   actor input keyevent 67 67 67 67 67 67 67 67 67 67
 }
 actor input text "$origin/verify"
-if device shell dumpsys input_method | rg 'mInputShown=true' > /dev/null { actor input keyevent KEYCODE_BACK }
+device shell dumpsys input_method > "$evidence/address.keyboard"
+if rg -q 'mInputShown=true' "$evidence/address.keyboard" { actor input keyevent KEYCODE_BACK }
 ui address
 rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/address.ui" | rg -F "text=\"$origin/verify\""
 control protected_open_button
