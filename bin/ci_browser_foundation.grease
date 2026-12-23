@@ -122,6 +122,10 @@ exercise_core() {
 
 exercise_workbench() {
   cd "$repository_root"
+  sh -n lib/durable_object_store.grease
+  sh -n tests/test_durable_object_store.grease
+  # Inherited POSIX compatibility execution; this is not a Grease runtime receipt.
+  IB_STORE_TEST_SHELL=sh sh tests/test_durable_object_store.grease
   sh -n tests/test_real_world_url_fixture.grease
   sh tests/test_real_world_url_fixture.grease
 
@@ -156,6 +160,9 @@ exercise_information() {
   cd "$repository_root"
   src/build/exec/ib-information-smoke | tee /tmp/ib-information-smoke.txt
   grep -Fx 'information-title=Build console' /tmp/ib-information-smoke.txt
+  grep -Fx 'html-entities-decode-once=True' /tmp/ib-information-smoke.txt
+  grep -Fx 'plain-entities-stay-literal=True' /tmp/ib-information-smoke.txt
+  grep -Fx 'anchor-after-entities=True' /tmp/ib-information-smoke.txt
   grep -Fx 'early-table-header=True' /tmp/ib-information-smoke.txt
   grep -Fx 'early-table-data=True' /tmp/ib-information-smoke.txt
   grep -Fx 'full-link=True' /tmp/ib-information-smoke.txt

@@ -5,19 +5,17 @@ import IB.Prepaint
 
 %default total
 
-escape_character : Char → String
-escape_character '\\' = "\\\\"
-escape_character '\t' = "\\t"
-escape_character '\n' = "\\n"
-escape_character '\r' = "\\r"
-escape_character value = pack [value]
-
-escape_characters : List Char → String
-escape_characters [] = ""
-escape_characters (value :: rest) = escape_character value ++ escape_characters rest
-
+-- Avoid copying the rest of a long paragraph once per character.
 escape_field : String → String
-escape_field value = escape_characters (unpack value)
+escape_field value = escape [] (unpack value)
+  where
+    escape : List Char → List Char → String
+    escape chars [] = pack (reverse chars)
+    escape chars ('\\' :: rest) = escape ('\\' :: '\\' :: chars) rest
+    escape chars ('\t' :: rest) = escape ('t' :: '\\' :: chars) rest
+    escape chars ('\n' :: rest) = escape ('n' :: '\\' :: chars) rest
+    escape chars ('\r' :: rest) = escape ('r' :: '\\' :: chars) rest
+    escape chars (value :: rest) = escape (value :: chars) rest
 
 join_fields : List String → String
 join_fields [] = ""

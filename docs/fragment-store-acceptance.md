@@ -16,9 +16,11 @@ renderer never owns source identity. Incoming/outgoing links and context
 windows rebuild from graph records rather than durable index state.
 
 `lib/fragment_store.grease` consumes the existing Longview
-`lib/durable_object_store.grease`. The canonical successor does not contain
-that adapter yet; it is a dependency from the retained Longview line, not a
-second implementation. This run used its unchanged blob, SHA-256
+`lib/durable_object_store.grease`. The integration carries this adapter and
+its publication race tests from Longview commit
+`f0ae644237693409ce7ef89a7af38f3acb5bee53`. Both the fragment and observation
+fixtures now use the copy in this checkout. Its SHA-256 matches the original
+test input,
 d64f1806a1d5691f424b6cb69c86f060d6fab1857ed88e777bb9d05413b7b902,
 in the sibling checkout at 8826790933fb3cd76d3f32e777dd4dd9ec7bcd03.
 The wrapper snapshots bounded source/graph inputs, verifies decoded SHA-256
