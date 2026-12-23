@@ -1,0 +1,39 @@
+#!/usr/bin/env grease
+# Exercise the production cache, permission queue and worker client on a
+# Linux x86_64 host. Only the Android and Binder peers are test doubles.
+set -eu -o pipefail
+if (len(ARGV) !== 4) {
+  echo 'usage: grease reader-responsiveness.grease IB ICK_X86_64 NDK_R27C NEW_OUTPUT' >&2
+  exit 2
+}
+var repository = ARGV[0]
+var stage = ARGV[1]
+var ndk = ARGV[2]
+var out = ARGV[3]
+for path in "$repository" "$stage" "$ndk" "$out" {
+  if (len(path) === 0 or path[0] !== '/') { echo 'Absolute paths required' >&2; exit 2 }
+}
+var headers = "$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
+var compiler = "$stage/bin/x86_64-linux-gnu-gcc"
+if (stage.endsWith('/ick-host-stage/bin/gcc')) {
+  # The pinned ai-ci action exports its qualified compiler directly.
+  setvar compiler = stage
+  test "$compiler" = "$[ENV.RUNNER_TEMP]/ick-host-stage/bin/gcc"
+  test "$(git -C "$repository/.ick-host-source" rev-parse HEAD)" = fbe86e23d55cfec2000c08e61deea2a407fd7175
+  test "$("$compiler" -dumpmachine)" = x86_64-pc-linux-gnu
+  "$[ENV.RUNNER_TEMP]/ick-host-stage/qualification/glyphs-O2"
+} else {
+  test "$("$compiler" -dumpmachine)" = x86_64-linux-gnu
+  grep -Fx 'source	fbe86e23d55cfec2000c08e61deea2a407fd7175' "$stage/qualification/receipt.tsv"
+  grep -Fx 'c_frontend	ick' "$stage/qualification/receipt.tsv"
+}
+grep -Fx 'Pkg.Revision = 27.2.12479018' "$ndk/source.properties"
+mkdir "$out"
+for name in reader_layout_cache reader_authority shizuku_worker_lease {
+  "$compiler" -fno-link-libatomic -O2 -std=c11 -Wall -Wextra -Wpedantic -Werror \
+    -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections -idirafter "$headers" \
+    "$repository/tests/test_$name.c" "$repository/native/android/ib_shizuku_arena_ingress.c" \
+    -o "$out/$name"
+  timeout 20 "$out/$name"
+}
+printf '\033[32mPASS\033[0m reader host controls, Android timing separate\n'

@@ -61,6 +61,38 @@ has_line : Text → List Text → Bool
 has_line wanted [] = False
 has_line wanted (line :: rest) = line ≟ wanted || has_line wanted rest
 
+-- The prefix "A&lt; 🌍 " has eight decoded code points. Its HTML length,
+-- UTF-16 length and the length after a second entity pass all differ.
+anchor_after_entities : Bool
+anchor_after_entities =
+  let html = "<p>First</p><p>A&amp;lt; &#x1f30d;   <span id='a&amp;b'>here</span></p>"
+      (view, anchors) = extract_information_tokens_with_anchors "" ""
+        (tokenize_information_html html) in
+  case anchors of
+    [LocatedInformationAnchor name True item point True] ⇒
+      name ≟ "a&b" && item ≟ 1 && point ≟ 8 &&
+      has_exact_item_text "A&lt; 🌍 here" view
+    _ ⇒ False
+
+explicit_breaks : Bool
+explicit_breaks =
+  let view = extract_html "" ""
+        ("<body>Loose<br><i>text</i><h2>First<BR>Second</h2>" ++
+         "<p>  A\r\n  B  <bR/>   <b>C</b> <BR />\r\n<br>D<br></p>" ++
+         "<li>&frac12; + &frac12;<br>= 1</li>" ++
+         "<p><a href='/more'>One<br>two</a></p>" ++
+         "<pre>  A  <br>  B\r\n C</pre>" ++
+         "<table><tr><td>Row<br>one</td><td>2</td></tr></table>" ++
+         "<p>Visible<script>omit<br>this</script> text.</p></body>") in
+  has_exact_item_text "Loose\ntext" view &&
+  has_exact_item_text "First\nSecond" view &&
+  has_exact_item_text "A B\nC\n\nD\n" view &&
+  has_exact_item_text "½ + ½\n= 1" view &&
+  has_link "One\ntwo" "/more" view &&
+  has_exact_item_text "  A  \n  B\r\n C" view &&
+  has_table_row ["Row\none", "2"] view &&
+  has_exact_item_text "Visible text." view
+
 main : IO ()
 main = do
   let early = extract_html "https://console.test/deployments" "https://console.test/deployments" heavy_prefix
@@ -69,11 +101,13 @@ main = do
   let article = prepaint_full_text "https://example.test/notes" "https://example.test/notes" article_body
   let plain = prepaint_text "URL list" plain_url_list
   let entity_html = extract_html "" "" ("<title>One &amp; two</title>" ++
-        "<p>&amp;lt; &lt; &#x1f30d; &unknown; &#xD800;</p>Margin &gt;")
+        "<p>&amp;lt; &lt; &#x1f30d; &unknown; &#xD800;</p>Margin &gt;" ++
+        "<p>Split &am<span>p;</span></p>")
   let entity_plain = prepaint_text "Literal references" "Literal &amp; and &#x26;."
   let html_entities_decode_once = view_title entity_html ≟ "One & two" &&
         has_exact_item_text "&lt; < 🌍 &unknown; &#xD800;" entity_html &&
-        has_exact_item_text "Margin >" entity_html
+        has_exact_item_text "Margin >" entity_html &&
+        has_exact_item_text "Split &amp;" entity_html
   let plain_entities_stay_literal =
         has_exact_item_text "Literal &amp; and &#x26;." entity_plain
   let phone = phone_lines 6 48 full
@@ -103,6 +137,8 @@ main = do
   putStrLn ("cheap-url-rejects-relative=" ++ show (cheap_http_url "/relative"))
   putStrLn ("html-entities-decode-once=" ++ show html_entities_decode_once)
   putStrLn ("plain-entities-stay-literal=" ++ show plain_entities_stay_literal)
+  putStrLn ("anchor-after-entities=" ++ show anchor_after_entities)
+  putStrLn ("explicit-html-breaks=" ++ show explicit_breaks)
 
   let article_retains_content =
         has_exact_item_text "The first paragraph is the useful first paint." article &&
@@ -118,6 +154,6 @@ main = do
         not (cheap_http_url "/relative") &&
         not (cheap_http_url "https://example.test/a b")
   if article_retains_content && plain_links_are_candidates &&
-      html_entities_decode_once && plain_entities_stay_literal
+      html_entities_decode_once && plain_entities_stay_literal && anchor_after_entities && explicit_breaks
     then pure ()
     else exitFailure
