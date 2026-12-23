@@ -1,0 +1,295 @@
+module BrowserResultsChecks
+
+import Data.Text
+import Data.List1
+import Data.Maybe
+import IB.HtmlPrepaint
+import IB.Reader.Document
+import IB.Reader.Navigation
+import IB.Reader.Selection
+import IB.Prepaint.Reflow
+import IB.Reflow
+import IB.Reflow.SourceBreaks
+import IB.WebSearch.Results
+import System
+
+query : Text
+query = "https://google.com/search?q=music"
+
+resolved : Text
+resolved = "https://www.google.com/search?q=music"
+
+digest : Text
+digest = "1111111111111111111111111111111111111111111111111111111111111111"
+
+href : Text
+href = "/url?q=CAESDobserved_token"
+
+html : Text
+html = "<html><body><a href=\"/url?q=CAESDobserved_token\"><h3>Music &amp; sound</h3></a></body></html>"
+
+dom_evidence : BrowserDomEvidence
+dom_evidence = BrowserDomSourceEvidence "arena-dom:fixture" "7" digest digest
+  (cast (length (unpack html))) (cast (length (unpack html))) query resolved
+  "arena:parent" "7" digest "com.android.webview" "74.0.3729.185"
+  "webview-content-outerHTML-utf8-v1" True True
+
+destination_body : Text
+destination_body = "<html><title>Music</title><body>Sound</body></html>"
+
+target_evidence : HtmlEvidence
+target_evidence = HtmlSourceEvidence "arena:destination" "7" digest digest
+  (cast (length (unpack destination_body))) (cast (length (unpack destination_body)))
+  "https://www.google.com/url?q=CAESDobserved_token" "https://en.wikipedia.org/wiki/Music"
+  "text/html" "utf-8" "200" True True
+
+goto_url : Text
+goto_url = "https://www.google.com/goto?url=CAESDobserved_token"
+
+verification_words : Text
+verification_words = "Verifying your request</div><div>You'll be able to continue in a few seconds. Don't refresh this page."
+
+verification_page : Text
+verification_page = "<html><body><div>" ++ verification_words ++ "</div><div role='button' disabled>Continue</div></body></html>"
+
+target_for : Text → Text → HtmlEvidence
+target_for resolved body =
+  { requested_url := goto_url, resolved_url := resolved,
+    claimed_bytes := cast (length (unpack body)), reopened_bytes := cast (length (unpack body)) } target_evidence
+
+check : Text → Bool → IO ()
+check label True = putStrLn ("PASS " ++ label)
+check label False = do
+  putStrLn ("FAIL " ++ label)
+  exitFailure
+
+source_occurrence : HtmlPrepaintResult → Number
+source_occurrence source = case google_acquisition_candidates source of
+  Right [candidate] ⇒ candidate.anchor_occurrence
+  _ ⇒ 0
+
+refuses_target : HtmlPrepaintResult → HtmlEvidence → Bool
+refuses_target source evidence = case verify_google_destination source (source_occurrence source) href evidence destination_body of
+  Left _ ⇒ True
+  Right _ ⇒ False
+
+candidate_page : List Text → Text
+candidate_page addresses = "<html><body>" ++ concatMap (\url ⇒
+  "<a href=\"" ++ url ++ "\"><h3>Music</h3></a>") addresses ++ "</body></html>"
+
+request_addresses : Text → List Text
+request_addresses wire = mapMaybe (\row ⇒ case forget (split (≟ '\t') row) of
+  [_, _, address] ⇒ Just address
+  _ ⇒ Nothing) (forget (split (≟ '\n') wire))
+
+-- Same URL and byte count. The two original byte digests correspond to the
+-- G7 and D7 HTTP controls in held-investigation/observe.grease. This checks
+-- the selected native link and retained identity without a network request.
+chart_address : Text
+chart_address = "https://example.org/river"
+
+chart_link : Text → Text → Text → Either Text (Text, Text)
+chart_link generation chord sha = do
+  let chart = "<html><title>River song</title><body><pre>  C     " ++ chord ++
+              "<br>one     two</pre></body></html>\n"
+  let size : Integer = cast (length (unpack chart))
+  let response = { source_key := "arena:chart-" ++ generation, source_generation := generation,
+                   claimed_sha256 := sha, reopened_sha256 := sha, resolved_url := chart_address,
+                   claimed_bytes := size, reopened_bytes := size } target_evidence
+  let search = { source_key := "arena-dom:result-" ++ generation,
+                 source_generation := generation, parent_source_generation := generation } dom_evidence
+  source ← convert_committed_browser_dom search html
+  destination ← verify_google_destination source (source_occurrence source) href response chart
+  document ← prepare_committed_dom_advances source [destination] (Requirements 16 promptly)
+    "independent-unit-advance-fixture" (\_ ⇒ 1)
+  projection ← selection_projection document.revision_layout
+  -- Offset 7 is the first character of the linked heading after "music\n\n".
+  let address = selection_link_at (projected_source projection) (projected_display projection)
+        (projected_coordinates projection) 7
+  if address /= chart_address then Left "Wrong chart link after layout"
+    else Right (address, verified_link_bindings [destination])
+
+chart_revisions : Either Text Bool
+chart_revisions = do
+  let first_sha = "ed32521580e0a4f4c16d7ca753277515f4e45f7285aea369a66dcbe3a68152b2"
+  let later_sha = "312a6946bd6c6bb30b147f594071572bb449e9dca9a39d0c739061ac0215156c"
+  (address, original) ← chart_link "7" "G7" first_sha
+  (same_address, later) ← chart_link "8" "D7" later_sha
+  first ← retained_source "result-7" "7"
+  second ← retained_source "result-8" "8"
+  history ← read_history (history_text (history_arrive second (history_arrive first empty_history)))
+  previous ← case history_back history of
+    Just value ⇒ Right value
+    Nothing ⇒ Left "Missing first search after restart"
+  (old_chart, old_sha) ← verified_link_target previous original address
+  (new_chart, new_sha) ← verified_link_target history later same_address
+  let stale = case verified_link_target previous later address of
+        Left _ ⇒ True
+        Right _ ⇒ False
+  Right (stale && address ≟ same_address && retained_identity old_chart ≟ "chart-7" &&
+    retained_identity new_chart ≟ "chart-8" && old_sha ≟ first_sha && new_sha ≟ later_sha)
+
+main : IO ()
+main = do
+  check "Back to an earlier result selects G7 even after D7 was verified at the same URL"
+    (chart_revisions ≟ Right True)
+  let addresses = map (\name ⇒ "https://example.org/" ++ name)
+        ["one","two","three","four","five","six","seven","eight","nine"]
+  let page = candidate_page ("https://example.org/one" :: addresses)
+  let bytes : Integer = cast (length (unpack page))
+  let expanded = { claimed_bytes := bytes, reopened_bytes := bytes } dom_evidence
+  check "discovery keeps eight distinct source-ordered requests after the first three"
+    (case (convert_committed_browser_dom expanded page >>= google_candidate_request_wire) of
+      Right wire ⇒ request_addresses wire ≟ take 8 addresses
+      _ ⇒ False)
+  check "reader discovery accepts a retained destination with static text"
+    (admit_google_reader_target target_evidence destination_body ≟ Right target_evidence.resolved_url)
+  let script = "<html><body><script>document.write('Music')</script></body></html>"
+  let script_bytes : Integer = cast (length (unpack script))
+  let script_evidence = { claimed_bytes := script_bytes, reopened_bytes := script_bytes } target_evidence
+  check "an otherwise admitted script-only destination does not occupy a new result slot"
+    (case verify_committed_html_representation script_evidence script of
+      Right _ ⇒ case admit_google_reader_target script_evidence script of
+        Left _ ⇒ True
+        _ ⇒ False
+      _ ⇒ False)
+  let challenge = target_for goto_url verification_page
+  let detects = \evidence, body ⇒ admit_google_reader_target evidence body ≟ Left google_verification_reason
+  check "a verified Google goto page reports its visible verification prompt"
+    (detects challenge verification_page)
+  let url_redirect = "https://www.google.com/url?opi=89978449&q=CAESDobserved_token&sa=U"
+  let api29_control = { requested_url := url_redirect, resolved_url := url_redirect } challenge
+  check "an unchanged opaque Google url result can report the same verification prompt"
+    (detects api29_control verification_page)
+  check "an ordinary Google url redirect still opens its public chart"
+    (admit_google_reader_target ({ requested_url := url_redirect } (target_for target_evidence.resolved_url destination_body))
+       destination_body ≟ Right target_evidence.resolved_url)
+  let other_endpoint = "https://www.google.com/other?opi=89978449&q=CAESDobserved_token"
+  check "a different first-party endpoint cannot report verification"
+    (not (detects ({ requested_url := other_endpoint, resolved_url := other_endpoint } challenge) verification_page))
+  check "a Google goto URL without the visible prompt does not report verification"
+    (not (detects (target_for goto_url destination_body) destination_body))
+  let hidden = "<html><body><script>" ++ verification_words ++ "</script><p>Continue</p></body></html>"
+  check "words found only inside script do not report verification"
+    (not (detects (target_for goto_url hidden) hidden))
+  check "an ordinary public document with the same words remains readable"
+    (admit_google_reader_target (target_for target_evidence.resolved_url verification_page) verification_page ≟
+      Right target_evidence.resolved_url)
+  let other_origin = "https://www.google.com.example.org/goto?url=CAESDobserved_token"
+  check "a lookalike origin cannot report Google verification"
+    (not (detects (target_for other_origin verification_page) verification_page))
+  check "a different original source or mismatching digest cannot report Google verification"
+    (not (detects ({ requested_url := query } challenge) verification_page) &&
+     not (detects ({ reopened_sha256 := "bad" } challenge) verification_page))
+  check "uncommitted DOM readiness has no result admission"
+    (google_snapshot_candidate_count query resolved html ≟ 1)
+  check "rendered source refuses an HTTP source key"
+    (case convert_committed_browser_dom ({ source_key := "arena:fixture" } dom_evidence) html of
+      Left _ ⇒ True
+      _ ⇒ False)
+  check "rendered source requires immutable readback digest"
+    (case convert_committed_browser_dom ({ reopened_sha256 := "bad" } dom_evidence) html of
+      Left _ ⇒ True
+      _ ⇒ False)
+  check "rendered source requires parent generation"
+    (case convert_committed_browser_dom ({ parent_source_generation := "8" } dom_evidence) html of
+      Left _ ⇒ True
+      _ ⇒ False)
+  check "rendered source requires exact serialized UTF-8 length"
+    (case convert_committed_browser_dom ({ reopened_bytes := dom_evidence.reopened_bytes + 1 } dom_evidence) html of
+      Left _ ⇒ True
+      _ ⇒ False)
+  check "browser location refuses consent and changed query"
+    (not (google_browser_location query "https://consent.google.com/") &&
+     not (google_browser_location query "https://www.google.com/search?q=other"))
+  check "observed API34 goto remains an acquisition candidate"
+    (google_snapshot_candidate_count query query
+      "<a href=\"/goto?url=CAESDobserved_token\"><h3>Music</h3></a>" ≟ 1)
+  check "unobserved first-party support path is not an acquisition candidate"
+    (google_snapshot_candidate_count query query
+      "<a href=\"/support?url=CAESDobserved_token\"><h3>Music</h3></a>" ≟ 0)
+  case convert_committed_browser_dom dom_evidence html of
+    Left _ ⇒ check "rendered source admission" False
+    Right source ⇒ do
+      check "opaque Google link is not an unverified public result"
+        (case google_results_from_source source of
+          Left _ ⇒ True
+          _ ⇒ False)
+      check "committed DOM repeats source-backed acquisition extraction"
+        (google_candidate_request_wire source ≟ Right
+          ("IBGOOGLE1\n" ++ cast (source_occurrence source) ++
+           "\t/url?q=CAESDobserved_token\thttps://www.google.com/url?q=CAESDobserved_token\n"))
+      check "destination refuses changed source generation"
+        (refuses_target source ({ source_generation := "8" } target_evidence))
+      check "destination refuses a different original request"
+        (refuses_target source ({ requested_url := "https://www.google.com/url?q=other_token" } target_evidence))
+      check "destination refuses a fabricated original-byte digest"
+        (refuses_target source ({ reopened_sha256 := "bad" } target_evidence))
+      check "destination refuses a first-party continuation"
+        (refuses_target source ({ resolved_url := "https://www.google.com/httpservice/retry/enablejs" } target_evidence))
+      check "destination refuses unsupported source charset"
+        (refuses_target source ({ charset := "utf-16" } target_evidence))
+      case verify_google_destination source (source_occurrence source) href target_evidence destination_body of
+        Left _ ⇒ check "source-bound public destination qualification" False
+        Right target ⇒ do
+          let bindings = verified_link_bindings [target]
+          let address = target_evidence.resolved_url
+          let opened = do
+                parent ← retained_source "fixture" "7"
+                let history = history_arrive parent empty_history
+                loaded ← read_history (history_text history)
+                (selected, expected) ← verified_link_target loaded bindings address
+                let visits = history_arrive selected loaded
+                reopened ← read_history (history_text visits)
+                Right (selected, expected, reopened)
+          check "result tap selects the exact retained destination and digest after restart"
+            (case opened of
+              Right (selected, expected, _) ⇒ retained_identity selected ≟ "destination" &&
+                retained_generation selected ≟ "7" && expected ≟ digest
+              _ ⇒ False)
+          check "Back, result tap and Forward agree on the same retained revision"
+            (case opened of
+              Right (selected, _, visits) ⇒ case history_back visits of
+                Nothing ⇒ False
+                Just back ⇒ case (verified_link_target back bindings address,
+                                   history_forward back >>= history_current) of
+                  (Right (repeat_target, expected), Just forward) ⇒
+                    same_retained_source repeat_target selected && same_retained_source selected forward &&
+                    expected ≟ digest
+                  _ ⇒ False
+              _ ⇒ False)
+          let refused : BrowserHistory → Text → Text → Bool = \history, associations, url ⇒
+                case verified_link_target history associations url of
+                  Left _ ⇒ True
+                  Right _ ⇒ False
+          check "stale, missing, malformed or ambiguous verified targets refuse selection"
+            (case (opened, retained_source "fixture" "8") of
+              (Right (_, _, visits), Right stale) ⇒ case history_back visits of
+                Just back ⇒ refused visits bindings address &&
+                  refused (history_arrive stale empty_history) bindings address &&
+                  refused back bindings (address ++ "changed") &&
+                  refused back (verified_link_bindings []) address &&
+                  refused back (verified_link_bindings [target, target]) address &&
+                  refused back ("IBVL1\narena-dom:fixture\t7\tarena:destination\tbad\t" ++ address ++ "\n") address
+                Nothing ⇒ False
+              _ ⇒ False)
+          check "verified browser-derived result retains both source identities"
+            (case google_results_with_destinations source [target] of
+              Right (Just search) ⇒ case search.results of
+                [result] ⇒ result.title ≟ "Music & sound" &&
+                  result.destination ≟ "https://en.wikipedia.org/wiki/Music" &&
+                  result.source_key ≟ "arena-dom:fixture" && result.source_generation ≟ "7" &&
+                  (case (result.source_provenance, result.destination_source) of
+                    (RenderedBrowserDom _, Just retained) ⇒ retained.source_key ≟ "arena:destination"
+                    _ ⇒ False)
+                _ ⇒ False
+              _ ⇒ False)
+          check "duplicate verified mapping refuses rather than inventing results"
+            (case google_results_with_destinations source [target, target] of
+              Left _ ⇒ True
+              _ ⇒ False)
+          check "changed search source refuses verified mappings"
+            (case google_results_with_destinations
+              ({ evidence := { source_generation := "8" } source.evidence } source) [target] of
+                Left _ ⇒ True
+                _ ⇒ False)

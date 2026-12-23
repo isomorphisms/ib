@@ -140,6 +140,38 @@ The core defines a separate secret/session boundary. Persistent browser records 
 
 ## Cache deletion
 
+### Native Android search
+
+IB records the requested ICU page in the private response Arena. Longview
+uses that receipt to recover the read after a process restart. A failed
+search can therefore retain its requested parent page. The subsequent
+rendered DOM and speculative destinations use a separate, locked
+`discovery-v1` directory. Only a destination selected by the Idriç
+readability check and the matching DOM are promoted. The original ICU
+frame is replayed locally through the same publisher, with no second HTTP
+request. Unselected candidates have no durable receipt. Each search can
+stage one DOM up to 2 MiB and at most eight 256 KiB candidates. Cleanup
+runs on completion and at the next search after process death.
+
+The initial 4 MiB reservation applies to the file. Each individual ICU
+body still has a separate 4 MiB bound. An exclusive appendfat writer
+checks available space on the backing volume, preserving an 8 MiB floor
+and 64 KiB for metadata. The writer zero-fills additional file capacity
+in 256 KiB increments. Existing offsets never move. After interruption,
+the next writer observes the actual file length and the old or new
+committed prefix in `.used`. A committed range without a receipt can
+occupy space after a crash. IB never presents it as a completed read.
+Out-of-space refusal before a claim leaves the request eligible for
+explicit retry.
+
+The canonical host checks run `tests/test_search_stage.c` with injected
+low-space observations and process deaths during extension, before and
+after append, after commit and after receipt publication. The counters
+measure the search staging and storage layers. Actual Android permission,
+network, UI timing and page classification have their own tests.
+
+### Retention
+
 Clearing cache may remove response bytes retained only for prefetch, extracted information-view presentations, thumbnails, embeddings, rankings, transient summaries, and renderer recovery blobs.
 
 It must not remove tabs, stable history events, task roots and frontiers, explicit assertions and corrections, proposal decisions, accepted category definitions, material deliberately promoted to the reading corpus, or the accepted or last-complete summary record required to resume a retained task. Missing presentation artifacts may be rebuilt without rerunning a model in a way that loses human decisions.
