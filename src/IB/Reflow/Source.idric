@@ -10,6 +10,7 @@ import IB.Reflow.SourceBreaks
 -- a derived projection: paragraph controls are hidden, trailing display
 -- spaces are suppressed, and a chosen soft-hyphen cut adds a visible "-".
 -- This simple hyphen glyph is a policy, NOT locale-specific shaping.
+public export
 hidden_character : Char → Bool
 hidden_character char =
   let point = ord char in
@@ -33,12 +34,18 @@ display_break_mark : BreakKind → Text → Text
 display_break_mark DiscretionaryHyphen painted = painted ++ "-"
 display_break_mark _ painted = painted
 
-source_line : Text → Number → SourceBreak → SourceLine
-source_line source start (At finish kind) =
-  let span = FromSource start finish "" kind in
-  let raw = unpack (source_for_line source span) in
+-- The suffix belongs to the same decoded source and begins at start.
+-- Advancing the suffix with selected cuts avoids rescanning the source prefix.
+line_from_suffix : List Char → Number → SourceBreak → SourceLine
+line_from_suffix suffix start (At finish kind) =
+  let raw = take (nonnegative_difference finish start) suffix in
   let painted = pack (reverse (strip_trailing_space (reverse (without_controls raw)))) in
   FromSource start finish (display_break_mark kind painted) kind
+
+public export
+source_line : Text → Number → SourceBreak → SourceLine
+source_line source start cut =
+  line_from_suffix (drop start (unpack source)) start cut
 
 line_fits : (Text → Number) → Number → SourceLine → Bool
 line_fits measure width line =
@@ -100,11 +107,13 @@ greedy_lines (S remaining_choices) source measure width start cuts =
     Left message ⇒ Left message
     Right later_lines ⇒ Right (source_line source start chosen :: later_lines)
 
-record SourcePlan where
+-- The callback solver retains source lines. The additive solver ranks only
+-- measured cuts so a losing candidate never needs a rendered line.
+record SourcePlan (item : Type) where
   constructor PlannedSource
   total_cost : Number
   number_of_lines : Number
-  lines : List SourceLine
+  choices : List item
 
 badness : reflow_adverb → Number → Number → Bool → Number
 badness mode width used last =
@@ -127,7 +136,7 @@ soft_hyphen_cost DiscretionaryHyphen = 50
 soft_hyphen_cost _ = 0
 
 candidate_plan : Text → reflow_adverb → (Text → Number) → Number →
-  Number → SourceBreak → SourcePlan → SourcePlan
+  Number → SourceBreak → SourcePlan SourceLine → SourcePlan SourceLine
 candidate_plan source mode measure width start cut (PlannedSource tail_cost count tail) =
   let line = source_line source start cut in
   let last = cut.source_offset ≟ length (unpack source) in
@@ -136,7 +145,7 @@ candidate_plan source mode measure width start cut (PlannedSource tail_cost coun
   PlannedSource (combined_cost mode adjusted tail_cost)
     (S count) (line :: tail)
 
-prefer_plan : reflow_adverb → SourcePlan → SourcePlan → SourcePlan
+prefer_plan : reflow_adverb → SourcePlan item → SourcePlan item → SourcePlan item
 prefer_plan without_extra_lines first second =
   if first.number_of_lines < second.number_of_lines then first
   else if first.number_of_lines > second.number_of_lines then second
@@ -144,7 +153,7 @@ prefer_plan without_extra_lines first second =
 prefer_plan mode first second =
   if first.total_cost <= second.total_cost then first else second
 
-update_best : reflow_adverb → Maybe SourcePlan → SourcePlan → Maybe SourcePlan
+update_best : reflow_adverb → Maybe (SourcePlan item) → SourcePlan item → Maybe (SourcePlan item)
 update_best mode Nothing candidate = Just candidate
 update_best mode (Just current) candidate =
   Just (prefer_plan mode current candidate)
@@ -153,8 +162,8 @@ update_best mode (Just current) candidate =
 -- candidate is always admissible, even if it exceeds the width; later ones
 -- must fit. Required boundaries cap the search, so a plan cannot cross them.
 consider_cuts : Text → reflow_adverb → (Text → Number) → Number →
-  Number → Bool → List SourceBreak → List SourcePlan →
-  Maybe SourcePlan → Maybe SourcePlan
+  Number → Bool → List SourceBreak → List (SourcePlan SourceLine) →
+  Maybe (SourcePlan SourceLine) → Maybe (SourcePlan SourceLine)
 consider_cuts source mode measure width start first [] plans best = best
 consider_cuts source mode measure width start first cuts [] best = best
 consider_cuts source mode measure width start first
@@ -171,14 +180,14 @@ consider_cuts source mode measure width start first
       else consider_cuts source mode measure width start False rest tails best
 
 plan_from : Text → reflow_adverb → (Text → Number) → Number →
-  Number → List SourceBreak → List SourcePlan → SourcePlan
+  Number → List SourceBreak → List (SourcePlan SourceLine) → SourcePlan SourceLine
 plan_from source mode measure width start cuts tails =
   case consider_cuts source mode measure width start True cuts tails Nothing of
     Just answer ⇒ answer
     Nothing ⇒ PlannedSource 0 0 []
 
 suffix_plans : Text → reflow_adverb → (Text → Number) → Number →
-  List SourceBreak → List SourcePlan
+  List SourceBreak → List (SourcePlan SourceLine)
 suffix_plans source mode measure width [] = [PlannedSource 0 0 []]
 suffix_plans source mode measure width (At offset kind :: later) =
   let tails = suffix_plans source mode measure width later in
@@ -219,3 +228,179 @@ reflow_source : ReflowRequirements → (Text → Number) → Text →
   Either Text (List SourceLine)
 reflow_source requirements measure source =
   reflow_at_breaks requirements measure source (source_breaks source)
+
+-- An advance provider assigns a nonnegative width to each decoded code point.
+-- This is an explicit additive measurement contract; it is not a claim that
+-- arbitrary whole-string shaping or callback measurements are monotone.
+-- The general callback API above retains its exhaustive candidate semantics.
+record MeasuredCut where
+  constructor MeasuredAt
+  cut : SourceBreak
+  through_width : Number
+  visible_width : Number
+  remaining_characters : List Char
+
+measure_cuts : (Char → Number) → Number → Number → Number → List Char →
+  List SourceBreak → List MeasuredCut
+measure_cuts advance position through visible [] cuts = []
+measure_cuts advance position through visible (character :: rest) [] = []
+measure_cuts advance position through visible (character :: rest) cuts@(first :: later) =
+  let next = S position in
+  let next_through = if hidden_character character
+        then through else through + advance character in
+  let next_visible = if hidden_character character || character ≟ ' '
+        then visible else next_through in
+  if first.source_offset ≟ next
+    then MeasuredAt first next_through next_visible rest ::
+      measure_cuts advance next next_through next_visible rest later
+    else measure_cuts advance next next_through next_visible rest cuts
+
+base_advance : Number → MeasuredCut → Number
+base_advance start cut = nonnegative_difference cut.visible_width start
+
+painted_advance : Number → Number → MeasuredCut → Number
+painted_advance hyphen start cut =
+  base_advance start cut + (case cut.cut.break_kind of
+    DiscretionaryHyphen ⇒ hyphen
+    _ ⇒ 0)
+
+-- The base advance cannot decrease as a line grows. A discretionary hyphen
+-- may disappear at a later cut, so only the base (without that glyph) permits
+-- pruning. Every mandatory boundary still ends the candidate search.
+choose_advance : Number → Number → Number → MeasuredCut → List MeasuredCut →
+  List MeasuredCut → Maybe (MeasuredCut, List MeasuredCut) →
+  (MeasuredCut, List MeasuredCut)
+choose_advance width hyphen start first first_later [] best =
+  case best of
+    Nothing ⇒ (first, first_later)
+    Just answer ⇒ answer
+choose_advance width hyphen start first first_later (candidate :: later) best =
+  let updated = if painted_advance hyphen start candidate <= width
+        then Just (candidate, later) else best in
+  if terminal candidate.cut.break_kind || base_advance start candidate > width
+    then case updated of
+      Nothing ⇒ (first, first_later)
+      Just answer ⇒ answer
+    else choose_advance width hyphen start first first_later later updated
+
+greedy_advances : Number → Number → Number → Number → List MeasuredCut →
+  Either Text (List MeasuredCut)
+greedy_advances budget width hyphen starting_width [] = Right []
+greedy_advances Z width hyphen starting_width cuts =
+  Left "Reflow candidate budget exhausted"
+greedy_advances (S budget) width hyphen starting_width (first :: later) =
+  let (chosen, remaining) =
+        choose_advance width hyphen starting_width first later (first :: later) Nothing in
+  case greedy_advances budget width hyphen chosen.through_width remaining of
+    Left message ⇒ Left message
+    Right selected ⇒ Right (chosen :: selected)
+
+advance_plan : reflow_adverb → Number → Number → Number → Number →
+  MeasuredCut → SourcePlan MeasuredCut → SourcePlan MeasuredCut
+advance_plan mode width hyphen source_end starting_width cut
+  (PlannedSource tail_cost count tail) =
+  let used = painted_advance hyphen starting_width cut in
+  let last = cut.cut.source_offset ≟ source_end in
+  let cost = badness mode width used last + soft_hyphen_cost cut.cut.break_kind in
+  PlannedSource (combined_cost mode cost tail_cost) (S count) (cut :: tail)
+
+consider_advances : reflow_adverb → Number → Number → Number → Number →
+  Bool → List MeasuredCut → List (SourcePlan MeasuredCut) →
+  Maybe (SourcePlan MeasuredCut) → Maybe (SourcePlan MeasuredCut)
+consider_advances mode width hyphen source_end starting_width first [] plans best = best
+consider_advances mode width hyphen source_end starting_width first cuts [] best = best
+consider_advances mode width hyphen source_end starting_width
+  first (cut :: later) (tail :: tails) best =
+  let admissible = first || painted_advance hyphen starting_width cut <= width in
+  let updated = if admissible
+        then update_best mode best
+          (advance_plan mode width hyphen source_end starting_width cut tail)
+        else best in
+  if terminal cut.cut.break_kind || base_advance starting_width cut > width
+    then updated
+    else consider_advances mode width hyphen source_end starting_width False later tails updated
+
+plan_advances : reflow_adverb → Number → Number → Number → Number →
+  List MeasuredCut → List (SourcePlan MeasuredCut) → SourcePlan MeasuredCut
+plan_advances mode width hyphen source_end starting_width cuts tails =
+  case consider_advances mode width hyphen source_end starting_width True cuts tails Nothing of
+    Just answer ⇒ answer
+    Nothing ⇒ PlannedSource 0 0 []
+
+suffix_advances : reflow_adverb → Number → Number → Number →
+  List MeasuredCut → List (SourcePlan MeasuredCut)
+suffix_advances mode width hyphen source_end [] = [PlannedSource 0 0 []]
+suffix_advances mode width hyphen source_end (cut :: later) =
+  let tails = suffix_advances mode width hyphen source_end later in
+  let plan = plan_advances mode width hyphen source_end cut.through_width later tails in
+  plan :: tails
+
+-- Materialize only winning lines, using the original suffix at each cut.
+paint_selected : List Char → Number → List MeasuredCut → List SourceLine
+paint_selected characters start [] = []
+paint_selected characters start (selected :: later) =
+  line_from_suffix characters start selected.cut ::
+    paint_selected selected.remaining_characters selected.cut.source_offset later
+
+-- A line starts after all code points at the previous cut, including
+-- suppressed trailing spaces. Its visible width includes a discretionary
+-- hyphen only when that cut was chosen.
+selected_fit : Number → Number → Number → List MeasuredCut → Bool
+selected_fit width hyphen starting_width [] = True
+selected_fit width hyphen starting_width (selected :: later) =
+  painted_advance hyphen starting_width selected <= width &&
+    selected_fit width hyphen selected.through_width later
+
+-- Source coordinates, break validation, objective costs and tie ordering are
+-- shared with the general solver. Only the explicit additive provider permits
+-- stopping once every later candidate has a width greater than the viewport.
+select_advances : ReflowRequirements → (Char → Number) → Text →
+  List SourceBreak → Either Text (List Char, Number, List MeasuredCut)
+select_advances (Requirements Z _) advance source cuts =
+  Left "Reflow width must be positive"
+select_advances (Requirements width mode) advance source cuts =
+  if not (valid_source_breaks source cuts)
+    then Left "Invalid, unsafe or incomplete source break opportunities"
+    else case mode of
+      streamingly ⇒ Left "Source-offset streaming has not been qualified"
+      typographically ⇒ Left "Source-backed adjustable glue is not qualified"
+      _ ⇒ case unpack source of
+        [] ⇒ Right ([], 0, [])
+        characters ⇒
+          let measured = measure_cuts advance 0 0 0 characters cuts in
+          let hyphen = advance '-' in
+          case mode of
+            promptly ⇒ do
+              selected ← greedy_advances (length cuts) width hyphen 0 measured
+              Right (characters, hyphen, selected)
+            _ ⇒
+              let source_end = length characters in
+              let tails = suffix_advances mode width hyphen source_end measured in
+              let (PlannedSource _ _ selected) =
+                    plan_advances mode width hyphen source_end 0 measured tails in
+              Right (characters, hyphen, selected)
+
+public export
+reflow_at_breaks_advances : ReflowRequirements → (Char → Number) → Text →
+  List SourceBreak → Either Text (List SourceLine)
+reflow_at_breaks_advances request advance source cuts = do
+  (characters, _, selected) ← select_advances request advance source cuts
+  Right (paint_selected characters 0 selected)
+
+-- An oversized atomic run requires a second break policy. Signal that
+-- separately from an invalid source or unsupported mode. No native
+-- code-point measurement is repeated to decide whether to retry.
+export
+fitting_source_advances : ReflowRequirements → (Char → Number) → Text →
+  Either Text (Maybe (List SourceLine))
+fitting_source_advances request advance source = do
+  (characters, hyphen, selected) ← select_advances request advance source (source_breaks source)
+  if selected_fit request.available_width hyphen 0 selected
+    then Right (Just (paint_selected characters 0 selected))
+    else Right Nothing
+
+public export
+reflow_source_advances : ReflowRequirements → (Char → Number) → Text →
+  Either Text (List SourceLine)
+reflow_source_advances request advance source =
+  reflow_at_breaks_advances request advance source (source_breaks source)

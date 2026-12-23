@@ -1,0 +1,74 @@
+module LegacyPageReplay
+
+import Data.Text
+import IB.HtmlPrepaint
+import IB.Prepaint.Reflow
+import IB.Reader.Document
+import IB.Reader.Selection
+import IB.Reflow
+import IB.Reflow.SourceBreaks
+import IB.SourceDecoding
+import System
+import System.File
+
+-- Host replay of an independently verified, reopened ASCII body. Use the
+-- Android reader's semantic path, with one unit per character in lieu of Paint.
+-- Do not bundle the publisher's page or infer a transport result from layout.
+hard_line : SourceLine → Bool
+hard_line line = case line.ending of
+  MandatoryBreak ⇒ True
+  _ ⇒ False
+
+check_layout : HtmlEvidence → Text → reflow_adverb → Number →
+  Either Text (SelectionProjection, Number, Number)
+check_layout receipt html mode width = do
+  initial ← prepare_committed_document_advances receipt html (Requirements width mode)
+    "host-codepoints" (\_ ⇒ 1)
+  page ← fit_measured_layout (\_ ⇒ 1) (length . unpack) initial
+  let rows = concat (map text_lines page.revision_layout.block_plans)
+  if any (\row ⇒ length (unpack row.visible_text) > width) rows
+    then Left "line wider than the viewport" else Right ()
+  projection ← selection_projection page.revision_layout
+  let source = projected_source projection
+  let display = projected_display projection
+  let coordinates = projected_coordinates projection
+  let copied = copy_source_selection source display coordinates 0 (cast (length (unpack display)))
+  if copied /= source then Left "full selection changed the source" else Right ()
+  let breaks = length (filter hard_line rows)
+  if breaks /= 70 || length page.source_result.pending_images /= 24
+    then Left "Part 64 break or figure count changed" else Right ()
+  Right (projection, length rows, breaks)
+
+write_result : Text → Text → IO ()
+write_result path value = do
+  Right () ← writeFile path value | Left _ ⇒ die "cannot write replay output"
+  pure ()
+
+run_case : Text → Text → HtmlEvidence → Text → reflow_adverb → Number → IO ()
+run_case directory name receipt html mode width = do
+  Right (projection, rows, breaks) ← pure (check_layout receipt html mode width)
+    | Left reason ⇒ die (name ++ " refused: " ++ reason)
+  let path = directory ++ "/" ++ name
+  write_result (path ++ ".source") (projected_source projection)
+  write_result (path ++ ".display") (projected_display projection)
+  write_result (path ++ ".coordinates") (projected_coordinates projection)
+  putStrLn (name ++ "\t" ++ show width ++ "\t" ++ show rows ++ "\t" ++ show breaks)
+
+covering
+main : IO ()
+main = do
+  [_, fields_path, body_path, directory] ← getArgs
+    | _ ⇒ die "usage: LegacyPageReplay READBACK_TSV REOPENED_BODY OUTPUT_DIRECTORY"
+  Right fields ← readFile fields_path | Left _ ⇒ die "cannot read source evidence"
+  Right html ← readFile body_path | Left _ ⇒ die "cannot read HTML"
+  Right receipt ← pure (read_committed_evidence (trim fields)) | Left reason ⇒ die reason
+  if receipt.charset /= "UNOBSERVED" || any (\c ⇒ ord c > 127) (unpack html)
+    then die "expected Part 64 ASCII octets and no HTTP charset" else pure ()
+  Right _ ← pure (verify_committed_html_representation receipt html) | Left reason ⇒ die reason
+  putStrLn "case\tcolumns\tlines\tmandatory"
+  run_case directory "greedy-narrow" receipt html promptly 32
+  run_case directory "greedy-wide" receipt html promptly 72
+  run_case directory "greedy-return" receipt html promptly 32
+  run_case directory "squared-narrow" receipt html evenly 32
+  run_case directory "squared-wide" receipt html evenly 72
+  run_case directory "squared-return" receipt html evenly 32

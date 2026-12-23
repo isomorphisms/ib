@@ -1,0 +1,66 @@
+module IB.Reader.Investigation
+
+import Data.Text
+import IB.LongViewTask
+import IB.WorkerLifecycle
+import IB.Reader.Navigation
+
+-- This boundary is entered only after the old callback has lost its sole
+-- private ingress, or on a new host. A live attempt must never be recovered
+-- merely because an Activity left. Binder gives no process-start identity.
+-- Keep the process attachment absent instead of manufacturing a PID receipt.
+export
+recovered_worker : DurableIdentity → DurableIdentity → worker_operation_class →
+                   Integer → Bool → Bool → Maybe WorkerTask
+recovered_worker work result operation started authorized sealed = do
+  planned ← plan_worker work result operation 2
+  let phase = if sealed then worker_result_committed
+              else if not authorized then worker_authority_unavailable
+              else if started ≟ 0 then worker_planned
+              else worker_killed
+  if started < 0 || started > planned.maximum_attempts ||
+     (sealed && started ≟ 0) || identity_text work ≟ identity_text result
+    then Nothing
+    else Just (Worker work result operation planned.maximum_attempts started phase Nothing sealed)
+
+-- A durable receipt wins over a lost RPC reply. No callback may turn an
+-- uncertain change into a read. Only the checked reader GET entry admits
+-- a new observation. Returning the exact next attempt bounds retries across
+-- process deaths, including a death immediately after writing the checkpoint.
+export
+reader_attempt : Text → Text → Text → Int32 → Int32 → Int32
+reader_attempt work result address started authority =
+  case (durable_identity work, durable_identity result, navigation_request address) of
+    (Just task, Just source, Right request) ⇒
+      if navigation_address request ≟ address then
+        case recovered_worker task source restartable_bounded_observation
+                 (cast started) (authority ≟ 1) False of
+          Nothing ⇒ -1
+          Just worker ⇒
+            case recovery_for worker of
+              automatic_restart_allowed ⇒ cast (next_attempt_number worker)
+              wait_for_authority ⇒ if worker.attempts_started < worker.maximum_attempts then 0 else -1
+              _ ⇒ -1
+      else -1
+    _ ⇒ -1
+
+-- The transport has checked the exact Binder object and authority epoch.
+-- Match the fresh attempt as well as the stable work/result pair before
+-- recording any completion, including recovery from the immutable receipt.
+export
+accept_reader_receipt : Text → Text → Text → Text → Text → Text → Int32 → Int32
+accept_reader_receipt expected_work expected_result expected_attempt
+                      work result attempt started =
+  case (durable_identity work, durable_identity result, durable_identity attempt) of
+    (Just task, Just source, Just execution) ⇒
+      case recovered_worker task source restartable_bounded_observation (cast started) False True of
+        Nothing ⇒ 0
+        Just worker ⇒
+          case recovery_for worker of
+            no_restart_needed ⇒
+              if identity_text worker.work_identity ≟ expected_work &&
+                 identity_text worker.result_identity ≟ expected_result &&
+                 identity_text execution ≟ expected_attempt && attempt /= "-" &&
+                 attempt /= result && attempt /= work then 1 else 0
+            _ ⇒ 0
+    _ ⇒ 0

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <public type="attr" name="readerSurfaceColor" id="0x7f010000" />
+    <public type="layout" name="reader" id="0x7f020000" />
+    <public type="id" name="reader_body" id="0x7f030000" />
+    <public type="id" name="reader_input" id="0x7f030001" />
+    <public type="id" name="sources_panel" id="0x7f030002" />
+    <public type="id" name="sources_button" id="0x7f030003" />
+    <public type="id" name="read_button" id="0x7f030004" />
+    <public type="id" name="reader_status" id="0x7f030005" />
+    <public type="id" name="permission_button" id="0x7f030006" />
+    <public type="id" name="reflow_button" id="0x7f030007" />
+    <public type="id" name="back_button" id="0x7f030008" />
+    <public type="id" name="forward_button" id="0x7f030009" />
+    <public type="id" name="reader_title" id="0x7f03000a" />
+    <public type="id" name="search_button" id="0x7f03000b" />
+    <public type="id" name="google_acquisition_panel" id="0x7f03000c" />
+    <public type="id" name="cancel_button" id="0x7f03000d" />
+    <public type="id" name="reader_scroll" id="0x7f03000e" />
+    <public type="id" name="workbench_button" id="0x7f03000f" />
+    <public type="id" name="workbench_scroll" id="0x7f030010" />
+    <public type="id" name="workbench_entries" id="0x7f030011" />
+    <public type="id" name="visits_panel" id="0x7f030018" />
+    <public type="id" name="visits_query" id="0x7f030019" />
+    <public type="id" name="visits_find" id="0x7f03001a" />
+    <public type="id" name="visits_older" id="0x7f03001b" />
+    <public type="id" name="visits_status" id="0x7f03001c" />
+    <public type="id" name="investigation_status" id="0x7f030017" />
+    <public type="id" name="protected_open_button" id="0x7f030012" />
+    <public type="id" name="protected_resume_button" id="0x7f030013" />
+    <public type="id" name="protected_panel" id="0x7f030014" />
+    <public type="id" name="protected_status" id="0x7f030015" />
+    <public type="id" name="protected_webview" id="0x7f030016" />
+    <public type="id" name="origin_button" id="0x7f030025" />
+</resources>
