@@ -42,4 +42,23 @@ grep -Fx 'information-must-escalate=False' "$work_directory/512.txt" >/dev/null
 ! grep -F 'heavyweight-renderer-marker' "$output" >/dev/null
 test "$(grep -c '^prepaint-width-bounded=True$' "$output")" -eq 3
 
+# Pin the 16 KiB regression independently of changes to arXiv navigation.
+# Place the end of the complete paper H1 at exactly byte 16384.
+heading_close=$(LC_ALL=C grep -aboF '</h1>' "$fixture" | head -1 | cut -d: -f1)
+test -n "$heading_close"
+padding=$((16384 - heading_close - 5))
+test "$padding" -gt 0
+awk -v padding="$padding" '/<article>/ { printf "%*s", padding, "" } { print }' \
+  "$fixture" > "$work_directory/boundary.html"
+test "$(LC_ALL=C grep -aboF '</h1>' "$work_directory/boundary.html" | cut -d: -f1)" = 16379
+IB_ARXIV_PREPAINT_HTML="$work_directory/boundary.html" IB_ARXIV_PREPAINT_PREFIXES=16384 \
+  sh "$repository_root/bin/prepaint_arxiv_progressively.grease" 2203.11355 > "$work_directory/boundary.txt"
+grep -Fx 'stage-input-bytes=16384' "$work_directory/boundary.txt" >/dev/null
+grep -F '# Origami in N dimensions' "$work_directory/boundary.txt" >/dev/null
+grep -Fx 'prepaint-width-bounded=True' "$work_directory/boundary.txt" >/dev/null
+if grep -Fx '# Abstract' "$work_directory/boundary.txt" >/dev/null; then
+  printf 'Abstract appeared beyond the admitted prefix\n' >&2
+  exit 1
+fi
+
 printf 'arXiv progressive pre-paint tests: ok\n'

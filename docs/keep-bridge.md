@@ -1,7 +1,7 @@
 # Google Keep bridge — IB issue #165
 
-This is a bounded, optional export handoff, stacked on S08 human decisions
-(PR #125) and the Pensieve projection (PR #135). It is not Keep sync.
+This optional export handoff uses the human decisions and Pensieve projection
+on the ib branch. It provides no Keep sync.
 
 ## Ownership and explicit permission
 
@@ -17,8 +17,11 @@ and a provenance label. The source owner must authorize releasing those bytes
 and check for private URL/query secrets. The editor's text is the original
 body followed by a Source: URL line. Local metadata retains the source,
 target, revision, provenance label and distinct export-decision identity.
+The full outgoing text, including attribution, must fit in 32,768 UTF-8
+bytes. IB refuses oversized exports without truncating the text or URL.
 
-A local request identity of keep.<decision-id> is stable across retries and
+A local request identity of keep.<decision-id> preserves all 160 permitted
+decision ID characters. It is stable across retries and
 distinct from a possible remote note ID. Bodies and authentication secrets
 are never placed in the delivery snapshot.
 

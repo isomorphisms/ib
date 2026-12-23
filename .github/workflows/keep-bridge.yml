@@ -12,14 +12,22 @@ on:
       - 'src/IB/PensieveHome.idric'
       - '.github/workflows/keep-bridge.yml'
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   transport-synthetic:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
           submodules: false
-      - name: C and Grease executable synthetic checks
+      - name: Verify exact source head
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - name: C and shell compatibility checks with simulated Android
         run: sh tests/test_keep_bridge.sh
       - name: Check Idriç public vocabulary
         run: sh tests/idric-public-vocabulary.sh

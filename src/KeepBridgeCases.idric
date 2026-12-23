@@ -1,7 +1,9 @@
 module KeepBridgeCases
 
+import Data.List
 import IB.HumanDecisions
 import IB.KeepBridge
+import IB.PensieveHome
 import System
 
 %unbound_implicits off
@@ -53,7 +55,46 @@ proposal_does_not_approve = case validate_proposal [source] proposal of
 stale_or_revoked_refused : Bool
 stale_or_revoked_refused =
   refused (prepare_keep_export [revised] [export_decision] source url "Research source" body) &&
-  refused (prepare_keep_export [source] [export_decision, rejection] source url "Research source" body)
+  refused (prepare_keep_export [source] [export_decision, rejection] source url "Research source" body) &&
+  refused (prepare_keep_export [source] [export_decision,
+    HumanDecision "decision-done" source finish_item Nothing Nothing] source url "Research source" body)
+
+prepare_from_home : SourcePresentation → Either home_refusal Decision
+prepare_from_home presentation =
+  prepare_item_decision default_home_budget [source] []
+    [ActivityReference "view-01" source explicit_save] [presentation]
+    (UsefulCandidate source explicit_save "view-01") "decision-share-01" export_to_keep
+
+readable_row_and_replayed_action : Bool
+readable_row_and_replayed_action =
+  case prepare_from_home (UnavailableSource source) of
+    Left item_action_refused ⇒ case prepare_from_home (ReadableSource source "Title" body "Browser") of
+      Left _ ⇒ False
+      Right decision ⇒ case encode_journal [decision] of
+        Nothing ⇒ False
+        Just wire ⇒ case decode_journal wire of
+          Nothing ⇒ False
+          Just restored ⇒ not (refused (prepare_keep_export [source] restored source url "Browser" body))
+    _ ⇒ False
+
+long_identity_round_trip : Bool
+long_identity_round_trip =
+  let identity = pack (replicate 160 'x')
+      decision = HumanDecision identity source export_to_keep Nothing Nothing in
+  case prepare_keep_export [source] [decision] source url "Browser" body of
+    Nothing ⇒ False
+    Just request ⇒ case encode_delivery (initial_delivery request) of
+      Nothing ⇒ False
+      Just wire ⇒ case decode_delivery wire of
+        Nothing ⇒ False
+        Just restored ⇒ restored.local_identity ≟ ("keep." ++ identity)
+
+-- 8,187 four-byte characters, one byte of text and 19 bytes of attribution.
+transport_boundary : Bool
+transport_boundary =
+  let exact = pack (replicate 8187 '😀') ++ "x" in
+  not (refused (prepare_keep_export [source] [export_decision] source "https://a" "Browser" exact)) &&
+  refused (prepare_keep_export [source] [export_decision] source "https://a" "Browser" (exact ++ "x"))
 
 exact_source_and_stable_identity : Bool
 exact_source_and_stable_identity = case (accepted, accepted) of
@@ -147,6 +188,7 @@ round_trip_and_corruption = case accepted of
 
 all_cases : Bool
 all_cases = and [export_requires_explicit_action, proposal_does_not_approve,
+  readable_row_and_replayed_action, long_identity_round_trip, transport_boundary,
   stale_or_revoked_refused, exact_source_and_stable_identity,
   android_has_no_read_access, started_is_not_saved, user_must_confirm,
   missing_keep_is_not_delivery, failure_blocks_repeat,
