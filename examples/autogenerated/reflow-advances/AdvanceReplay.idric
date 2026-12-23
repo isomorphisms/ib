@@ -1,0 +1,55 @@
+module AdvanceReplay
+
+import Data.Text
+import IB.HtmlPrepaint
+import IB.Prepaint.Reflow
+import IB.Reader.Document
+import IB.Reader.Selection
+import IB.Reflow
+import IB.Reflow.SourceBreaks
+import IB.SourceDecoding
+import System
+
+-- Synthetic ASCII fixture for counting calls on the checked host path.
+paragraph : Number → Text
+paragraph Z = "hello world"
+paragraph (S count) = "alpha beta gamma on " ++ paragraph count
+
+fixture : HtmlEvidence
+fixture =
+  let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" in
+  HtmlSourceEvidence "arena:advance-fixture" "1" digest digest 1818 1818
+    "https://example.com/page" "https://example.com/page"
+    "text/html" "utf-8" "200" True True
+
+advance : Char → Number
+advance _ = 1
+
+replay : reflow_adverb → Either Text Text
+replay mode = do
+  let body = paragraph 90
+  let html = "<p>" ++ body ++ "</p>"
+  if length (unpack html) /= 1818 then Left "fixture length changed" else Right ()
+  initial ← prepare_committed_document_advances fixture html (Requirements 40 mode)
+    "host-codepoints" advance
+  page ← fit_measured_layout advance (length . unpack) initial
+  let rows = concat (map text_lines page.revision_layout.block_plans)
+  if any (\row ⇒ length (unpack row.visible_text) > 40) rows
+    then Left "line wider than the viewport" else Right ()
+  projection ← selection_projection page.revision_layout
+  let source = projected_source projection
+  let display = projected_display projection
+  let coordinates = projected_coordinates projection
+  let copied = copy_source_selection source display coordinates 0 (cast (length (unpack display)))
+  if source /= body || copied /= body then Left "source or copy changed" else Right ()
+  Right (show (length rows) ++ "\n" ++ display ++ "\n" ++ coordinates)
+
+main : IO ()
+main = do
+  [_, name] ← getArgs | _ ⇒ die "usage: AdvanceReplay greedy|squared"
+  mode ← case name of
+    "greedy" ⇒ pure promptly
+    "squared" ⇒ pure evenly
+    _ ⇒ die "unknown mode"
+  Right output ← pure (replay mode) | Left reason ⇒ die reason
+  putStrLn output

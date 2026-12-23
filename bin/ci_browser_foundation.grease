@@ -169,6 +169,9 @@ exercise_information() {
   cd "$repository_root"
   src/build/exec/ib-information-smoke | tee /tmp/ib-information-smoke.txt
   grep -Fx 'information-title=Build console' /tmp/ib-information-smoke.txt
+  grep -Fx 'html-entities-decode-once=True' /tmp/ib-information-smoke.txt
+  grep -Fx 'plain-entities-stay-literal=True' /tmp/ib-information-smoke.txt
+  grep -Fx 'anchor-after-entities=True' /tmp/ib-information-smoke.txt
   grep -Fx 'early-table-header=True' /tmp/ib-information-smoke.txt
   grep -Fx 'early-table-data=True' /tmp/ib-information-smoke.txt
   grep -Fx 'full-link=True' /tmp/ib-information-smoke.txt
