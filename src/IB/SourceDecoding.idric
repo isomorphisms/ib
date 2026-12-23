@@ -13,11 +13,14 @@ SourceOctet = Bits8
 -- not a decoded HTML representation. Refuse any scalar it cannot preserve.
 export
 source_octet_carrier : Text → Either Text (List SourceOctet)
-source_octet_carrier text = traverse octet (unpack text)
+source_octet_carrier text = collect_octets [] (unpack text)
   where
-    octet : Char → Either Text SourceOctet
-    octet character = if ord character <= 255 then Right (cast (ord character))
-      else Left "invalid-original-octet-carrier"
+    collect_octets : List SourceOctet → List Char → Either Text (List SourceOctet)
+    collect_octets collected [] = Right (reverse collected)
+    collect_octets collected (character :: rest) =
+      if ord character <= 255
+        then collect_octets (cast (ord character) :: collected) rest
+        else Left "invalid-original-octet-carrier"
 
 public export
 record HtmlDecodedText where

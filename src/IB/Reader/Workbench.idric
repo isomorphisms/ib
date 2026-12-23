@@ -1,7 +1,59 @@
 module IB.Reader.Workbench
 
 import Data.Text
+import Data.List
+import Data.List1
+import IB.LongViewTask
 import IB.Reader.Navigation
+import IB.HumanDecisions
+import IB.PensieveHome
+
+-- An acknowledged visit establishes presentation, never a human decision.
+-- IBH1 contains just the source and generation. Only this metadata is
+-- available to display until the Arena owner rechecks the original bytes.
+visit_evidence : IB.Reader.Navigation.RetainedSource → SourceReference
+visit_evidence source =
+  let identity = retained_identity source in
+    IB.HumanDecisions.RetainedSource identity (retained_generation source)
+      (TargetReference source_target identity)
+
+exposure : SourceReference → RetainedActivity
+exposure evidence = ActivityReference
+  ("presented:" ++ evidence.source_identity ++ ":" ++ evidence.revision_identity)
+  evidence observed_exposure
+
+descriptor : SourceReference → SourcePresentation
+descriptor evidence = ReadableSource evidence
+  ("Read source " ++ evidence.source_identity) "" ("Generation " ++ evidence.revision_identity)
+
+-- Project each visit independently. History owns occurrence order and can
+-- contain the same exact source twice. Home ranks and deduplicates sources.
+visit_row : SourceReference → Either Text HomeRow
+visit_row evidence =
+  case project_home default_home_budget [evidence] [] [exposure evidence] [descriptor evidence] of
+    Left _ ⇒ Left "History projection refused."
+    Right home ⇒ case home.rows of
+      [row] ⇒ Right row
+      _ ⇒ Left "Retained source unavailable."
+
+export
+projected_source_label : IB.Reader.Navigation.RetainedSource → Text
+projected_source_label source = case visit_row (visit_evidence source) of
+  Left reason ⇒ reason
+  Right row ⇒ row.title ++ "\n" ++ row.source_label ++ " · " ++ row.explanation
+
+checked_selection : BrowserHistory → Either Text BrowserHistory
+checked_selection selected = do
+  source ← case history_current selected of
+    Nothing ⇒ Left "That retained occurrence has no source."
+    Just source ⇒ Right source
+  let evidence = visit_evidence source
+  row ← visit_row evidence
+  case prepare_source_open default_home_budget [evidence] [] [exposure evidence]
+         [descriptor evidence] row.candidate of
+    Left _ ⇒ Left "Pensieve could not reopen that source."
+    Right reopened ⇒ if same_evidence reopened evidence then Right selected
+      else Left "The retained source changed."
 
 -- A projected occurrence has authority only while its exact browser-owned
 -- metadata revision is current. Labels and Android view identities carry no
@@ -14,4 +66,70 @@ select_projected_source expected current position = do
   if position < 0 || position >= 128 then Left "Invalid retained occurrence position" else Right ()
   case history_select (cast position) history of
     Nothing ⇒ Left "That retained occurrence is unavailable."
-    Just selected ⇒ Right selected
+    Just selected ⇒ checked_selection selected
+
+-- Only an admitted, ordinary reader presentation reaches this boundary.
+-- Never copy path, query or fragment into the lookup fields. Collapse controls
+-- in the source text before serialising a single TSV record.
+visit_field : Number → Text → Text
+visit_field limit value =
+  trim (pack (map (\character ⇒ if ord character < 32 then ' ' else character)
+    (take limit (unpack value))))
+
+export
+visit_fields : Text → Text → Text → Text
+visit_fields title address excerpt =
+  case neutral_origin_from_request address of
+    Nothing ⇒ ""
+    Just (origin, _) ⇒
+      let site = visit_field 128 (neutral_address_text origin)
+          heading = visit_field 120 title
+      in (if heading ≟ "" then site else heading) ++ "\t" ++ site ++ "\t" ++ visit_field 192 excerpt
+
+-- Search returns an occurrence ordinal and the original retained source
+-- pair, independently of the visible position on this page of results.
+archived_visit : Text → Either Text (Text, IB.Reader.Navigation.RetainedSource, HomeRow)
+archived_visit wire = case forget (split (≟ '\t') wire) of
+  [ordinal, identity, generation, title, site, excerpt] ⇒ do
+    source ← retained_source identity generation
+    let evidence = visit_evidence source
+    let presentation = ReadableSource evidence title excerpt site
+    if ordinal ≟ "" || not (all isDigit (unpack ordinal)) || title ≟ "" || site ≟ ""
+      then Left "Invalid visit metadata." else Right ()
+    case project_home default_home_budget [evidence] [] [exposure evidence] [presentation] of
+      Left _ ⇒ Left "Visit projection failed."
+      Right home ⇒ case home.rows of
+        [row] ⇒ case row.source_state of
+          readable_source ⇒ Right (ordinal, source, row)
+          source_unavailable ⇒ Left "Visit unavailable."
+        _ ⇒ Left "Visit unavailable."
+  _ ⇒ Left "Malformed visit."
+
+export
+archived_label : Text → Either Text Text
+archived_label wire = do
+  (ordinal, source, row) ← archived_visit wire
+  let description = case row.excerpt of
+        Just excerpt ⇒ "\n" ++ excerpt
+        Nothing ⇒ ""
+  Right (row.title ++ "\n" ++ row.source_label ++ " · Visit " ++ ordinal ++
+    " · Generation " ++ retained_generation source ++ description)
+
+find_on_path : IB.Reader.Navigation.RetainedSource → Number →
+  List IB.Reader.Navigation.RetainedSource → Maybe Number
+find_on_path _ _ [] = Nothing
+find_on_path wanted position (source :: rest) =
+  if same_retained_source wanted source then Just position
+    else find_on_path wanted (S position) rest
+
+export
+select_archived_source : Text → Text → Text → Either Text BrowserHistory
+select_archived_source expected current wire = do
+  if expected /= current then Left "History changed. Search again." else Right ()
+  history ← read_history current
+  (_, source, _) ← archived_visit wire
+  case find_on_path source 0 (history_sources history) of
+    Just position ⇒ case history_select position history of
+      Nothing ⇒ Left "Visit unavailable."
+      Just selected ⇒ checked_selection selected
+    Nothing ⇒ checked_selection (history_arrive source history)

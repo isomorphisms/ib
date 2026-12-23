@@ -299,17 +299,71 @@ copy_source_selection source displayed coordinates first after =
     if finish <= start then Nothing
       else Just (pack (take (finish `minus` start) (drop start (unpack source))))
 
-link_at : Number → List DisplayRow → Text
-link_at point [] = ""
-link_at point (row :: rest) =
-  if point >= row.first_display && S point < row.after_display
-    then row.target else link_at point rest
+-- Attach the point of departure to the same checked link hit. The label
+-- counts textual blocks, not display lines that change with the viewport.
+link_hit : Text → Number → Number → List DisplayRow → Maybe (Number, Number, Text)
+link_hit source point block [] = Nothing
+link_hit source point block (row :: rest) =
+  if point < row.first_display then Nothing
+  else if point < row.after_display
+    then if row.target ≟ "" || S point ≟ row.after_display then Nothing
+      else do
+        original ← row_boundary True source row point
+        Just (original, block, row.target)
+    else case row.kind of
+      Separator ⇒ link_hit source point (S block) rest
+      _ ⇒ link_hit source point block rest
+
+checked_link : Text → Text → Text → Int32 → Maybe (Number, Number, Text)
+checked_link source displayed coordinates point =
+  if point < 0 then Nothing else do
+    rows ← read_projection source displayed coordinates
+    link_hit source (cast point) 1 rows
 
 export
 selection_link_at : Text → Text → Text → Int32 → Text
 selection_link_at source displayed coordinates point =
-  if point < 0 then ""
-  else fromMaybe "" $ do
-    rows ← read_projection source displayed coordinates
-    _ ← source_boundary True source (cast point) rows
-    Just (link_at (cast point) rows)
+  case checked_link source displayed coordinates point of
+    Nothing ⇒ ""
+    Just (_, _, target) ⇒ target
+
+export
+link_departure : Text → Text → Text → Int32 → Text
+link_departure source displayed coordinates point =
+  case checked_link source displayed coordinates point of
+    Nothing ⇒ ""
+    Just (original, block, target) ⇒ cast original ++ "\t" ++ cast block ++ "\t" ++ target
+
+-- Resolve in the new projection. Hidden controls and suppressed trailing
+-- spaces have no advance. An exact soft wrap belongs to the following row.
+passage_units : List Char → Number
+passage_units [] = 0
+passage_units (character :: rest) =
+  if hidden_character character then passage_units rest
+    else utf16_units character + passage_units rest
+
+passage_row : Text → Number → List DisplayRow → Maybe Number
+passage_row source wanted [] = Nothing
+passage_row source wanted (row :: rest) =
+  if wanted >= row.after_source then passage_row source wanted rest
+  else if wanted < row.first_source || row.target ≟ "" then Nothing
+  else let prefix = take (wanted `minus` row.first_source) (drop row.first_source (unpack source))
+           advance = passage_units prefix
+           visible = (row.after_display `minus` row.first_display) `minus` 1 in
+       Just (row.first_display + min advance visible)
+
+export
+passage_display_offset : SelectionProjection → Int32 → Int32 → Int32
+passage_display_offset (Projected source _ rows _) original fallback =
+  if original < 0 || original >= 2097152 then fallback
+    else case passage_row source (cast original) rows of
+      Nothing ⇒ fallback
+      Just point ⇒ cast point
+
+-- On Back the last link departure can be newer than the prepared page.
+-- Reuse the checked selection mapping without parsing HTML or reflowing.
+export
+restored_passage : Text → Text → Text → Int32 → Int32 → Maybe Int32
+restored_passage source displayed coordinates original fallback = do
+  rows ← read_projection source displayed coordinates
+  Just (passage_display_offset (Projected source displayed rows []) original fallback)

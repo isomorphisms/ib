@@ -3,7 +3,13 @@ module HtmlAnchorSmoke
 import Data.Text
 import IB.HtmlAnchors
 import IB.HtmlPrepaint
+import IB.Prepaint
 import IB.Reader.Document
+import IB.Reader.Selection
+import IB.SourceDecoding
+import IB.Strand
+import IB.Reflow.Source
+import IB.Reflow.SourceBreaks
 import IB.Prepaint.Reflow
 import IB.Reflow
 import System
@@ -20,13 +26,16 @@ source_html =
   "<p id='plus+name'>literal plus</p><a href='#inside'>Jump</a>" ++
   "</body></html>"
 
-fixture_evidence : HtmlEvidence
-fixture_evidence =
+fixture_evidence_for : Text → HtmlEvidence
+fixture_evidence_for html =
   let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      count : Integer = cast (length (unpack source_html)) in
+      count : Integer = cast (length (unpack html)) in
   HtmlSourceEvidence "arena:anchor-fixture" "1" digest digest count count
     "https://example.com/anchors#inside" "https://example.com/anchors#inside"
     "text/html" "utf-8" "200" True True
+
+fixture_evidence : HtmlEvidence
+fixture_evidence = fixture_evidence_for source_html
 
 point_is : HtmlPrepaintResult → Text → Number → Number → Bool
 point_is document label block point =
@@ -49,6 +58,147 @@ bad_fragment encoded = case decode_html_fragment encoded of
   Left _ ⇒ True
   Right _ ⇒ False
 
+passage_cases : Either Text Bool
+passage_cases = do
+  let address = "https://example.com/anchors#inside"
+  let label = "🌍 ca" ++ pack [chr 173] ++ "fé notes"
+  reference ← case link_reference address of
+    Nothing ⇒ Left "Bad citation address"
+    Just value ⇒ Right value
+  first ← reflow_source (Requirements 16 promptly) (length . unpack) "lead"
+  narrow ← reflow_source (Requirements 5 promptly) (length . unpack) label
+  wide ← reflow_source (Requirements 24 evenly) (length . unpack) label
+  let intro = PreparedBlock 0 (TextBlock "lead") (Just "lead") first
+  let citation = Link label reference
+  origin ← selection_of_blocks [intro, PreparedBlock 1 citation (Just label) narrow]
+  opened ← selection_of_blocks [intro, PreparedBlock 1 citation (Just label) wide]
+  let hit = link_departure (projected_source origin) (projected_display origin) (projected_coordinates origin)
+  -- The source has a hidden discretionary hyphen and a two-unit emoji.
+  -- Source codepoint 14 begins "notes" on either projection.
+  let tap : Int32 = 16
+  let revisit = restored_passage (projected_source opened) (projected_display opened)
+  Right (hit 0 ≟ "" && hit 7 ≟ "" && hit (-1) ≟ "" &&
+    revisit (projected_coordinates opened) 14 99 ≟ Just 14 &&
+    revisit (projected_coordinates opened) (-1) 99 ≟ Just 99 &&
+    revisit "IBP1\ntampered\n" 14 99 ≟ Nothing &&
+    hit tap ≟ ("14\t2\t" ++ address) && passage_display_offset origin 14 (-1) ≟ tap &&
+    passage_display_offset opened 14 (-1) ≟ 14 &&
+    passage_display_offset opened 1 99 ≟ 99 &&
+    passage_display_offset opened 700 99 ≟ 99 &&
+    link_departure (projected_source origin) "tampered" (projected_coordinates origin) tap ≟ "")
+
+-- Synthetic HTML fixture. Newlines in the markup are whitespace, while
+-- four explicit breaks must survive extraction and both native layout modes.
+break_html : Text
+break_html = "<p><BR> A\r\n  B<br /> \n <Br/> <span id='inside'>" ++
+  "&frac12; &#x1F30D; WIDEFORMULA</span><br></p>"
+
+break_source : Text
+break_source = "\nA B\n\n½ 🌍 WIDEFORMULA\n"
+
+mandatory_line : SourceLine → Bool
+mandatory_line line = case line.ending of
+  MandatoryBreak ⇒ True
+  _ ⇒ False
+
+break_projection : HtmlPrepaintResult → reflow_adverb → Number → Either Text Text
+break_projection admitted mode width = do
+  layout ← reflow_html_prepaint_advances (Requirements width mode)
+    "unit-codepoint-advances-v1" (\_ ⇒ 1) admitted
+  highlight ← html_fragment_display_offset layout "inside"
+  projection ← selection_projection layout.revision_layout
+  let source = projected_source projection
+  let displayed = projected_display projection
+  let coordinates = projected_coordinates projection
+  let display_units : Number = sum (map (\c ⇒ if ord c > 65535 then 2 else 1) (unpack displayed))
+  let end_point : Int32 = cast display_units
+  let lines = concat (map (\block ⇒ block.text_lines) layout.revision_layout.block_plans)
+  if highlight ≟ 6 && source ≟ break_source &&
+      length (filter mandatory_line lines) ≟ 4 &&
+      all (\line ⇒ length (unpack line.visible_text) <= width) lines &&
+      copy_source_selection source displayed coordinates 0 end_point ≟ break_source
+    then Right displayed else Left "Incorrect hard break, anchor, width or source copy"
+
+break_layouts : HtmlPrepaintResult → reflow_adverb → Either Text Bool
+break_layouts admitted mode = do
+  narrow ← break_projection admitted mode 5
+  wide ← break_projection admitted mode 40
+  again ← break_projection admitted mode 5
+  Right (narrow /= wide && narrow ≟ again && wide ≟ break_source)
+
+break_cases : Either Text Bool
+break_cases = do
+  admitted ← convert_admitted_html (fixture_evidence_for break_html) break_html
+  greedy ← break_layouts admitted promptly
+  balanced ← break_layouts admitted evenly
+  Right (greedy && balanced && point_is admitted "inside" 0 6)
+
+-- HTTP provided the MIME type only. Test the same missing-charset path as
+-- the retained reader, including an actual Windows-1252 punctuation octet.
+legacy_read : Text → Text → Either Text HtmlPrepaintResult
+legacy_read charset head =
+  let html = "<html><head>" ++ head ++ "</head><body><p>A" ++ pack [chr 146] ++ "B</p></body></html>"
+      receipt = { charset := charset, utf8_decoded := False } (fixture_evidence_for html) in do
+    _ ← verify_committed_html_representation receipt html
+    decode_committed_html_source receipt html
+
+legacy_refused : Text → Bool
+legacy_refused head = case legacy_read "UNOBSERVED" head of
+  Left _ ⇒ True
+  Right _ ⇒ False
+
+-- The same octets with and without a transport charset reach different
+-- refusal points. Neither may replace a previously displayed document.
+binary_refusal : Text → Text → Bool
+binary_refusal charset expected =
+  let bytes = pack (map chr [0, 255, 1, 66, 73, 78])
+      response = { mime_type := "application/octet-stream", charset := charset,
+                   utf8_decoded := False } (fixture_evidence_for bytes) in
+  case decode_committed_html_source response bytes of
+    Left reason ⇒ reason ≟ expected
+    Right _ ⇒ False
+
+legacy_charset : Bool
+legacy_charset =
+  let meta = "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=iso-8859-1\">"
+      declaration = "<meta charset='windows-1252'>" in
+  case legacy_read "UNOBSERVED" ("<title>Article</title>" ++ meta) of
+    Left _ ⇒ False
+    Right decoded ⇒ case (decoded.evidence.provenance, decoded.decoding) of
+      (OriginalIcuResponse original, Just derivative) ⇒
+        original.charset ≟ "UNOBSERVED" && derivative.selected_encoding ≟ "windows-1252" &&
+        any (\block ⇒ block_text block ≟ Just "A’B") decoded.revision.blocks &&
+        all legacy_refused ["", meta ++ declaration, "<script>" ++ meta ++ "</script>",
+          "<title>" ++ meta ++ "</title>", "<!-- " ++ meta ++ " -->",
+          "</head><body>" ++ meta, "<meta charset='unknown'>",
+          "<meta charset='windows-1252' charset='utf-8'>"] &&
+        case legacy_read "utf-16" meta of
+          Left _ ⇒ True
+          Right _ ⇒ False
+      _ ⇒ False
+
+-- Positive kerning can push a candidate over the limit. Keep the selection
+-- unchanged, including the space replaced by the new soft wrap.
+shaped_width : Text → Number
+shaped_width line = if line ≟ "ab cd" then 7 else length (unpack line)
+
+measured_cases : reflow_adverb → Either Text Bool
+measured_cases mode = do
+  let html = "<p>ab cd</p>"
+  initial ← prepare_committed_document_advances (fixture_evidence_for html) html
+    (Requirements 6 mode) "unit-codepoint-advances-v1" (\_ ⇒ 1)
+  before ← selection_projection initial.revision_layout
+  fitted ← fit_measured_layout (\_ ⇒ 1) shaped_width initial
+  after ← selection_projection fitted.revision_layout
+  let source = projected_source after
+  let display = projected_display after
+  let refused = case fit_measured_layout (\_ ⇒ 1) (\_ ⇒ 99) initial of
+        Left _ ⇒ True
+        Right _ ⇒ False
+  Right (projected_display before ≟ "ab cd\n" && display ≟ "ab\ncd\n" &&
+    source ≟ "ab cd" && fitted.revision_layout.requirements.available_width ≟ 6 &&
+    copy_source_selection source display (projected_coordinates after) 0 6 ≟ source && refused)
+
 %export "dex:html_anchor_cases"
 html_anchor_cases : IO ()
 html_anchor_cases = do
@@ -68,7 +218,18 @@ html_anchor_cases = do
           point_is admitted "priority" 7 0 && point_is admitted "plus+name" 8 0 &&
           refused_point admitted "hidden" && refused_point admitted "missing" &&
           refused_point admitted "%69nside" && point ≟ 36)
-  let passed = decoder_cases && case result of
+  let passages = case passage_cases of
+        Right verified ⇒ verified
+        Left _ ⇒ False
+  let breaks = case break_cases of
+        Right verified ⇒ verified
+        Left _ ⇒ False
+  let measured = case (measured_cases promptly, measured_cases evenly) of
+        (Right True, Right True) ⇒ True
+        _ ⇒ False
+  let binaries = binary_refusal "UNOBSERVED" "unsupported-charset" &&
+        binary_refusal "utf-8" "unsupported-mime"
+  let passed = passages && decoder_cases && breaks && legacy_charset && binaries && measured && case result of
         Left _ ⇒ False
         Right value ⇒ value
   putStrLn (show passed)

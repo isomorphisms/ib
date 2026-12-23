@@ -14,6 +14,8 @@ typedef struct ib_ingress_capability ib_ingress_capability;
  * session until the final remote reference and in-flight call have gone. */
 ib_ingress_capability *ib_ingress_capability_new(ib_ingress_publish publish,
                                                 void *source_owner);
+void ib_ingress_capability_guard(ib_ingress_capability *capability, uint64_t epoch,
+                                 int (*authorized)(JNIEnv *, uint64_t));
 ib_shizuku_arena_ingress *ib_ingress_capability_session(ib_ingress_capability *capability);
 void ib_ingress_capability_retain(ib_ingress_capability *capability);
 void ib_ingress_capability_release(ib_ingress_capability *capability);

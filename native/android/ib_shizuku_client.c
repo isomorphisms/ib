@@ -1,8 +1,10 @@
 /* Shizuku API 13 platform wire, pinned at a27f6e4151. This adapter authenticates
  * SDK delivery and authorization. It owns no browser state or network client. */
 #include "ib_shizuku_client.h"
+#include "ib_reader_authority.h"
 #include "ib_binder_flags.h"
 #include "ib_shizuku_worker.h"
+#include "ib_shizuku_arena_ingress.h"
 #include <android/log.h>
 
 #include <errno.h>
@@ -34,22 +36,45 @@ static struct {
     ib_shizuku_revocation_handler handler;
     void *handler_owner;
     unsigned handlers_running;
+    void (*observer)(JNIEnv *);
+    ib_reader_authority checks;
 } client = {
     .mutex = PTHREAD_MUTEX_INITIALIZER,
     .handlers_finished = PTHREAD_COND_INITIALIZER
 };
 static pthread_mutex_t delivery_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t worker_request_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+ib_shizuku_capability_state ib_shizuku_client_display(uid_t *uid) {
+    pthread_mutex_lock(&client.mutex);
+    ib_shizuku_capability_state state = client.state;
+    if (uid) *uid = state == IB_SHIZUKU_AUTHORIZED ? client.sender_uid : (uid_t)-1;
+    pthread_mutex_unlock(&client.mutex);
+    return state;
+}
+
+void ib_shizuku_client_set_observer(void (*observer)(JNIEnv *)) {
+    pthread_mutex_lock(&client.mutex);
+    client.observer = observer;
+    pthread_mutex_unlock(&client.mutex);
+}
+
+static void notify_attachment(JNIEnv *e) {
+    pthread_mutex_lock(&client.mutex);
+    void (*observer)(JNIEnv *) = client.observer;
+    pthread_mutex_unlock(&client.mutex);
+    if (observer) observer(e);
+}
 static struct {
     pthread_mutex_t mutex;
     pthread_cond_t changed;
-    jobject connection, service;
+    jobject connection, service, server, options;
     uint64_t epoch;
     uid_t uid;
-    int dead;
+    int dead, trim, registered, watcher;
+    struct timespec expires;
 } worker_connection = {
-    .mutex = PTHREAD_MUTEX_INITIALIZER,
-    .changed = PTHREAD_COND_INITIALIZER
+    .mutex = PTHREAD_MUTEX_INITIALIZER
 };
 
 static void unlink_death(JNIEnv *e, jobject server, jobject death) {
@@ -559,10 +584,10 @@ jobject ib_shizuku_client_authorized_server(JNIEnv *e, uid_t *uid, uint64_t *epo
     return server;
 }
 
-int ib_shizuku_client_request_permission(JNIEnv *e) {
+static int request_permission_at(JNIEnv *e, uint64_t before) {
     pthread_mutex_lock(&client.mutex);
-    jobject server = client.server && client.attached ? (*e)->NewLocalRef(e, client.server) : NULL;
-    uint64_t before = client.epoch;
+    jobject server = client.server && client.attached && before == client.epoch ?
+        (*e)->NewLocalRef(e, client.server) : NULL;
     pthread_mutex_unlock(&client.mutex);
     if (!server) {
         if (consume_platform_failure(e))
@@ -595,6 +620,63 @@ int ib_shizuku_client_request_permission(JNIEnv *e) {
         return -1;
     }
     return ok ? 0 : -1;
+}
+
+static void abandon_checks(void) {
+    pthread_mutex_lock(&client.mutex);
+    client.checks = (ib_reader_authority){0};
+    pthread_mutex_unlock(&client.mutex);
+}
+
+/* No Activity reference crosses a Binder call. Android may deliver a
+ * permission result while the request itself is still blocked. */
+static void *check_authority(void *opaque) {
+    JavaVM *vm = opaque;
+    JNIEnv *e = NULL;
+    if ((*vm)->AttachCurrentThreadAsDaemon(vm, &e, NULL) != JNI_OK) {
+        abandon_checks();
+        return NULL;
+    }
+    for (;;) {
+        uint64_t prompt;
+        pthread_mutex_lock(&client.mutex);
+        ib_authority_event pending = ib_authority_next(&client.checks, client.epoch, &prompt);
+        ib_shizuku_capability_state previous = client.state;
+        pthread_mutex_unlock(&client.mutex);
+        if (!pending) break;
+        if ((*e)->PushLocalFrame(e, 128) != 0) {
+            (*e)->ExceptionClear(e);
+            abandon_checks();
+            break;
+        }
+        if (prompt) (void)request_permission_at(e, prompt);
+        (void)ib_shizuku_client_authorization(e, NULL, NULL);
+        if (pending != IB_AUTHORITY_POLL || previous != ib_shizuku_client_display(NULL))
+            notify_attachment(e);
+        (*e)->PopLocalFrame(e, NULL);
+    }
+    (*vm)->DetachCurrentThread(vm);
+    return NULL;
+}
+
+static int schedule_check(JNIEnv *e, ib_authority_event event) {
+    pthread_mutex_lock(&client.mutex);
+    int attached = client.server && client.attached;
+    int start = attached && ib_authority_schedule(&client.checks, event, client.epoch);
+    pthread_mutex_unlock(&client.mutex);
+    if (!start) return attached ? 0 : -1;
+    JavaVM *vm = NULL;
+    pthread_t thread;
+    if ((*e)->GetJavaVM(e, &vm) != JNI_OK || pthread_create(&thread, NULL, check_authority, vm)) {
+        abandon_checks();
+        return -1;
+    }
+    pthread_detach(thread);
+    return 0;
+}
+
+int ib_shizuku_client_request_permission(JNIEnv *e) {
+    return schedule_check(e, IB_AUTHORITY_REQUEST);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -712,16 +794,11 @@ Java_org_isomorphisms_ib_ShizukuApplicationCallback_onTransact(JNIEnv *e, jobjec
             pthread_mutex_unlock(&client.mutex);
         }
     }
-    if (ok && code == 3) {
-        /* The reply wakes the app's state check; only checkSelfPermission
-         * grants current authority, never the claimed Boolean in this Bundle. */
-        uid_t observed_uid;
-        uint64_t observed_epoch;
-        (void)ib_shizuku_client_authorization(e, &observed_uid, &observed_epoch);
-    }
     if (consume_platform_failure(e)) ok = 0;
     if (current && known_callback && !ok)
         (void)invalidate_at(e, IB_SHIZUKU_PLATFORM_ERROR, 1, before);
+    /* The reply only wakes a check. Its claimed Boolean grants nothing. */
+    if (ok && schedule_check(e, IB_AUTHORITY_CHANGED) != 0) notify_attachment(e);
     (*e)->PopLocalFrame(e, NULL);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
@@ -734,25 +811,21 @@ Java_org_isomorphisms_ib_ShizukuDeathRecipient_binderDied(JNIEnv *e, jobject rec
     uint64_t before = client.epoch;
     pthread_mutex_unlock(&client.mutex);
     if (current) (void)invalidate_at(e, IB_SHIZUKU_UNAVAILABLE, 1, before);
+    if (current) notify_attachment(e);
     (*e)->PopLocalFrame(e, NULL);
 }
 
 JNIEXPORT jint JNICALL
 Java_org_isomorphisms_ib_ShizukuClient_state(JNIEnv *e, jclass type) {
     (void)type;
-    if ((*e)->PushLocalFrame(e, 128) != 0) return IB_SHIZUKU_PLATFORM_ERROR;
-    ib_shizuku_capability_state state = ib_shizuku_client_authorization(e, NULL, NULL);
-    (*e)->PopLocalFrame(e, NULL);
-    return state;
+    (void)schedule_check(e, IB_AUTHORITY_POLL);
+    return ib_shizuku_client_display(NULL);
 }
 
 JNIEXPORT jint JNICALL
 Java_org_isomorphisms_ib_ShizukuClient_requestPermission(JNIEnv *e, jclass type) {
     (void)type;
-    if ((*e)->PushLocalFrame(e, 128) != 0) return -1;
-    int result = ib_shizuku_client_request_permission(e);
-    (*e)->PopLocalFrame(e, NULL);
-    return result;
+    return ib_shizuku_client_request_permission(e);
 }
 
 /* This provider is capability delivery only. Other content operations have
@@ -879,11 +952,15 @@ Java_org_isomorphisms_ib_ShizukuWorkerConnection_onTransact(JNIEnv *e, jobject s
     ok = ok && (code == 2 || global) && !(*e)->ExceptionCheck(e);
     if (ok) {
         pthread_mutex_lock(&worker_connection.mutex);
+        /* A connection admits one service identity. A delayed callback must
+         * never replace it between requests or resurrect a retired slot. */
         if (worker_connection.connection && worker_connection.epoch == epoch && !worker_connection.dead &&
+            (code == 2 || !worker_connection.service) &&
             (*e)->IsSameObject(e, self, worker_connection.connection)) {
-            if (worker_connection.service) (*e)->DeleteGlobalRef(e, worker_connection.service);
-            worker_connection.service = global;
-            global = NULL;
+            if (code == 1) {
+                worker_connection.service = global;
+                global = NULL;
+            }
             worker_connection.dead = code == 2;
             pthread_cond_broadcast(&worker_connection.changed);
         } else ok = 0;
@@ -896,55 +973,195 @@ Java_org_isomorphisms_ib_ShizukuWorkerConnection_onTransact(JNIEnv *e, jobject s
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+/* worker_request_mutex serializes registration, dispatch and retirement.
+ * The short connection mutex protects callbacks and the idle deadline. No
+ * Binder call or wait for the request slot runs under that mutex. */
+static int worker_clock_ready(void) {
+    static int ready;
+    if (!ready) {
+        pthread_condattr_t attr;
+        if (pthread_condattr_init(&attr) != 0) return 0;
+        ready = !pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) &&
+            !pthread_cond_init(&worker_connection.changed, &attr);
+        pthread_condattr_destroy(&attr);
+    }
+    return ready;
+}
+
+void ib_shizuku_worker_trim(void) {
+    pthread_mutex_lock(&worker_connection.mutex);
+    if (worker_connection.connection) {
+        worker_connection.trim = 1;
+        pthread_cond_broadcast(&worker_connection.changed);
+    }
+    pthread_mutex_unlock(&worker_connection.mutex);
+}
+
+static int worker_expired_locked(void) {
+    struct timespec now;
+    return !worker_connection.service || worker_connection.dead || worker_connection.trim ||
+        clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec > worker_connection.expires.tv_sec ||
+        (now.tv_sec == worker_connection.expires.tv_sec && now.tv_nsec >= worker_connection.expires.tv_nsec);
+}
+
+static void release_worker(JNIEnv *e) {
+    pthread_mutex_lock(&worker_connection.mutex);
+    jobject connection = worker_connection.connection, service = worker_connection.service;
+    jobject server = worker_connection.server, options = worker_connection.options;
+    int registered = worker_connection.registered;
+    worker_connection.connection = worker_connection.service = NULL;
+    worker_connection.server = worker_connection.options = NULL;
+    worker_connection.registered = 0;
+    worker_connection.dead = 1;
+    pthread_cond_broadcast(&worker_connection.changed);
+    pthread_mutex_unlock(&worker_connection.mutex);
+    /* Invalidate the callback before removing the original registration. */
+    if (registered && bundle_boolean(e, options, "shizuku:user-service-remove", JNI_TRUE))
+        (void)user_service_rpc(e, server, 13, connection, options);
+    (void)consume_platform_failure(e);
+    if (connection) (*e)->DeleteGlobalRef(e, connection);
+    if (service) (*e)->DeleteGlobalRef(e, service);
+    if (server) (*e)->DeleteGlobalRef(e, server);
+    if (options) (*e)->DeleteGlobalRef(e, options);
+}
+
+/* At most one waiter per burst. It owns no Activity, request or ingress.
+ * Taking the request slot before rechecking the deadline prevents an old
+ * timer from detaching a busy or newly refreshed worker. */
+static void *watch_worker(void *argument) {
+    JavaVM *vm = argument;
+    JNIEnv *e = NULL;
+    int attached = (*vm)->AttachCurrentThreadAsDaemon(vm, (void *)&e, NULL) == JNI_OK;
+    pthread_mutex_lock(&worker_connection.mutex);
+    worker_connection.watcher = attached;
+    pthread_cond_broadcast(&worker_connection.changed);
+    while (attached) {
+        while (!worker_expired_locked()) {
+            struct timespec expires = worker_connection.expires;
+            int result = pthread_cond_timedwait(&worker_connection.changed, &worker_connection.mutex, &expires);
+            if (result && result != ETIMEDOUT && result != EINTR) worker_connection.trim = 1;
+        }
+        pthread_mutex_unlock(&worker_connection.mutex);
+        pthread_mutex_lock(&worker_request_mutex);
+        pthread_mutex_lock(&worker_connection.mutex);
+        if (worker_expired_locked()) {
+            worker_connection.watcher = 0;
+            pthread_mutex_unlock(&worker_connection.mutex);
+            release_worker(e);
+            pthread_mutex_unlock(&worker_request_mutex);
+            (*vm)->DetachCurrentThread(vm);
+            return NULL;
+        }
+        pthread_mutex_unlock(&worker_request_mutex);
+    }
+    pthread_mutex_unlock(&worker_connection.mutex);
+    return NULL;
+}
+
+/* A failed timer or VM attachment falls back to immediate retirement without
+ * changing the outcome of an already committed read. */
+static int park_worker(JNIEnv *e) {
+    JavaVM *vm = NULL;
+    if ((*e)->GetJavaVM(e, &vm) != JNI_OK) return 0;
+    pthread_mutex_lock(&worker_connection.mutex);
+    int keep = !worker_connection.dead && !worker_connection.trim &&
+        clock_gettime(CLOCK_MONOTONIC, &worker_connection.expires) == 0;
+    if (keep) {
+        worker_connection.expires.tv_sec += 10;
+        if (!worker_connection.watcher) {
+            pthread_t thread;
+            worker_connection.watcher = -1;
+            if (pthread_create(&thread, NULL, watch_worker, vm) == 0) {
+                pthread_detach(thread);
+                while (worker_connection.watcher < 0)
+                    pthread_cond_wait(&worker_connection.changed, &worker_connection.mutex);
+            } else worker_connection.watcher = 0;
+        }
+        keep = worker_connection.watcher && !worker_connection.dead && !worker_connection.trim;
+        pthread_cond_broadcast(&worker_connection.changed);
+    }
+    pthread_mutex_unlock(&worker_connection.mutex);
+    return keep;
+}
+
+static jobject start_worker(JNIEnv *e, jobject context, jobject server, uid_t uid, uint64_t epoch) {
+    jobject options = worker_options(e, context);
+    jobject connection = options ? construct(e, "org/isomorphisms/ib/ShizukuWorkerConnection") : NULL;
+    jmethodID attach_interface = method(e, "android/os/Binder", "attachInterface", "(Landroid/os/IInterface;Ljava/lang/String;)V");
+    jstring descriptor = connection && attach_interface ? (*e)->NewStringUTF(e, WORKER_CONNECTION_DESCRIPTOR) : NULL;
+    if (descriptor) (*e)->CallVoidMethod(e, connection, attach_interface, NULL, descriptor);
+    if (!descriptor || (*e)->ExceptionCheck(e)) return NULL;
+    jobject broker = (*e)->NewGlobalRef(e, server);
+    jobject args = broker ? (*e)->NewGlobalRef(e, options) : NULL;
+    jobject callback = args ? (*e)->NewGlobalRef(e, connection) : NULL;
+    pthread_mutex_lock(&worker_connection.mutex);
+    worker_connection.connection = callback;
+    worker_connection.server = broker;
+    worker_connection.options = args;
+    worker_connection.epoch = epoch;
+    worker_connection.uid = uid;
+    worker_connection.dead = worker_connection.trim = 0;
+    pthread_mutex_unlock(&worker_connection.mutex);
+    int registered = callback && user_service_rpc(e, server, 12, connection, options);
+    __android_log_print(ANDROID_LOG_INFO, "IBReader", "worker registration accepted=%d", registered);
+    struct timespec deadline = {0};
+    int ok = registered && clock_gettime(CLOCK_MONOTONIC, &deadline) == 0;
+    deadline.tv_sec += 32;
+    pthread_mutex_lock(&worker_connection.mutex);
+    worker_connection.registered = registered;
+    while (ok && !worker_connection.dead && !worker_connection.service) {
+        int waited = pthread_cond_timedwait(&worker_connection.changed, &worker_connection.mutex, &deadline);
+        if (waited != 0 && waited != EINTR) ok = 0;
+    }
+    jobject service = ok && !worker_connection.dead ? worker_connection.service : NULL;
+    pthread_mutex_unlock(&worker_connection.mutex);
+    return service;
+}
+
+static jobject obtain_worker(JNIEnv *e, jobject context, jobject server, uid_t uid, uint64_t epoch) {
+    pthread_mutex_lock(&worker_connection.mutex);
+    int matches = !worker_expired_locked() && worker_connection.epoch == epoch &&
+        worker_connection.uid == uid && (*e)->IsSameObject(e, server, worker_connection.server);
+    jobject service = matches ? worker_connection.service : NULL;
+    pthread_mutex_unlock(&worker_connection.mutex);
+    if (service) {
+        jmethodID alive = method(e, "android/os/IBinder", "isBinderAlive", "()Z");
+        if (alive && (*e)->CallBooleanMethod(e, service, alive) && !(*e)->ExceptionCheck(e)) {
+            __android_log_print(ANDROID_LOG_INFO, "IBReader", "worker reused");
+            return service;
+        }
+        (void)consume_platform_failure(e);
+    }
+    release_worker(e);
+    return start_worker(e, context, server, uid, epoch);
+}
+
 int ib_shizuku_worker_acquire(JNIEnv *e, jobject context, jobject ingress,
-    const char *request_id, uint64_t generation, uint64_t authorized_epoch) {
+    const char *request_id, uint64_t generation, uint64_t authorized_epoch,
+    const atomic_bool *cancelled) {
+    /* Queue only on the acquisition thread. Retiring the UI slot does not
+     * mean the preceding user-service removal RPC has finished. */
     if (!e || !context || !ingress || !request_id || !generation || generation > INT64_MAX ||
-        pthread_mutex_trylock(&worker_request_mutex) != 0) return -1;
-    if ((*e)->PushLocalFrame(e, 128) != 0) { pthread_mutex_unlock(&worker_request_mutex); return -1; }
+        ib_ingress_claim_worker(&worker_request_mutex, cancelled, NULL) != 0) return -1;
+    if (!worker_clock_ready() || (*e)->PushLocalFrame(e, 128) != 0) { pthread_mutex_unlock(&worker_request_mutex); return -1; }
     uid_t uid = (uid_t)-1;
     uint64_t epoch = 0;
     jobject server = ib_shizuku_client_authorized_server(e, &uid, &epoch);
     /* Root is a distinct, not-yet-qualified profile. Do not broaden ingress. */
-    int ok = server && uid == 2000 && epoch == authorized_epoch;
-    jobject options = ok ? worker_options(e, context) : NULL;
-    jobject connection = options ? construct(e, "org/isomorphisms/ib/ShizukuWorkerConnection") : NULL;
-    jmethodID attach_interface = method(e, "android/os/Binder", "attachInterface", "(Landroid/os/IInterface;Ljava/lang/String;)V");
-    jstring connection_descriptor = connection && attach_interface ? (*e)->NewStringUTF(e, WORKER_CONNECTION_DESCRIPTOR) : NULL;
-    if (connection_descriptor) (*e)->CallVoidMethod(e, connection, attach_interface, NULL, connection_descriptor);
-    jobject global = connection ? (*e)->NewGlobalRef(e, connection) : NULL;
-    ok = ok && global && connection_descriptor && !(*e)->ExceptionCheck(e);
-    pthread_mutex_lock(&worker_connection.mutex);
-    worker_connection.connection = global;
-    worker_connection.service = NULL;
-    worker_connection.epoch = epoch;
-    worker_connection.uid = uid;
-    worker_connection.dead = 0;
-    pthread_mutex_unlock(&worker_connection.mutex);
-    int registered = ok && user_service_rpc(e, server, 12, connection, options);
-    __android_log_print(ANDROID_LOG_INFO, "IBReader", "worker registration accepted=%d", registered);
-    ok = registered;
-    jobject service = NULL;
-    if (ok) {
-        struct timespec deadline = {0};
-        ok = clock_gettime(CLOCK_REALTIME, &deadline) == 0;
-        deadline.tv_sec += 32;
-        pthread_mutex_lock(&worker_connection.mutex);
-        while (ok && !worker_connection.dead && !worker_connection.service) {
-            int waited = pthread_cond_timedwait(&worker_connection.changed, &worker_connection.mutex, &deadline);
-            if (waited != 0 && waited != EINTR) ok = 0;
-        }
-        if (ok && !worker_connection.dead && worker_connection.service)
-            service = (*e)->NewLocalRef(e, worker_connection.service);
-        pthread_mutex_unlock(&worker_connection.mutex);
-        ok = ok && service && !(*e)->ExceptionCheck(e);
+    /* An obsolete caller must not detach a newer connection. Real permission
+     * loss already wakes the waiter in invalidate_at. */
+    if (!server || uid != 2000 || epoch != authorized_epoch || atomic_load(cancelled)) {
+        (*e)->PopLocalFrame(e, NULL);
+        pthread_mutex_unlock(&worker_request_mutex);
+        return -1;
     }
+    jobject service = obtain_worker(e, context, server, uid, epoch);
     uid_t now_uid;
     uint64_t now_epoch;
-    ok = ok && ib_shizuku_client_authorization(e, &now_uid, &now_epoch) == IB_SHIZUKU_AUTHORIZED &&
+    int ok = service && !atomic_load(cancelled) &&
+        ib_shizuku_client_authorization(e, &now_uid, &now_epoch) == IB_SHIZUKU_AUTHORIZED &&
         now_uid == uid && now_epoch == epoch;
-    jmethodID describe = method(e, "android/os/IBinder", "getInterfaceDescriptor", "()Ljava/lang/String;");
-    jstring actual = ok && describe ? (*e)->CallObjectMethod(e, service, describe) : NULL;
-    ok = ok && text_equals(e, actual, WORKER_DESCRIPTOR);
+    ok = ok && has_descriptor(e, service, WORKER_DESCRIPTOR);
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "worker connection received=%d authenticated=%d", service != NULL, ok);
     jobject data = ok ? parcel(e) : NULL, reply = ok ? parcel(e) : NULL;
     jmethodID binder = method(e, "android/os/Parcel", "writeStrongBinder", "(Landroid/os/IBinder;)V");
@@ -956,7 +1173,12 @@ int ib_shizuku_worker_acquire(JNIEnv *e, jobject context, jobject ingress,
     if (ok && !(*e)->ExceptionCheck(e)) (*e)->CallVoidMethod(e, data, name, id);
     if (ok && !(*e)->ExceptionCheck(e)) (*e)->CallVoidMethod(e, data, number, (jlong)generation);
     jmethodID send = method(e, "android/os/IBinder", "transact", "(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z");
-    if (ok && !(*e)->ExceptionCheck(e)) ok = send && (*e)->CallBooleanMethod(e, service, send, 2, data, reply, 0);
+    /* Each invocation gets a new ingress, generation and permission check.
+     * No replay if a Binder fails after submission. */
+    pthread_mutex_lock(&worker_connection.mutex);
+    ok = ok && !worker_connection.dead && !atomic_load(cancelled) && !(*e)->ExceptionCheck(e);
+    pthread_mutex_unlock(&worker_connection.mutex);
+    if (ok) ok = send && (*e)->CallBooleanMethod(e, service, send, 2, data, reply, 0);
     jmethodID read = method(e, "android/os/Parcel", "readInt", "()I");
     jint worker_result = ok && read && !(*e)->ExceptionCheck(e) ? (*e)->CallIntMethod(e, reply, read) : -1;
     ok = ok && read && !(*e)->ExceptionCheck(e) && worker_result == 0 &&
@@ -964,19 +1186,7 @@ int ib_shizuku_worker_acquire(JNIEnv *e, jobject context, jobject ingress,
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "worker acquisition result=%d accepted=%d", worker_result, ok);
     recycle(e, data, reply);
     if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
-    /* Detach the callback on every outcome. A late connection is permanently
-     * stale; it cannot deliver a handle into a later request's slot. */
-    pthread_mutex_lock(&worker_connection.mutex);
-    jobject held = worker_connection.service;
-    worker_connection.service = NULL;
-    worker_connection.connection = NULL;
-    worker_connection.dead = 1;
-    pthread_mutex_unlock(&worker_connection.mutex);
-    if (held) (*e)->DeleteGlobalRef(e, held);
-    if (global) (*e)->DeleteGlobalRef(e, global);
-    if (registered && bundle_boolean(e, options, "shizuku:user-service-remove", JNI_TRUE))
-        (void)user_service_rpc(e, server, 13, connection, options);
-    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); ok = 0; }
+    if (!ok || atomic_load(cancelled) || !park_worker(e)) release_worker(e);
     (*e)->PopLocalFrame(e, NULL);
     pthread_mutex_unlock(&worker_request_mutex);
     return ok ? 0 : -1;

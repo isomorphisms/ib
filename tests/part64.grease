@@ -1,0 +1,54 @@
+#!/usr/bin/env grease
+# Replay an independently captured response. No publisher text is bundled.
+set -eu -o pipefail
+if (len(ARGV) !== 7) {
+  echo 'usage: grease part64.grease IB FRONTEND APPENDFAT QUALIFIED_ICK HEADERS BODY NEW_OUTPUT' >&2
+  exit 2
+}
+var repository = ARGV[0]
+var frontend = ARGV[1]
+var appendfat = ARGV[2]
+var compiler = ARGV[3]
+var headers = ARGV[4]
+var body = ARGV[5]
+var out = ARGV[6]
+for path in "$repository" "$frontend" "$appendfat" "$compiler" "$headers" "$body" "$out" {
+  if (len(path) === 0 or path[0] !== '/') { echo 'Absolute paths required' >&2; exit 2 }
+}
+test "$(git -C "$appendfat" rev-parse HEAD)" = 05a0cb7246c5a9f46abfbe92925812e7b607f454
+var original = 'f52e1079c06b1442f338ad1098e32a800063d777c511a156e0dbbc102f2e85a8'
+var expected = '69a10d98dc155ca6efcecee049c62cf0cb6041ca9b44b421438008ca2b3aad2c'
+printf '%s  %s\n' "$original" "$body" | sha256sum -c -
+mkdir "$out"
+var native = "$repository/native/android"
+"$compiler" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -pthread \
+  -I "$appendfat/lib" "$appendfat/lib/appendfat_arena.c" \
+  "$native/ib_reader_pfd.c" "$native/ib_shizuku_arena_ingress.c" \
+  "$native/ib_shizuku_arena_publish.c" "$native/ib_arena_source_owner.c" \
+  "$repository/tests/test_part64_reopen.c" -o "$out/reopen"
+mkdir -m 700 "$out/arena" "$out/arena/receipts" "$out/arena/locks" "$out/arena/staging"
+"$out/reopen" store "$out/arena" "$headers" "$body"
+"$out/reopen" reopen "$out/arena" "$out/body" "$out/readback.tsv"
+cmp "$body" "$out/body"
+var prefix = "$frontend/_/bootstrap-build"
+setglobal ENV.IDRIS2_PREFIX = prefix
+setglobal ENV.IDRIS2_PACKAGE_PATH = "$prefix/idris2-0.8.0"
+setglobal ENV.IDRIS2_DATA = "$frontend/_/support"
+setglobal ENV.IDRIS2_LIBS = "$frontend/_/build/exec/idris2_app"
+setglobal ENV.CHEZ = "$frontend/_/.tools/bin/scheme"
+setglobal ENV.PATH = "$frontend/_/.tools/bin:" ++ ENV.PATH
+setglobal ENV.IDRIS2_CG = 'chez'
+"$frontend/_/build/exec/idris2" --source-dir "$repository/src" --build-dir "$out/build" \
+  --output-dir "$out" "$repository/src/LegacyPageReplay.idric" -o replay
+"$out/replay" "$out/readback.tsv" "$out/body" "$out" | tee "$out/layout.tsv"
+for mode in greedy squared {
+  for size in narrow wide return {
+    printf '%s  %s\n' "$expected" "$out/$mode-$size.source" | sha256sum -c -
+  }
+  for field in display coordinates {
+    cmp "$out/$mode-narrow.$field" "$out/$mode-return.$field"
+    if cmp -s "$out/$mode-narrow.$field" "$out/$mode-wide.$field" { exit 1 }
+  }
+}
+if cmp -s "$out/greedy-narrow.display" "$out/squared-narrow.display" { exit 1 }
+printf '\033[32mPASS\033[0m Part 64 host replay, widths, exact selection, breaks and restored layout\n'

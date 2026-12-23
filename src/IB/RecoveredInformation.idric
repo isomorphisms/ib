@@ -23,7 +23,7 @@ heading_tag name = elem name ["h1", "h2", "h3", "h4", "h5", "h6"]
 paragraph_boundary : String → Bool
 paragraph_boundary name =
   heading_tag name ||
-  elem name ["table", "tr", "div", "section", "article", "aside", "nav",
+  elem name ["table", "tr", "div", "section", "article", "aside", "nav", "pre",
              "ul", "ol", "form", "figure", "figcaption", "blockquote"]
 
 close_matching : String → Maybe String → Maybe String

@@ -36,4 +36,10 @@ int ib_ingress_arena_publish_frame(void *arena, const char *request_id,
                                    size_t frame_bytes,
                                    const char frame_sha256_hex[65]);
 
+int ib_ingress_arena_publish_bounded_frame(void *arena, const char *request_id,
+                                   uint64_t navigation_generation,
+                                   const char *requested_url, const unsigned char *frame,
+                                   size_t frame_bytes, const char frame_sha256_hex[65],
+                                   size_t body_limit);
+
 #endif

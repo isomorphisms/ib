@@ -5,6 +5,7 @@
 #include "ib_reader_pfd.h"
 #include "ib_redirect_observations.h"
 #include "appendfat_arena.h"
+#include "ib_arena_capacity.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -451,18 +452,18 @@ static int publish_response(void *opaque, const char *request_id,
         owned_regular(root, "responses.arena.lock") != 0)
         goto done;
 
-    /* Bind request identity before changing the canonical commit pointer.
-     * Lock remains after failure for audit and prevents retries with same ID. */
-    stage = 22;
-    if (mkdirat(locks, request_id, 0700) != 0) goto done;
     stage = 23;
     if (appendfat_arena_open(&canonical, arena_path, 1) != 0) goto done;
     arena_is_open = 1;
     uint64_t old_used = appendfat_arena_committed(&canonical);
     stage = 24;
-    if (old_used > appendfat_arena_capacity(&canonical) ||
-        byte_count > appendfat_arena_capacity(&canonical) - old_used)
-        goto done;
+    int admission = ib_arena_prepare_append(&canonical, byte_count);
+    if (admission) { result = admission; goto done; }
+    /* A quota refusal before admission has no claim, no receipt and no
+     * effect on committed bytes. A partial publication still keeps its
+     * original permanent claim to prevent duplicate writes. */
+    stage = 22;
+    if (mkdirat(locks, request_id, 0700) != 0) goto done;
     stage = 25;
     if (appendfat_arena_append(&canonical, exact_bytes, byte_count) != 0) {
         appendfat_arena_discard_uncommitted(&canonical);
@@ -507,7 +508,10 @@ static int publish_response(void *opaque, const char *request_id,
         goto done;
     result = 0;
 done:
-    if (result != 0) (void)refused_stage(stage);
+    if (result != 0) {
+        if (stage != 24) result = ib_arena_error(errno);
+        (void)refused_stage(stage);
+    }
     if (arena_is_open) appendfat_arena_close(&canonical);
     if (receipts >= 0) close(receipts);
     if (locks >= 0) close(locks);
@@ -523,10 +527,10 @@ int ib_ingress_arena_publish(void *opaque, const char *request_id,
                              exact_bytes, byte_count, sha256_hex, NULL);
 }
 
-int ib_ingress_arena_publish_frame(void *opaque, const char *request_id,
+int ib_ingress_arena_publish_bounded_frame(void *opaque, const char *request_id,
                                    uint64_t generation, const char *requested_url,
                                    const unsigned char *frame, size_t length,
-                                   const char expected[65]) {
+                                   const char expected[65], size_t body_limit) {
     if (!frame || !expected || !valid_url(requested_url) ||
         !length || length > IB_INGRESS_STREAM_MAX_BYTES ||
         strnlen(expected, 65U) != 64U) return -1;
@@ -537,8 +541,16 @@ int ib_ingress_arena_publish_frame(void *opaque, const char *request_id,
     const unsigned char *body = NULL;
     size_t body_bytes = 0;
     if (frame_response(frame, length, requested_url, &response,
-                        &body, &body_bytes) != 0) return -1;
+                        &body, &body_bytes) != 0 || body_bytes > body_limit) return -1;
     ib_reader_sha256_hex(body, body_bytes, computed);
     return publish_response(opaque, request_id, generation, requested_url,
                              body, body_bytes, computed, &response);
+}
+
+int ib_ingress_arena_publish_frame(void *opaque, const char *request_id,
+                                   uint64_t generation, const char *requested_url,
+                                   const unsigned char *frame, size_t length,
+                                   const char expected[65]) {
+    return ib_ingress_arena_publish_bounded_frame(opaque, request_id, generation, requested_url,
+        frame, length, expected, IB_READER_SOURCE_MAX_BYTES);
 }

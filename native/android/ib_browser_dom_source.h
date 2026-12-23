@@ -38,6 +38,13 @@ int ib_browser_dom_append(ib_arena_source_owner *owner,
                          ib_browser_dom_metadata *metadata,
                          const unsigned char *serialized, size_t count);
 
+/* Discovery checks the durable parent but commits the unselected DOM only
+ * to an isolated temporary Arena. No DOM receipt is published by this call. */
+int ib_browser_dom_stage(ib_arena_source_owner *parent,
+                         ib_arena_source_owner *scratch, uint64_t navigation_generation,
+                         ib_browser_dom_metadata *metadata,
+                         const unsigned char *serialized, size_t count);
+
 /* Atomic, immutable receipt after successful destination qualification. This
  * does not admit a view; checked Idric revalidates each source/link association. */
 int ib_browser_dom_seal(ib_arena_source_owner *owner,

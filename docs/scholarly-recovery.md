@@ -18,8 +18,11 @@ not evidence that the full book has been read.
 - Exact bibliographic identity, source digest/readback, MIME, completion and
   trusted coverage requirements for candidate availability. Abstract-only,
   metadata-only and complete-text claims are distinct.
-- A small charcoal native reader notice for restricted publisher pages.
-  Existing history, selected document, source identity and scroll are unchanged.
+- A notice in the existing reader status line for an admitted publisher
+  page with restriction or metadata cues. It uses the resolved URL and
+  travels with the prepared layout, including retained navigation.
+  A refused document keeps the reader's own error, and a rendered Google
+  page keeps its own status. No additional native method or view is needed.
 - Model-neutral, source/hash/prompt/revision-scoped summary proposals,
   with immutable proposal files, never canonical source mutation.
 - CI tests for the pure semantics, refusal cases and metadata persistence.

@@ -29,6 +29,13 @@ main = do
         check_label "arbitrary" arbitrary "not-scholarly-discovery" &&
         check_label "lookalike" lookalike "not-scholarly-discovery" &&
         check_label "uncertain" uncertain "access-undetermined" &&
+        scholarly_reader_status springer "200" publisher_page "ordinary" ==
+          "Publisher access restricted. Full text unverified." &&
+        scholarly_reader_status springer "200" "<META NAME='CITATION_DOI'>" "ordinary" ==
+          "Publisher metadata found. Full text unverified." &&
+        scholarly_reader_status "https://link.springer.com.evil.test/book" "200"
+          publisher_page "ordinary" == "ordinary" &&
+        scholarly_reader_status springer "200" "<h1>Welcome</h1>" "ordinary" == "ordinary" &&
         should_discover_alternatives locked &&
         should_discover_alternatives metadata &&
         should_discover_alternatives absent &&

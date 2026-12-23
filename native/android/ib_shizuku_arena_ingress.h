@@ -42,6 +42,9 @@ typedef enum {
 
 typedef struct {
     pthread_mutex_t mutex;
+    /* Optional process-lifetime fence. The reader holds this same lock
+     * when cancelling or invalidating an authorization epoch. */
+    pthread_mutex_t *publication_lock;
     atomic_uint_fast64_t wanted_navigation_generation;
     atomic_bool cancelled;
     uid_t permitted_bridge_uid;
@@ -64,6 +67,10 @@ typedef struct {
  * page content is accepted as Binder authority. One request per instance. */
 int ib_ingress_init(ib_shizuku_arena_ingress *session,
                     ib_ingress_publish publish, void *source_owner);
+/* Called only from an acquisition thread. A previous user service may still
+ * be tearing down. Recheck cancellation on this side of the queue. */
+int ib_ingress_claim_worker(pthread_mutex_t *slot, const atomic_bool *cancelled,
+                             void (*queued)(void));
 int ib_ingress_arm(ib_shizuku_arena_ingress *session,
                    const char *request_id, uint64_t navigation_generation,
                    const char *requested_url, uid_t explicitly_allowed_uid);

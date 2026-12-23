@@ -78,22 +78,20 @@ contains_chars sought chars@(_ :: rest) =
 
 -- Only inspect a bounded prefix.  Arbitrary page text is untrusted and cannot
 -- assert that the *advertised* book or paper was obtained.
-contains_cue : Text → Text → Bool
-contains_cue cue html =
-  contains_chars (map ascii_lower (unpack cue))
-                 (map ascii_lower (take 32768 (unpack html)))
+contains_cue : Text → List Char → Bool
+contains_cue cue sample = contains_chars (unpack cue) sample
 
-has_restriction_cue : Text → Bool
-has_restriction_cue html =
-  any (\cue => contains_cue cue html)
+has_restriction_cue : List Char → Bool
+has_restriction_cue sample =
+  any (\cue => contains_cue cue sample)
     ["access through your institution", "log in to access",
      "login to access", "purchase this book", "buy ebook",
      "purchase pdf", "get access", "access this book",
      "rent this article", "subscribe to read"]
 
-has_bibliographic_cue : Text → Bool
-has_bibliographic_cue html =
-  any (\cue => contains_cue cue html)
+has_bibliographic_cue : List Char → Bool
+has_bibliographic_cue sample =
+  any (\cue => contains_cue cue sample)
     ["citation_doi", "citation_isbn", "citation_title",
      "textbook", "book title", "abstract", "publication date"]
 
@@ -113,11 +111,20 @@ assess_scholarly_access address http_status full_text_verified html =
           then AccessUndetermined
           else if full_text_verified
             then ReadableFullText
-            else if has_restriction_cue html
-              then RestrictedAccess
-              else if has_bibliographic_cue html
-                then PublisherMetadata
-                else AccessUndetermined
+            else let sample = map ascii_lower (take 32768 (unpack html)) in
+              if has_restriction_cue sample then RestrictedAccess
+              else if has_bibliographic_cue sample then PublisherMetadata
+              else AccessUndetermined
+
+-- Stage the notice with the admitted layout. A failed or superseded layout
+-- cannot publish a separate notice against the visible document.
+public export
+scholarly_reader_status : Text → Text → Text → Text → Text
+scholarly_reader_status address status html fallback =
+  case assess_scholarly_access address status False html of
+    RestrictedAccess ⇒ "Publisher access restricted. Full text unverified."
+    PublisherMetadata ⇒ "Publisher metadata found. Full text unverified."
+    _ ⇒ fallback
 
 public export
 should_discover_alternatives : ScholarlyAccess → Bool

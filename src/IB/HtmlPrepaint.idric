@@ -327,6 +327,73 @@ convert_admitted_html admission html =
     Just refusal ⇒ Left refusal
     Nothing ⇒ extract_verified_source (original_identity admission) Nothing html
 
+-- Missing HTTP metadata is not a declaration of UTF-8. For old static pages
+-- accept one explicit legacy declaration in a complete early document head.
+-- Only the decoder sees the label. The response still says UNOBSERVED.
+meta_attribute : List Char → Maybe ((Text, Text), List Char)
+meta_attribute input = do
+  let space = \c ⇒ elem c [' ', '\t', '\r', '\n', '\f']
+  let (key, after_key) = span (\c ⇒ c ≟ '-' || (c >= 'a' && c <= 'z')) (dropWhile space input)
+  '=' :: after_equals ← Just (dropWhile space after_key) | _ ⇒ Nothing
+  value_start :: later ← Just (dropWhile space after_equals) | _ ⇒ Nothing
+  case value_start ≟ '"' || value_start ≟ '\'' of
+    True ⇒ do
+      let (value, ending) = break (≟ value_start) later
+      _ :: rest ← Just ending | _ ⇒ Nothing
+      if null rest || any space (take 1 rest)
+        then Just ((pack key, trim (pack value)), dropWhile space rest) else Nothing
+    False ⇒ let (value, rest) = break space (value_start :: later) in
+      Just ((pack key, pack value), dropWhile space rest)
+
+content_type_label : Text → Maybe Text
+content_type_label value = do
+  let (mime, parameter) = break (≟ ';') (unpack value)
+  ';' :: rest ← Just parameter | _ ⇒ Nothing
+  let (key, assignment) = break (≟ '=') rest
+  '=' :: label ← Just assignment | _ ⇒ Nothing
+  if trim (pack mime) ≟ "text/html" && trim (pack key) ≟ "charset"
+    then Just (trim (pack label)) else Nothing
+
+legacy_meta : Text → Maybe Text
+legacy_meta tag = do
+  (first, rest) ← meta_attribute (drop 4 (unpack (toLower (trim tag))))
+  label ← case (first, rest) of
+    (("charset", value), []) ⇒ Just value
+    _ ⇒ do
+      (second, []) ← meta_attribute rest | _ ⇒ Nothing
+      case (first, second) of
+        (("http-equiv", "content-type"), ("content", value)) ⇒ content_type_label value
+        (("content", value), ("http-equiv", "content-type")) ⇒ content_type_label value
+        _ ⇒ Nothing
+  if windows_1252_label label then Just label else Nothing
+
+head_label : Maybe Text → List InformationToken → Maybe Text
+head_label label (CloseTag "head" :: _) = label
+head_label label (TextToken text :: rest) =
+  if trim text ≟ "" then head_label label rest else Nothing
+head_label label (OpenTag "title" _ :: TextToken _ :: CloseTag "title" :: rest) =
+  head_label label rest
+head_label Nothing (OpenTag "meta" tag :: rest) = do
+  label ← legacy_meta tag
+  head_label (Just label) rest
+head_label _ _ = Nothing
+
+early_head : List InformationToken → Maybe Text
+early_head (OpenTag "head" _ :: rest) = head_label Nothing rest
+early_head (OpenTag "!doctype" _ :: rest) = early_head rest
+early_head (OpenTag "html" _ :: rest) = early_head rest
+early_head (TextToken text :: rest) = if trim text ≟ "" then early_head rest else Nothing
+early_head _ = Nothing
+
+decode_legacy_response : HtmlEvidence → List SourceOctet → Either Text HtmlDecodedText
+decode_legacy_response evidence octets =
+  if evidence.charset /= "UNOBSERVED" then decode_html_bytes evidence.charset octets
+  else
+    let beginning = pack (map (chr . cast) (take 1024 octets)) in
+    case early_head (tokenize_information_html beginning) of
+      Nothing ⇒ Left "unsupported-charset"
+      Just label ⇒ decode_html_bytes label octets
+
 -- The original receipt remains unchanged. A decoded derivative can enter
 -- Prepaint only after every source/HTTP/completeness check and the maintained
 -- decoder agree about its original encoding and exact byte count.
@@ -336,7 +403,7 @@ convert_committed_html_octets admission octets = do
   case source_identity_reason admission of
     Just refusal ⇒ Left refusal
     Nothing ⇒ Right ()
-  decoded ← decode_html_bytes admission.charset octets
+  decoded ← decode_legacy_response admission octets
   if cast decoded.original_byte_count /= admission.reopened_bytes
     then Left "decoded-original-byte-count-mismatch"
     else extract_verified_source (original_identity admission) (Just decoded) decoded.decoded_text
@@ -400,7 +467,7 @@ verified_utf8_identity evidence carrier = do
 verified_legacy_identity : HtmlEvidence → Text → Either Text HtmlSourceIdentity
 verified_legacy_identity evidence carrier = do
   octets ← source_octet_carrier carrier
-  decoded ← decode_html_bytes evidence.charset octets
+  decoded ← decode_legacy_response evidence octets
   if cast decoded.original_byte_count /= evidence.reopened_bytes
     then Left "decoded-original-byte-count-mismatch"
     else Right (original_identity evidence)
@@ -416,5 +483,5 @@ verify_committed_html_representation evidence carrier = do
     Nothing ⇒ Right ()
   if evidence.charset ≟ "utf-8" || evidence.charset ≟ "UTF-8"
     then verified_utf8_identity evidence carrier
-    else if not (windows_1252_label evidence.charset) then Left "unsupported-charset"
+    else if evidence.charset /= "UNOBSERVED" && not (windows_1252_label evidence.charset) then Left "unsupported-charset"
       else verified_legacy_identity evidence carrier

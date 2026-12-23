@@ -77,6 +77,17 @@ export
 original_google_query : Text → Either Text Text
 original_google_query = query_from_request
 
+-- The Sources field also holds the generated address after a ChordReader
+-- handoff. Retrying that exact address must submit the original words once.
+export
+search_form_terms : Text → Text
+search_form_terms input =
+  if starts "https://google.com/search?q=" input then
+    case original_google_query input of
+      Right words ⇒ if google_icu_url words ≟ Just input then words else input
+      Left _ ⇒ input
+  else input
+
 export
 google_browser_location : Text → Text → Bool
 google_browser_location requested actual =
@@ -270,6 +281,13 @@ contains_characters : List Char → List Char → Bool
 contains_characters wanted [] = null wanted
 contains_characters wanted text@(_ :: rest) = prefix_characters wanted text || contains_characters wanted rest
 
+export
+google_verification_prompt : InformationView → Bool
+google_verification_prompt information =
+  let text = unpack (unwords (words (unwords (map visible_text (view_items information))))) in
+  contains_characters (unpack "Verifying your request") text &&
+  contains_characters (unpack "You'll be able to continue in a few seconds. Don't refresh this page.") text
+
 refusal_information : InformationView → Bool
 refusal_information information =
   let text = map lower_ascii (unpack (unwords (map visible_text (view_items information)))) in
@@ -336,6 +354,14 @@ acquisition_reference resolved href = case public_google_destination resolved hr
     request ← navigation_request absolute
     Right (navigation_address request)
 
+-- Only an actual opaque Google result request that finishes at the very
+-- same redirect is eligible for the first-party verification notice.
+export
+unchanged_google_result_redirect : Text → Text → Bool
+unchanged_google_result_redirect requested resolved =
+  requested ≟ resolved && google_origin resolved &&
+    acquisition_reference "https://www.google.com/" resolved ≟ Right requested
+
 acquisition_candidate : Text → AnchorCandidate → Maybe GoogleAcquisitionCandidate
 acquisition_candidate resolved candidate = do
   title ← candidate_title candidate
@@ -371,12 +397,21 @@ google_snapshot_candidate_count requested resolved dom =
     if refusal_information information || length candidates > 64 then -1
       else cast (length candidates)
 
+distinct_requests : List Text → List GoogleAcquisitionCandidate → List GoogleAcquisitionCandidate
+distinct_requests seen [] = []
+distinct_requests seen (candidate :: rest) =
+  if elem candidate.acquisition_url seen then distinct_requests seen rest
+    else candidate :: distinct_requests (candidate.acquisition_url :: seen) rest
+
 export
 google_candidate_request_wire : HtmlPrepaintResult → Either Text Text
 google_candidate_request_wire source = do
   candidates ← google_acquisition_candidates source
+  -- A failed fetch or an unreadable destination should not use up one of
+  -- the three places in the sealed result receipt. Bound network attempts
+  -- separately and keep the source's order and occurrence for every row.
   Right ("IBGOOGLE1\n" ++ concatMap (\candidate ⇒ cast candidate.anchor_occurrence ++ "\t" ++
-    candidate.original_href ++ "\t" ++ candidate.acquisition_url ++ "\n") (take 3 candidates))
+    candidate.original_href ++ "\t" ++ candidate.acquisition_url ++ "\n") (take 8 (distinct_requests [] candidates)))
 
 export
 record GoogleVerifiedDestination where
@@ -406,6 +441,54 @@ verify_google_destination source occurrence href response carrier = do
   if destination /= response.resolved_url then Left "Resolved destination changed during admission"
     else Right (BoundGoogleDestination source.evidence.source_key source.evidence.source_generation
       source.evidence.claimed_sha256 occurrence href candidate.acquisition_url retained)
+
+-- This value is private to the checked projection. Never interpret a URL,
+-- DOM attribute or copied text as a retained-source handle. A reflow or a
+-- restored DOM rebuilds this association from the same verified targets.
+verified_link_row : GoogleVerifiedDestination → Text
+verified_link_row binding =
+  let target = binding.retained_destination in
+  binding.search_source_key ++ "\t" ++ binding.search_source_generation ++ "\t" ++
+    target.source_key ++ "\t" ++ target.claimed_sha256 ++ "\t" ++ target.resolved_url ++ "\n"
+
+export
+verified_link_bindings : List GoogleVerifiedDestination → Text
+verified_link_bindings targets = "IBVL1\n" ++ concat (map verified_link_row targets)
+
+read_link_bindings : RetainedSource → Text → List Text → Either Text (List (RetainedSource, Text))
+read_link_bindings _ _ [] = Right []
+read_link_bindings parent address (line :: rest) = case forget (split (≟ '\t') line) of
+  [owner, generation, key, digest, resolved] ⇒ do
+    if owner /= ("arena-dom:" ++ retained_identity parent) || generation /= retained_generation parent
+      then Left "This result belongs to an earlier search." else Right ()
+    if not (starts "arena:" key) || length (unpack digest) /= 64 ||
+       not (all (\c ⇒ (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) (unpack digest))
+      then Left "The verified destination reference is damaged." else Right ()
+    target ← retained_source (pack (drop 6 (unpack key))) generation
+    if same_retained_source target parent then Left "A result cannot be its own destination." else Right ()
+    later ← read_link_bindings parent address rest
+    Right (if address ≟ resolved then (target, digest) :: later else later)
+  _ ⇒ Left "Malformed verified result association."
+
+export
+verified_link_target : BrowserHistory → Text → Text → Either Text (RetainedSource, Text)
+verified_link_target history bindings address = do
+  parent ← case history_current history of
+    Just source ⇒ Right source
+    Nothing ⇒ Left "The search is no longer selected."
+  request ← navigation_request address
+  if navigation_address request /= address || length (unpack bindings) > 8192
+    then Left "Invalid verified result address or binding size." else Right ()
+  case forget (split (≟ '\n') bindings) of
+    "IBVL1" :: lines ⇒ case reverse lines of
+      "" :: reversed ⇒ do
+        if length reversed > 3 then Left "Too many verified destinations." else Right ()
+        matches ← read_link_bindings parent address (reverse reversed)
+        case matches of
+          [found] ⇒ Right found
+          _ ⇒ Left "No unique retained source matches this result."
+      _ ⇒ Left "Incomplete verified result associations."
+    _ ⇒ Left "Unknown verified result associations."
 
 unique_with_destinations : List Text → List GoogleResult → List GoogleResult
 unique_with_destinations retained [] = []

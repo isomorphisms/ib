@@ -1,5 +1,36 @@
 # Google result semantics over retained source
 
+## Retained chart check
+
+The destination test passes an admitted HTML source through
+`prepare_committed_document_advances` and `selection_projection`. In a
+preformatted block, a printed space is a column and an explicit line break
+belongs to the decoded source. A narrow viewport can introduce other breaks.
+For both reader layout modes the complete selection must reproduce the same
+decoded chart, including the blank verse separator. An ordinary paragraph
+still collapses whitespace. This host check covers content, layout and copy.
+The Android search handoff and the number of requests are separate observations.
+
+## Open an already verified destination (IB #188)
+
+The mapping has type `List GoogleVerifiedDestination → Text`. It travels
+with one immutable native projection, separately from both visible text and
+ordinary link URLs. The current visit is the authority for the parent ID
+and generation. A tap consumes `BrowserHistory`, that mapping and the
+selected URL to yield `Either Text (RetainedSource, Text)` with the target
+and its expected digest. Only an ordinary projection can request live
+navigation. Fail a missing or ambiguous result, a stale parent or a
+different target receipt before presentation. Rebuilding a DOM projection
+reconstructs the mapping through the original verification path.
+
+The Android adapter reopens the existing Arena range on the reader worker.
+It compares the verified request ID, generation, resolved address and digest
+before returning the body. The reader adds the new visit to its navigation
+path only on successful presentation. Test the checked selection after
+history serialization, Back and Forward as well as the refusal cases.
+Request counts on installed Android and a real Tablature handoff require
+separate observations.
+
 `HtmlPrepaintResult → Either Text (Maybe GoogleResults)` consumes an already
 admitted ICU response and its maintained recovered document log. Non-search
 documents retain their ordinary projection. A Google search must yield actual
