@@ -14,7 +14,7 @@ proc renderer(host) {
       sub(/.*ProcessRecord\{[^ ]+ /,""); sub(/:.*/,"")
       if ($0~/^[1-9][0-9]*$/) pid=$0
     }
-    /client=ProcessRecord\{/ && index($0, " "parent) {client=1}
+    /^[[:space:]]*(client=|\* Client AppBindRecord\{[^ ]+ )ProcessRecord\{/ && index($0, " "parent) {client=1}
     END {finish(); for (p in found) {n++; id=p}; if(n!=1)exit 1; print id}'
 }
 proc target(needle) {
@@ -31,6 +31,12 @@ proc target(needle) {
 if (len(ARGV) === 1 and ARGV[0] === '--controls') {
   var service = b'  * ServiceRecord{a}\n app=ProcessRecord{b 902:webview:sandboxed_process0/u0i1}\n client=ProcessRecord{c 211:org.isomorphisms.ib.prepaint/u0a12}\n'
   test "$(printf '%s' "$service" | renderer 211)" = 902
+  var binding = b'  * ServiceRecord{a}\n app=ProcessRecord{b 902:webview:sandboxed_process0:service/u0a12i0}\n      * Client AppBindRecord{d ProcessRecord{c 211:org.isomorphisms.ib.prepaint/u0a12}}\n'
+  test "$(printf '%s' "$binding" | renderer 211)" = 902
+  try { printf '%s' "$binding" | renderer 21 > /dev/null 2>&1 }
+  test "$[_error.code]" = 1
+  try { printf '%s' "$binding" | sed '3i\  * ServiceRecord{other}' | renderer 211 > /dev/null 2>&1 }
+  test "$[_error.code]" = 1
   try { printf '%s' "$service" | renderer 21 > /dev/null 2>&1 }
   test "$[_error.code]" = 1
   try { printf '%s%s' "$service" "$service" | sed '5s/902/903/' | renderer 211 > /dev/null 2>&1 }
@@ -102,7 +108,7 @@ var number = 0
 proc ui(label) {
   # During WebView startup the dump command can exit successfully with
   # a null accessibility root and no XML. Retry only the observation.
-  for sample in @(seq 1 6) {
+  for sample in @(seq 1 12) {
     setglobal number = number + 1
     var remote = "/data/local/tmp/ib-guard-$host-$number.xml"
     try { actor uiautomator dump "$remote" >> "$evidence/$label.dump" 2>&1 }
@@ -131,6 +137,18 @@ proc tap(label, needle) {
   exit 1
 }
 proc control(name) { tap "$name" "resource-id=\"$app:id/$name\"" }
+proc await_visible_page(label, epoch) {
+  # Calling UiAutomation repeatedly while the first WebView is initialising
+  # can leave it without an active accessibility window. Wait for this host's
+  # visibility callback, then still require the actual enabled control.
+  for attempt in @(seq 1 100) {
+    device logcat -d --pid="$host" -v raw -s IBLongView:I '*:S' > "$evidence/$label.events"
+    if rg -q "^event=5 host_pid=$host .* document_epoch=$epoch code=0 " "$evidence/$label.events" { return 0 }
+    sleep 0.2
+  }
+  echo "FAIL $label protected page did not reach the visible WebView" >&2
+  exit 1
+}
 proc warning(label) {
   for attempt in @(seq 1 5) {
     ui "$label"
@@ -172,6 +190,7 @@ if rg -q 'mInputShown=true' "$evidence/address.keyboard" { actor input keyevent 
 ui address
 rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/address.ui" | rg -F "text=\"$origin/verify\""
 control protected_open_button
+await_visible_page verify 1
 tap verify 'Approve fixture verification'
 barrier ASSET_HELD 4
 counts loaded 0 1
