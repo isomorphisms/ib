@@ -103,6 +103,16 @@ proc compare_attempt(first, second, kind) {
     END {if(NR!=18 || FNR!=9)exit 1}
   ' "$first" "$second"
 }
+proc started_server(expected, processes) {
+  awk -v expected="$expected" '
+    $2=="shizuku_server" { seen++; if ($1==expected) matched++ }
+    END { exit !(seen==1 && matched==1) }
+  ' "$processes"
+}
+proc shell_identity(status) {
+  awk '$1=="Uid:" && $2==2000 && $3==2000 && $4==2000 && $5==2000 { seen++ }
+       END { exit (seen!=1) }' "$status"
+}
 proc checked_reflow(before, after) {
   awk '
       { split($3,nav,"="); n=nav[2]+0 }
@@ -118,6 +128,20 @@ var stale = 'http://10.0.2.2:18492/held-uncommitted'
 if (host) {
   # Exercise the real barrier and the observer's rejection controls without
   # claiming Android execution. This mode never talks to a device.
+  printf 'PID NAME\n128 app_process\n' > "$evidence/starting"
+  printf 'PID NAME\n128 shizuku_server\n' > "$evidence/started"
+  printf '129 shizuku_server\n' > "$evidence/old"
+  cat "$evidence/old" "$evidence/started" > "$evidence/ambiguous"
+  started_server 128 "$evidence/started"
+  for state in starting old ambiguous {
+    try { started_server 128 "$evidence/$state" }
+    test "$[_error.code]" = 1
+  }
+  printf 'Uid:\t2000\t2000\t2000\t2000\n' > "$evidence/shell"
+  printf 'Uid:\t2000\t0\t2000\t2000\n' > "$evidence/wrong-user"
+  shell_identity "$evidence/shell"
+  try { shell_identity "$evidence/wrong-user" }
+  test "$[_error.code]" = 1
   var compiler = ARGV[2]
   "$compiler" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
     "$aici/ingestion/src/fixture_server.c" -o "$server"
@@ -217,7 +241,22 @@ proc shell_user(...args) { device shell su 2000 @args }
 shell_user id -u | tr -d '\r' | rg -x 2000
 proc authority_on(label) {
   shell_user "$starter" "--apk=$manager" > "$evidence/$label.start.txt"
-  device shell ps -A -o UID,NAME | tr -d '\r' | awk '$2=="shizuku_server" && $1=="2000" {seen++} END {exit seen!=1}'
+  # The starter reports its child before app_process adopts the server name.
+  # Wait for that same child. An old server or a second server cannot qualify.
+  var expected = $(tr -d '\r' < "$evidence/$label.start.txt" |
+    awk '/^info: shizuku_server pid is [1-9][0-9]*$/ { n++; pid=$5 } END { if(n!=1)exit 1; print pid }')
+  for attempt in @(seq 1 100) {
+    device shell ps -A -o PID,NAME | tr -d '\r' > "$evidence/$label.server-processes"
+    try { started_server "$expected" "$evidence/$label.server-processes" }
+    if (_error.code === 0) {
+      device shell cat "/proc/$expected/status" | tr -d '\r' > "$evidence/$label.server-status"
+      shell_identity "$evidence/$label.server-status"
+      return 0
+    }
+    sleep 0.2
+  }
+  echo "FAIL $label Shizuku process $expected did not become the sole server" >&2
+  exit 1
 }
 proc authority_off() {
   shell_user killall shizuku_server
@@ -456,9 +495,11 @@ test ! -e "$baseline/receipts/$(sed -n '3p' "$evidence/cancelled.first.task").ts
 # Stop only this application's shell UID Binder user service. The provider
 # and application must survive. The same task may issue exactly one new GET.
 start_read worker valid
-device shell ps -A -o PID,UID,NAME | tr -d '\r' > "$evidence/worker.processes"
-var worker = $(awk -v name="$app:ib_acquisition" '$3==name && $2==2000 {pid=$1; n++} END {if(n!=1)exit 1; print pid}' "$evidence/worker.processes")
+device shell ps -A -o PID,NAME | tr -d '\r' > "$evidence/worker.processes"
+var worker = $(awk -v name="$app:ib_acquisition" '$2==name {pid=$1; n++} END {if(n!=1)exit 1; print pid}' "$evidence/worker.processes")
 printf '%s\n' "$worker" | rg -x '[1-9][0-9]*' > "$evidence/worker.killed"
+device shell cat "/proc/$worker/status" | tr -d '\r' > "$evidence/worker.status"
+shell_identity "$evidence/worker.status"
 var provider = $(device shell pidof shizuku_server | tr -d '\r')
 shell_user kill -9 "$worker"
 # Both connections may observe the open gate before the next sample.
