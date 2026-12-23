@@ -1,0 +1,25 @@
+#!/usr/bin/env grease
+if (len(ARGV) !== 4) {
+  echo 'usage: grease build.grease ABSOLUTE_IB ABSOLUTE_FIELDMOUSE ABSOLUTE_IDRIC ABSOLUTE_FRESH_BUILD' >&2
+  exit 2
+}
+var repository = ARGV[0]
+var fieldmouse = ARGV[1]
+var compiler = ARGV[2]
+var build = ARGV[3]
+for path in "$repository" "$fieldmouse" "$compiler" "$build" {
+  if (path[0] !== '/') { echo 'FAIL absolute paths required' >&2; exit 2 }
+}
+test -x "$compiler"
+test -f "$repository/src/FieldmouseLocalHtmlCommand.idric"
+test -f "$fieldmouse/Fieldmouse/Page_scripts.idric"
+if test -e "$build" { echo 'FAIL build directory already exists' >&2; exit 1 }
+mkdir "$build"
+mkdir "$build/source" "$build/out"
+cp -a "$repository/src/." "$build/source/"
+cp -a "$fieldmouse/Fieldmouse" "$build/source/"
+
+"$compiler" --cg chez --source-dir "$build/source" --build-dir "$build/objects" \
+  --output-dir "$build/out" -o ib-local-html "$build/source/FieldmouseLocalHtmlCommand.idric"
+test -x "$build/out/ib-local-html"
+printf '\033[32mPASS\033[0m compiled host reader at %s/out/ib-local-html\n' "$build"

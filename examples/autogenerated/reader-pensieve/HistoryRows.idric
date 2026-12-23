@@ -1,0 +1,71 @@
+module HistoryRows
+
+import Data.Text
+import Data.List
+import IB.Reader.Navigation
+import IB.Reader.Workbench
+import System
+
+require : Text → Bool → IO ()
+require label True = pure ()
+require label False = do
+  putStrLn ("FAIL " ++ label)
+  exitFailure
+
+ordered_labels : Text → List Text
+ordered_labels wire = case read_history wire of
+  Left _ ⇒ []
+  Right history ⇒ map projected_source_label (history_sources history)
+
+rejected : Either Text BrowserHistory → Bool
+rejected (Left _) = True
+rejected (Right _) = False
+
+selected : Text → Text → Int32 → Text
+selected expected current position = case select_projected_source expected current position of
+  Left _ ⇒ "refused"
+  Right history ⇒ history_text history
+
+main : IO ()
+main = do
+  let entries = "same\t4\nsame\t5\nsame\t4\n"
+  let wire = "IBH1\n1\n" ++ entries
+  let changed = "IBH1\n1\nsame\t7\nsame\t5\nsame\t4\n"
+  let first = "Read source same\nGeneration 4 · This was visible"
+  let second = "Read source same\nGeneration 5 · This was visible"
+  require "project acknowledged visits in order" (ordered_labels wire ≟ [first, second, first])
+  require "same identity and revision can recur" (selected wire wire 2 ≟ ("IBH1\n2\n" ++ entries))
+  require "stale row must refuse" (selected wire changed 0 ≟ "refused")
+  require "cursor-only revision change must refuse" (selected wire ("IBH1\n0\n" ++ entries) 2 ≟ "refused")
+  require "no available source" (selected "IBH1\n0\n" "IBH1\n0\n" 0 ≟ "refused")
+  let many = concat (replicate 128 "repeat\t2147483647\n")
+  let full = "IBH1\n0\n" ++ many
+  require "History retains its whole bound" (length (ordered_labels full) ≟ 128 &&
+    selected full full 127 ≟ ("IBH1\n127\n" ++ many))
+  let fields = visit_fields "Verse\ntwo" "https://example.org/page?token=private#verse" "blue\tmoon"
+  require "bounded ordinary fields with neutral site" (fields ≟ "Verse two\thttps://example.org/\tblue moon")
+  require "credentialed URLs have no searchable metadata"
+    (visit_fields "Secret" "https://user:pass@example.org/" "hidden" ≟ "")
+  let row = "2\tB\t7\t" ++ fields
+  require "Pensieve shows the site and excerpt" (case archived_label row of
+    Right label ⇒ label ≟ "Verse two\nhttps://example.org/ · Visit 2 · Generation 7\nblue moon"
+    Left _ ⇒ False)
+  let branch = "IBH1\n1\nA\t1\nC\t3\n"
+  require "return to abandoned generation without reviving Forward"
+    (case select_archived_source branch branch row of
+      Right result ⇒ history_text result ≟ "IBH1\n2\nA\t1\nC\t3\nB\t7\n"
+      Left _ ⇒ False)
+  require "refuse stale search result" (rejected (select_archived_source branch wire row))
+  require "refuse malformed result" (rejected (select_archived_source branch branch "2\tB\t0\tTitle\tSite\tText"))
+  require "existing result is selected without another arrival"
+    (case select_archived_source branch branch ("1\tA\t1\t" ++ fields) of
+      Right result ⇒ history_text result ≟ "IBH1\n0\nA\t1\nC\t3\n"
+      Left _ ⇒ False)
+  let pruned = "IBH1\n127\n" ++ many
+  require "old archived visit can re-enter a full path"
+    (case select_archived_source pruned pruned row of
+      Right result ⇒ length (history_sources result) ≟ 128 &&
+        history_text result ≟ ("IBH1\n127\n" ++ concat (replicate 127 "repeat\t2147483647\n") ++ "B\t7\n")
+      Left _ ⇒ False)
+  putStrLn "PASS archived visits survive branching and path pruning, preserving source generation"
+  putStrLn "PASS Pensieve history exposures, repeated visits, revision binding and 128 occurrences"

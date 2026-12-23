@@ -1,0 +1,147 @@
+module IB.Prepaint.Reflow
+
+import Data.Text
+import IB.Strand
+import IB.Prepaint
+import IB.HtmlPrepaint
+import IB.Reflow
+import IB.Reflow.Source
+import IB.Reflow.SourceBreaks
+import IB.Reflow.Address
+import IB.Reflow.Emergency
+
+-- This is a derived plan over an immutable revision. The position identifies
+-- a block occurrence only within that retained revision. It is not a new
+-- durable block identifier or an anchor that survives a changed revision.
+public export
+record BlockReflow where
+  constructor PreparedBlock
+  block_position : Number
+  original_block : InformationBlock
+  decoded_text : Maybe Text
+  text_lines : List SourceLine
+
+public export
+record PrepaintLayout where
+  constructor PreparedRevision
+  source_revision : PrepaintRevision
+  requirements : ReflowRequirements
+  measurement_identity : Text
+  block_plans : List BlockReflow
+
+-- Keep the admission evidence, recovered log and semantic result alongside
+-- their layout. V1 wire bytes alone do not authenticate the source range.
+public export
+record HtmlPrepaintLayout where
+  constructor PreparedHtml
+  source_result : HtmlPrepaintResult
+  revision_layout : PrepaintLayout
+
+export
+block_text : InformationBlock → Maybe Text
+block_text (Heading _ text) = Just text
+block_text (TextBlock text) = Just text
+block_text (Link text _) = Just text
+block_text _ = Nothing
+
+prepare_blocks : (Text → Either Text (List SourceLine)) → Number →
+  List InformationBlock → Either Text (List BlockReflow)
+prepare_blocks lay_out position [] = Right []
+prepare_blocks lay_out position (block :: rest) =
+  case block_text block of
+    Nothing ⇒ do
+      remaining ← prepare_blocks lay_out (S position) rest
+      Right (PreparedBlock position block Nothing [] :: remaining)
+    Just text ⇒ do
+      lines ← lay_out text
+      remaining ← prepare_blocks lay_out (S position) rest
+      Right (PreparedBlock position block (Just text) lines :: remaining)
+
+-- The width callback and its nonempty identity describe the same measurement
+-- provider. Offsets belong to decoded text in each block, never HTML bytes,
+-- glyphs or UTF-16 units. No native shaping is implied by a Number result.
+-- Unsupported manners refuse even when the revision has no textual blocks.
+public export
+reflow_prepaint : ReflowRequirements → Text → (Text → Number) →
+  PrepaintRevision → Either Text PrepaintLayout
+reflow_prepaint request@(Requirements width manner) metric measure revision =
+  if trim metric ≟ "" then Left "Missing reflow measurement identity"
+  else case manner of
+    streamingly ⇒ Left "Source-bound streaming reflow is unavailable"
+    typographically ⇒ Left "Source-bound typographic reflow is unavailable"
+    _ ⇒ if width ≟ 0 then Left "Reflow width must be positive"
+      else do
+        prepared ← prepare_blocks (reflow_source request measure) 0 revision.blocks
+        Right (PreparedRevision revision request metric prepared)
+
+public export
+reflow_html_prepaint : ReflowRequirements → Text → (Text → Number) →
+  HtmlPrepaintResult → Either Text HtmlPrepaintLayout
+reflow_html_prepaint request metric measure result = do
+  layout ← reflow_prepaint request metric measure result.revision
+  Right (PreparedHtml result layout)
+
+plan_advances : ReflowRequirements → (Char → Number) → Text → Either Text (List SourceLine)
+plan_advances request advance text =
+  if is_address_text text
+    then reflow_address_advances request advance text
+    else reflow_emergency_advances request advance text
+
+-- The provider measures individual code-point advances. Its identity describes
+-- that additive model explicitly, rather than promising whole-string shaping.
+public export
+reflow_prepaint_advances : ReflowRequirements → Text → (Char → Number) →
+  PrepaintRevision → Either Text PrepaintLayout
+reflow_prepaint_advances request@(Requirements width manner) metric advance revision =
+  if trim metric ≟ "" then Left "Missing reflow measurement identity"
+  else case manner of
+    streamingly ⇒ Left "Source-bound streaming reflow is unavailable"
+    typographically ⇒ Left "Source-bound typographic reflow is unavailable"
+    _ ⇒ if width ≟ 0 then Left "Reflow width must be positive"
+      else do
+        prepared ← prepare_blocks (plan_advances request advance) 0 revision.blocks
+        Right (PreparedRevision revision request metric prepared)
+
+-- Shaping a whole line can add width even when the advance plan fits.
+-- For each overflowing line, budget for the observed difference. A retry
+-- always excludes that line, even if its advance sum was below the limit.
+line_budget : (Char → Number) → (Text → Number) → Number → Number → SourceLine → Number
+line_budget advance measure viewport budget line =
+  let actual = measure line.visible_text in
+  if actual <= viewport then budget else
+    let additive = foldl (\total_width, c ⇒ total_width + advance c) 0 (unpack line.visible_text)
+        allowance = viewport `minus` (actual `minus` additive) in
+    if additive > viewport then 0 else min budget (min allowance (additive `minus` 1))
+
+fit_block : (Char → Number) → (Text → Number) → ReflowRequirements →
+  Number → Number → BlockReflow → Either Text BlockReflow
+fit_block advance measure request budget 0 block =
+  if all (\line ⇒ measure line.visible_text <= request.available_width) block.text_lines
+    then Right block else Left "An unbreakable source run exceeds the native viewport"
+fit_block advance measure request budget (S remaining) block =
+  let reduced = foldl (line_budget advance measure request.available_width) budget block.text_lines in
+  if reduced ≟ budget then Right block
+  else case block.decoded_text of
+    Just text ⇒ do
+      if reduced ≟ 0 then Left "An unbreakable source run exceeds the native viewport" else Right ()
+      rows ← plan_advances (Requirements reduced request.how) advance text
+      fit_block advance measure request reduced remaining ({ text_lines := rows } block)
+    Nothing ⇒ Left "An unbreakable source run exceeds the native viewport"
+
+-- Retry only the affected blocks, always from their original decoded text.
+-- Keep the viewport, block identity and source revision intact for selection.
+export
+fit_measured_layout : (Char → Number) → (Text → Number) →
+  HtmlPrepaintLayout → Either Text HtmlPrepaintLayout
+fit_measured_layout advance measure page = do
+  let layout = page.revision_layout
+  let request = layout.requirements
+  checked ← traverse (fit_block advance measure request request.available_width 3) layout.block_plans
+  Right (PreparedHtml page.source_result ({ block_plans := checked } layout))
+
+public export
+reflow_html_prepaint_advances : ReflowRequirements → Text → (Char → Number) →
+  HtmlPrepaintResult → Either Text HtmlPrepaintLayout
+reflow_html_prepaint_advances request metric advance result = do
+  layout ← reflow_prepaint_advances request metric advance result.revision
+  Right (PreparedHtml result layout)

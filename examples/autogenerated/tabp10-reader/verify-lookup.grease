@@ -1,0 +1,18 @@
+#!/usr/bin/env grease
+set -eu -o pipefail
+if (len(ARGV) !== 4) { echo 'usage: grease verify-lookup.grease IB QUALIFIED_ICK NDK NEW_EVIDENCE' >&2; exit 2 }
+var repository = ARGV[0]
+var compiler = ARGV[1]
+var ndk = ARGV[2]
+var evidence = ARGV[3]
+if test -e "$evidence" { echo 'FAIL reused lookup evidence' >&2; exit 2 }
+mkdir -p "$evidence"
+rg -Fx 'Pkg.Revision = 27.2.12479018' "$ndk/source.properties"
+cp "$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/jni.h" "$evidence/jni.h"
+"$compiler" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror \
+  -I "$evidence" -I "$repository/native/android" "$repository/tests/test_reader_lookup.c" -o "$evidence/lookup-test"
+"$evidence/lookup-test" > "$evidence/lookup.txt"
+rg -Fx 'PASS exact projection, source, display, coordinate and range identity, weak answer eviction' "$evidence/lookup.txt"
+rg -Fx 'PASS covered fragment waits for space, visible viewport still requires the whole line' "$evidence/lookup.txt"
+sha256sum "$compiler" "$repository/native/android/ib_reader_lookup.h" "$repository/native/android/ib_reader_activity.h" "$repository/tests/test_reader_lookup.c" \
+  "$evidence/jni.h" "$evidence/lookup-test" > "$evidence/lookup.sha256"

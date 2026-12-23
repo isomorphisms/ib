@@ -1,0 +1,1138 @@
+module NativeReader
+
+import Data.Text
+import Data.List
+import Data.List1
+import IB.Reader.Document
+import IB.Reader.Navigation
+import IB.Reader.Investigation
+import IB.Reader.Workbench
+import IB.Reader.Selection
+import IB.HtmlPrepaint
+import IB.HtmlAnchors
+import IB.Prepaint.Reflow
+import IB.Prepaint
+import IB.Reflow
+import IB.Reflow.SourceBreaks
+import IB.WebSearch
+import IB.WebSearch.Results
+import IB.LongViewNative
+
+-- These domains belong to the Android adapter; none represents a browser task.
+data ActivityReference : Type where [external]
+data IntentReference : Type where [external]
+data ViewReference : Type where [external]
+data TextViewReference : Type where [external]
+data CharacterSequenceReference : Type where [external]
+data MetricsReference : Type where [external]
+data SavedStateReference : Type where [external]
+data ObjectReference : Type where [external]
+data ContextReference : Type where [external]
+data PackageManagerReference : Type where [external]
+data CharsetReference : Type where [external]
+data EncoderReference : Type where [external]
+
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:style:(Landroid/app/Activity;)V"
+apply_native_theme : ActivityReference → PrimIO ()
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchBegin:(Landroid/app/Activity;Ljava/lang/String;)V"
+begin_workbench_projection : ActivityReference → Text → PrimIO ()
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchItem:(Landroid/app/Activity;ILjava/lang/String;Ljava/lang/String;)V"
+present_workbench_source : ActivityReference → Int32 → Text → Text → PrimIO ()
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchBinding:(Landroid/view/View;)Ljava/lang/String;"
+workbench_binding : ViewReference → PrimIO Text
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:findVisits:(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;I)I"
+find_visits : ActivityReference → Text → Text → Int32 → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchRevision:(Landroid/app/Activity;Landroid/view/View;)Ljava/lang/String;"
+workbench_projection_revision : ActivityReference → ViewReference → PrimIO Text
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:workbenchVisible:(Landroid/app/Activity;I)V"
+show_workbench_projection : ActivityReference → Int32 → PrimIO ()
+
+%foreign "dex:virtual:Landroid/app/Activity;:setContentView:(I)V"
+apply_reader_layout : ActivityReference → Int32 → PrimIO ()
+%foreign "dex:virtual:Landroid/app/Activity;:findViewById:(I)Landroid/view/View;"
+find_reader_view : ActivityReference → Int32 → PrimIO ViewReference
+%foreign "dex:virtual:Landroid/app/Activity;:getIntent:()Landroid/content/Intent;"
+incoming_intent : ActivityReference → PrimIO IntentReference
+%foreign "dex:virtual:Landroid/content/Intent;:getStringExtra:(Ljava/lang/String;)Ljava/lang/String;"
+incoming_text : IntentReference → Text → PrimIO Text
+%foreign "dex:static:Landroid/text/TextUtils;:isEmpty:(Ljava/lang/CharSequence;)Z"
+raw_text_is_empty : Text → PrimIO Int32
+%foreign "dex:virtual:Landroid/content/Intent;:getAction:()Ljava/lang/String;"
+incoming_action : IntentReference → PrimIO Text
+%foreign "dex:virtual:Landroid/content/Intent;:setAction:(Ljava/lang/String;)Landroid/content/Intent;"
+set_request_action : IntentReference → Text → PrimIO IntentReference
+%foreign "dex:virtual:Landroid/content/Intent;:removeExtra:(Ljava/lang/String;)V"
+remove_request_extra : IntentReference → Text → PrimIO ()
+%foreign "dex:virtual:Landroid/app/Activity;:setIntent:(Landroid/content/Intent;)V"
+retain_request_intent : ActivityReference → IntentReference → PrimIO ()
+%foreign "dex:virtual:Landroid/app/Activity;:getCallingPackage:()Ljava/lang/String;"
+framework_calling_package : ActivityReference → PrimIO Text
+%foreign "dex:virtual:Landroid/app/Activity;:getPackageName:()Ljava/lang/String;"
+reader_package_name : ActivityReference → PrimIO Text
+%foreign "dex:virtual:Landroid/app/Activity;:getPackageManager:()Landroid/content/pm/PackageManager;"
+reader_package_manager : ActivityReference → PrimIO PackageManagerReference
+%foreign "dex:virtual:Landroid/content/pm/PackageManager;:checkSignatures:(Ljava/lang/String;Ljava/lang/String;)I"
+compare_package_signers : PackageManagerReference → Text → Text → PrimIO Int32
+%foreign "dex:interface:Ljava/lang/CharSequence;:length:()I"
+request_utf16_units : Text → PrimIO Int32
+%foreign "dex:static:Ljava/nio/charset/Charset;:forName:(Ljava/lang/String;)Ljava/nio/charset/Charset;"
+standard_request_charset : Text → PrimIO CharsetReference
+%foreign "dex:virtual:Ljava/nio/charset/Charset;:newEncoder:()Ljava/nio/charset/CharsetEncoder;"
+new_request_encoder : CharsetReference → PrimIO EncoderReference
+%foreign "dex:virtual:Ljava/nio/charset/CharsetEncoder;:canEncode:(Ljava/lang/CharSequence;)Z"
+query_has_valid_unicode : EncoderReference → Text → PrimIO Int32
+%foreign "dex:cast:Landroid/os/Bundle;:Ljava/lang/Object;"
+saved_state_object : SavedStateReference → PrimIO ObjectReference
+%foreign "dex:static:Ljava/util/Objects;:isNull:(Ljava/lang/Object;)Z"
+saved_state_is_absent : ObjectReference → PrimIO Int32
+%foreign "dex:virtual:Landroid/view/View;:getContext:()Landroid/content/Context;"
+action_view_context : ViewReference → PrimIO ContextReference
+%foreign "dex:cast:Landroid/content/Context;:Landroid/app/Activity;"
+context_as_reader_activity : ContextReference → PrimIO ActivityReference
+
+%foreign "dex:cast:Landroid/view/View;:Landroid/widget/TextView;"
+as_text_view : ViewReference → PrimIO TextViewReference
+%foreign "dex:virtual:Landroid/widget/TextView;:setText:(Ljava/lang/CharSequence;)V"
+write_reader_text : TextViewReference → Text → PrimIO ()
+%foreign "dex:virtual:Landroid/widget/TextView;:getText:()Ljava/lang/CharSequence;"
+read_reader_characters : TextViewReference → PrimIO CharacterSequenceReference
+%foreign "dex:interface:Ljava/lang/CharSequence;:toString:()Ljava/lang/String;"
+characters_as_text : CharacterSequenceReference → PrimIO Text
+%foreign "dex:virtual:Landroid/view/View;:getId:()I"
+clicked_view_identity : ViewReference → PrimIO Int32
+%foreign "dex:virtual:Landroid/view/View;:getVisibility:()I"
+reader_view_visibility : ViewReference → PrimIO Int32
+%foreign "dex:virtual:Landroid/view/View;:setVisibility:(I)V"
+set_reader_view_visibility : ViewReference → Int32 → PrimIO ()
+%foreign "dex:virtual:Landroid/view/View;:setEnabled:(Z)V"
+set_reader_control_enabled : ViewReference → Int32 → PrimIO ()
+%foreign "dex:static:Lorg/isomorphisms/ib/ShizukuClient;:state:()I"
+current_acquisition_capability : PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ShizukuClient;:requestPermission:()I"
+request_acquisition_permission : PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:attach:(Landroid/app/Activity;)I"
+attach_reader_host : ActivityReference → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:resume:(Landroid/app/Activity;)I"
+resume_reader_host : ActivityReference → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:detach:(Landroid/app/Activity;)V"
+detach_reader_host : ActivityReference → PrimIO ()
+
+%foreign "dex:static:Lorg/isomorphisms/ib/LongViewBridge;:open:(Landroid/app/Activity;Ljava/lang/String;)I"
+open_protected_page : ActivityReference → Text → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/LongViewBridge;:reopen:(Landroid/app/Activity;)I"
+reopen_protected_page : ActivityReference → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/LongViewBridge;:resume:(Landroid/app/Activity;)I"
+resume_protected_page : ActivityReference → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/LongViewBridge;:hide:(Landroid/app/Activity;)V"
+hide_protected_page : ActivityReference → PrimIO ()
+%foreign "dex:static:Lorg/isomorphisms/ib/LongViewBridge;:detach:(Landroid/app/Activity;)V"
+detach_protected_page : ActivityReference → PrimIO ()
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:navigate:(Ljava/lang/String;)I"
+acquire_navigation : Text → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:cancel:(Landroid/app/Activity;)I"
+cancel_acquisition : ActivityReference → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:googleTargetCount:(Ljava/lang/String;I)I"
+google_target_count : Text → Int32 → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:googleTargetReference:(Ljava/lang/String;II)Ljava/lang/String;"
+google_target_reference : Text → Int32 → Int32 → PrimIO Text
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:googleTargetEvidence:(Ljava/lang/String;II)Ljava/lang/String;"
+google_target_evidence : Text → Int32 → Int32 → PrimIO Text
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:googleTargetBody:(Ljava/lang/String;II)Ljava/lang/String;"
+google_target_body : Text → Int32 → Int32 → PrimIO Text
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:restore:()I"
+restore_committed_source : PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:history:()Ljava/lang/String;"
+retained_history_text : PrimIO Text
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:openRetained:(Ljava/lang/String;ILjava/lang/String;)I"
+open_history_source : Text → Int32 → Text → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:openVerified:(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"
+open_verified_source : Text → Int32 → Text → Text → Text → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:acknowledge:(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;)I"
+acknowledge_presented_source : Text → Int32 → Text → Text → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:refused:(Ljava/lang/String;I)V"
+refuse_acquired_source : Text → Int32 → PrimIO ()
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:presentText:(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"
+present_projected_text : ActivityReference → Text → Text → Text → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:presentVerifiedText:(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"
+present_verified_text : ActivityReference → Text → Text → Text → Text → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:markText:(Landroid/app/Activity;III)I"
+mark_projected_text : ActivityReference → Int32 → Int32 → Int32 → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:metrics:(Landroid/app/Activity;)Lorg/isomorphisms/ib/ReaderMetrics;"
+snapshot_reader_metrics : ActivityReference → PrimIO MetricsReference
+-- The handle contains a private immutable copy of the current Paint and its
+-- measured viewport. Pure measurement cannot mutate Android or reader state.
+%foreign "dex:virtual:Lorg/isomorphisms/ib/ReaderMetrics;:width:()I"
+metric_width : MetricsReference → Int32
+%foreign "dex:virtual:Lorg/isomorphisms/ib/ReaderMetrics;:measure:(Ljava/lang/String;)I"
+metric_measure : MetricsReference → Text → Int32
+%foreign "dex:virtual:Landroid/app/Activity;:setTitle:(Ljava/lang/CharSequence;)V"
+set_document_title : ActivityReference → Text → PrimIO ()
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:scrollAnchor:(Landroid/app/Activity;I)I"
+scroll_fragment_target : ActivityReference → Int32 → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:savedPassage:(Ljava/lang/String;II)I"
+saved_link_passage : Text → Int32 → Int32 → PrimIO Int32
+
+-- Stable resource IDs are checked against android-native/res/values/public.xml.
+reader_layout : Int32
+reader_layout = 2130837504
+reader_body : Int32
+reader_body = 2130903040
+reader_input : Int32
+reader_input = 2130903041
+sources_panel : Int32
+sources_panel = 2130903042
+sources_button : Int32
+sources_button = 2130903043
+read_button : Int32
+read_button = 2130903044
+reader_status : Int32
+reader_status = 2130903045
+permission_button : Int32
+permission_button = 2130903046
+reflow_button : Int32
+reflow_button = 2130903047
+back_button : Int32
+back_button = 2130903048
+forward_button : Int32
+forward_button = 2130903049
+reader_title : Int32
+reader_title = 2130903050
+search_button : Int32
+search_button = 2130903051
+cancel_button : Int32
+cancel_button = 2130903053
+protected_open_button : Int32
+protected_open_button = 2130903058
+protected_resume_button : Int32
+protected_resume_button = 2130903059
+origin_button : Int32
+origin_button = 2130903077
+
+%export "dex:longview_read_method"
+longview_read_method : Text → Int32
+longview_read_method verb = if safe_read_method verb then 1 else 0
+
+-- Native effects consume the existing checked Longview record. They do not
+-- reconstruct these lifecycle decisions in C or from page-controlled text.
+%export "dex:longview_start"
+longview_start : Text → Text → Text → Text → Text → Text
+longview_start task tab navigation host requested = IB.LongViewNative.start_record task tab navigation host requested
+
+%export "dex:longview_open"
+longview_open : Text → Text → Text
+longview_open encoded host = IB.LongViewNative.open_record encoded host
+
+%export "dex:longview_attach"
+longview_attach : Text → Text → Text
+longview_attach encoded renderer = IB.LongViewNative.attach_record encoded renderer
+
+%export "dex:longview_observe"
+longview_observe : Text → Int32 → Text → Text → Text → Text → Text → Int32 → Int32 → Int32 → Text
+longview_observe encoded kind task tab navigation host renderer host_generation activity_generation renderer_generation =
+  IB.LongViewNative.observe_record encoded kind task tab navigation host renderer host_generation activity_generation renderer_generation
+
+%export "dex:longview_field"
+longview_field : Text → Int32 → Text
+longview_field encoded selected = IB.LongViewNative.field encoded selected
+
+%export "dex:longview_counter"
+longview_counter : Text → Int32 → Int32
+longview_counter encoded selected = IB.LongViewNative.counter encoded selected
+
+read_view_text : ActivityReference → Int32 → IO Text
+read_view_text activity identity = do
+  view ← primIO (find_reader_view activity identity)
+  text_view ← primIO (as_text_view view)
+  characters ← primIO (read_reader_characters text_view)
+  primIO (characters_as_text characters)
+
+write_view_text : ActivityReference → Int32 → Text → IO ()
+write_view_text activity identity text = do
+  view ← primIO (find_reader_view activity identity)
+  text_view ← primIO (as_text_view view)
+  primIO (write_reader_text text_view text)
+
+capability_message : Int32 → Text
+capability_message 0 = "Shizuku unavailable — start Shizuku, then retry."
+capability_message 1 = "Connecting to Shizuku…"
+capability_message 2 = "Shizuku permission required."
+capability_message 3 = "Shizuku authorized."
+capability_message _ = "Shizuku connection failed — restart Shizuku, then retry."
+
+search_retry_message : Int32 → Text
+search_retry_message 2 = "Tap Authorize Shizuku, allow IB, then tap Search Google to retry."
+search_retry_message state = capability_message state ++ " Tap Search Google to retry."
+
+-- An asynchronous reply must preserve provenance, unrelated refusals and
+-- the user's choice of when to retry a search.
+%export "dex:reader_permission_changed"
+reader_permission_changed : ActivityReference → Int32 → IO ()
+reader_permission_changed activity capability = do
+  previous ← read_view_text activity reader_status
+  let updated = if any (\state ⇒ capability_message state ≟ previous) [0, 1, 2, 3, 4]
+        then capability_message capability
+        else if any (\state ⇒ search_retry_message state ≟ previous) [0, 1, 2, 3, 4]
+          then search_retry_message capability
+          else previous
+  if updated ≟ previous then pure () else write_view_text activity reader_status updated
+
+refresh_acquisition_capability : ActivityReference → IO ()
+refresh_acquisition_capability activity = do
+  capability ← primIO current_acquisition_capability
+  write_view_text activity reader_status (capability_message capability)
+
+%export "dex:present_source_text"
+present_source_text : ActivityReference → Text → IO ()
+present_source_text activity text = do
+  view ← primIO (find_reader_view activity reader_body)
+  text_view ← primIO (as_text_view view)
+  primIO (write_reader_text text_view text)
+
+is_search_request : IntentReference → IO Bool
+is_search_request intent = do
+  action ← primIO (incoming_action intent)
+  empty ← primIO (raw_text_is_empty action)
+  if empty /= 0 then pure False else pure (action ≟ "android.intent.action.SEARCH")
+
+-- Keep the query validator shared by the real Activity and its independent
+-- SDK/ART observer. Exporting a URL/refusal result grants no acquisition.
+checked_query_address : Text → IO (Either Text Text)
+checked_query_address supplied_query = do
+  empty ← primIO (raw_text_is_empty supplied_query)
+  if empty /= 0 then pure (Left "Search refused: the query is empty.")
+    else do
+      units ← primIO (request_utf16_units supplied_query)
+      if units > 1024 then pure (Left "Search refused: the query exceeds 1024 UTF-16 units.")
+        else do
+          charset ← primIO (standard_request_charset "UTF-8")
+          encoder ← primIO (new_request_encoder charset)
+          valid_unicode ← primIO (query_has_valid_unicode encoder supplied_query)
+          if valid_unicode ≟ 0 then pure (Left "Search refused: the query contains invalid Unicode.")
+            else case google_icu_url supplied_query of
+              Nothing ⇒ pure (Left "Search refused: the query is unsupported or its encoded URL is too long.")
+              Just address ⇒ pure (Right address)
+
+%export "dex:checked_search_query"
+checked_search_query : Text → IO Text
+checked_search_query supplied_query = do
+  requested ← checked_query_address supplied_query
+  pure (case requested of
+    Left reason ⇒ reason
+    Right address ⇒ address)
+
+-- Android supplies this caller identity only for a fresh for-result handoff.
+-- Referrer extras and Binder's system-server caller are not sender identity.
+search_address_from_intent : ActivityReference → IntentReference → IO (Either Text Text)
+search_address_from_intent activity intent = do
+  caller_package ← primIO (framework_calling_package activity)
+  caller_empty ← primIO (raw_text_is_empty caller_package)
+  if caller_empty /= 0 then pure (Left "Search refused: a fresh authenticated ChordReader handoff is required.")
+    else if caller_package /= "org.isomorphisms.chordreader.dev"
+      then pure (Left "Search refused: the sender is not ChordReader.")
+      else do
+        packages ← primIO (reader_package_manager activity)
+        reader_package ← primIO (reader_package_name activity)
+        signer_match ← primIO (compare_package_signers packages caller_package reader_package)
+        if signer_match /= 0
+          then pure (Left "Search refused: the installed ChordReader signer does not match this reader.")
+          else do
+            supplied_query ← primIO (incoming_text intent "query")
+            checked_query_address supplied_query
+
+consume_initial_request : ActivityReference → IntentReference → IO ()
+consume_initial_request activity intent = do
+  _ ← primIO (set_request_action intent "android.intent.action.MAIN")
+  primIO (remove_request_extra intent "query")
+  primIO (remove_request_extra intent "android.intent.extra.TEXT")
+  primIO (retain_request_intent activity intent)
+
+pending_search_refusal : ActivityReference → IO (Maybe Text)
+pending_search_refusal activity = do
+  intent ← primIO (incoming_intent activity)
+  pending ← is_search_request intent
+  if not pending then pure Nothing else do
+    requested ← search_address_from_intent activity intent
+    case requested of
+      Left reason ⇒ pure (Just reason)
+      Right _ ⇒ pure Nothing
+
+%export "dex:reader_acquisition_failed"
+reader_acquisition_failed : ActivityReference → Text → IO ()
+reader_acquisition_failed activity reason = do
+  refusal ← pending_search_refusal activity
+  write_view_text activity reader_status (case refusal of
+    Just message ⇒ message
+    Nothing ⇒ reason)
+
+line_text : SourceLine → Text
+line_text line = line.visible_text ++ "\n"
+
+%export "dex:copy_reader_selection"
+copy_reader_selection : Text → Text → Text → Int32 → Int32 → Text
+copy_reader_selection = copy_source_selection
+
+%export "dex:reader_link_at"
+reader_link_at : Text → Text → Text → Int32 → Text
+reader_link_at = selection_link_at
+
+%export "dex:reader_link_departure"
+reader_link_departure : Text → Text → Text → Int32 → Text
+reader_link_departure = link_departure
+
+native_advance : MetricsReference → Char → Number
+native_advance metric character = cast (metric_measure metric (pack [character]))
+
+fit_native_layout : MetricsReference → HtmlPrepaintLayout → Either Text HtmlPrepaintLayout
+fit_native_layout metric =
+  fit_measured_layout (native_advance metric) (\line ⇒ cast (metric_measure metric line))
+
+existing_history : Text → Either Text BrowserHistory
+existing_history "" = Right empty_history -- Explicit pre-journal index migration.
+existing_history text = read_history text
+
+presented_history : RetainedSource → Int32 → Text → Either Text BrowserHistory
+presented_history source kind text = do
+  history ← existing_history text
+  if kind ≟ 0 then Right (history_arrive source history)
+    else if kind ≟ 1 || kind ≟ 2 then
+      case history_current history of
+        Just selected ⇒ if same_retained_source source selected
+          then Right history else Left "Retained history selected another source generation"
+        Nothing ⇒ if kind ≟ 1 && text ≟ ""
+          then Right (history_arrive source empty_history)
+          else Left "Retained navigation has no selected source"
+      else Left "Unknown browser navigation occurrence"
+
+-- The file adapter verifies byte framing; this checked owner alone decides
+-- whether its opaque journal selects the retained source being reopened.
+%export "dex:reader_retained_history_valid"
+reader_retained_history_valid : Text → Text → Text → Int32
+reader_retained_history_valid identity generation journal =
+  case retained_source identity generation of
+    Left _ ⇒ 0
+    Right source ⇒ case presented_history source 1 journal of
+      Left _ ⇒ 0
+      Right _ ⇒ 1
+
+enable_history_control : ActivityReference → Int32 → Bool → IO ()
+enable_history_control activity identity enabled = do
+  view ← primIO (find_reader_view activity identity)
+  primIO (set_reader_control_enabled view (if enabled then 1 else 0))
+
+available : Maybe value → Bool
+available Nothing = False
+available (Just _) = True
+
+has_address_prefix : Text → Text → Bool
+has_address_prefix prefix address =
+  take (length (unpack prefix)) (unpack address) ≟ unpack prefix
+
+is_google_search_address : Text → Bool
+is_google_search_address requested =
+  has_address_prefix "https://google.com/search?" requested ||
+  has_address_prefix "https://www.google.com/search?" requested
+
+search_response_refusal : HtmlEvidence → Maybe Text
+search_response_refusal evidence =
+  if not (is_google_search_address evidence.requested_url) then Nothing
+    else if has_address_prefix "https://consent.google.com/" evidence.resolved_url
+      then Just "Google redirected this search to its consent service; native results are unavailable."
+      else if has_address_prefix "https://google.com/sorry" evidence.resolved_url ||
+              has_address_prefix "https://www.google.com/sorry" evidence.resolved_url
+        then Just "Google redirected this search to verification; native results are unavailable."
+        else Nothing
+
+document_refusal_message : Text → Text → Text
+document_refusal_message observations reason =
+  if reason /= "unadmitted-http-status" then "Document refused: " ++ reason
+    else case read_committed_evidence observations of
+      Right evidence ⇒ "HTTP " ++ evidence.http_status ++ " did not admit a readable document."
+      Left _ ⇒ "Document refused: malformed committed response observations."
+
+%export "dex:reader_next_attempt"
+reader_next_attempt : Text → Text → Text → Int32 → Int32 → Int32
+reader_next_attempt = reader_attempt
+
+%export "dex:reader_investigation_status"
+reader_investigation_status : ActivityReference → Int32 → IO ()
+reader_investigation_status activity state = do
+  view ← primIO (find_reader_view activity 2130903063)
+  let message = if state ≟ 3 then "Waiting for Shizuku. The unfinished read is saved."
+                else if state ≟ 4 then "Resuming the unfinished read…"
+                else if state ≟ 5 then "Read paused. Automatic retries stopped. Cancel to start another read."
+                else if state ≟ 6 then "Waiting for the cancelled request to finish closing…"
+                else if state ≟ 7 then "The saved read could not be verified."
+                else ""
+  write_view_text activity 2130903063 message
+  primIO (set_reader_view_visibility view (if message ≟ "" then 8 else 0))
+
+%export "dex:reader_accept_receipt"
+reader_accept_receipt : Text → Text → Text → Text → Text → Text → Int32 → Int32
+reader_accept_receipt = accept_reader_receipt
+
+%export "dex:reader_acquisition_progress"
+reader_acquisition_progress : ActivityReference → Text → IO ()
+reader_acquisition_progress activity message = write_view_text activity reader_status message
+
+%export "dex:reader_browser_url_allowed"
+reader_browser_url_allowed : Text → Text → Int32
+reader_browser_url_allowed requested actual = if google_browser_location requested actual then 1 else 0
+
+%export "dex:reader_google_snapshot_ready"
+reader_google_snapshot_ready : Text → Text → Text → Int32
+reader_google_snapshot_ready = google_snapshot_candidate_count
+
+%export "dex:reader_google_browser_needed"
+reader_google_browser_needed : Text → Text → Int32
+reader_google_browser_needed observations carrier =
+  case (do
+    evidence ← read_committed_evidence observations
+    if not (is_google_search_address evidence.requested_url) then Right Nothing
+      else do
+        source ← decode_committed_html_source evidence carrier
+        Right (Just source)) of
+      Left _ ⇒ 0
+      Right Nothing ⇒ 0
+      Right (Just source) ⇒ case google_results_from_source source of
+        Right (Just _) ⇒ 0
+        Right Nothing ⇒ 0
+        Left _ ⇒ 1
+
+%export "dex:reader_google_candidate_wire"
+reader_google_candidate_wire : Text → Text → Text
+reader_google_candidate_wire observations dom =
+  case (do
+    evidence ← read_committed_dom_evidence observations
+    source ← convert_committed_browser_dom evidence dom
+    google_candidate_request_wire source) of
+      Left _ ⇒ "ERROR\n"
+      Right wire ⇒ wire
+
+%export "dex:reader_google_target_admitted"
+reader_google_target_admitted : Text → Text → Int32
+reader_google_target_admitted observations carrier =
+  case (do
+    evidence ← read_committed_evidence observations
+    identity ← verify_committed_html_representation evidence carrier
+    public_google_destination "https://www.google.com/" identity.resolved_url) of
+      Left _ ⇒ 0
+      Right _ ⇒ 1
+
+%export "dex:reader_google_target_readable"
+reader_google_target_readable : Text → Text → Int32
+reader_google_target_readable observations carrier =
+  case (read_committed_evidence observations >>= (\evidence ⇒ admit_google_reader_target evidence carrier)) of
+    Left reason ⇒ if reason ≟ google_verification_reason then 2 else 0
+    Right _ ⇒ 1
+
+target_reference : Text → Either Text (Number, Text)
+target_reference fields = case forget (split (≟ '\t') fields) of
+  [number, href] ⇒
+    if number ≟ "" || length (unpack number) > 7 ||
+       not (all (\character ⇒ character >= '0' && character <= '9') (unpack number))
+      then Left "Invalid resolved-anchor occurrence"
+      else let occurrence : Number = cast number in
+        if cast occurrence /= number then Left "Noncanonical resolved-anchor occurrence"
+          else Right (occurrence, href)
+  _ ⇒ Left "Malformed resolved-anchor reference"
+
+load_google_targets : HtmlPrepaintResult → Text → Int32 → Number → Number →
+  IO (Either Text (List GoogleVerifiedDestination))
+load_google_targets source identity navigation index 0 = pure (Right [])
+load_google_targets source identity navigation index (S remaining) = do
+  reference ← primIO (google_target_reference identity navigation (cast index))
+  observations ← primIO (google_target_evidence identity navigation (cast index))
+  carrier ← primIO (google_target_body identity navigation (cast index))
+  let verified : Either Text GoogleVerifiedDestination = do
+        (occurrence, href) ← target_reference reference
+        evidence ← read_committed_evidence observations
+        verify_google_destination source occurrence href evidence carrier
+  case verified of
+    Left reason ⇒ pure (Left reason)
+    Right target ⇒ do
+      later ← load_google_targets source identity navigation (S index) remaining
+      pure (map (target ::) later)
+
+-- The job carries an in-memory, single-use projection. No Activity or View
+-- is needed to fill it. This object is never persisted or accepted via Intent.
+%foreign "dex:construct:Landroid/os/Bundle;:<init>:()V"
+new_projection_plan : PrimIO SavedStateReference
+%foreign "dex:virtual:Landroid/os/Bundle;:putString:(Ljava/lang/String;Ljava/lang/String;)V"
+stage_text : SavedStateReference → Text → Text → PrimIO ()
+%foreign "dex:virtual:Landroid/os/Bundle;:putInt:(Ljava/lang/String;I)V"
+stage_integer : SavedStateReference → Text → Int32 → PrimIO ()
+%foreign "dex:virtual:Landroid/os/Bundle;:getString:(Ljava/lang/String;)Ljava/lang/String;"
+staged_text : SavedStateReference → Text → PrimIO Text
+%foreign "dex:virtual:Landroid/os/Bundle;:getInt:(Ljava/lang/String;)I"
+staged_integer : SavedStateReference → Text → PrimIO Int32
+
+-- Save only regions with a visual effect. Plain paragraphs need no UI calls.
+stage_styles : SavedStateReference → Number → List DisplayRegion → IO ()
+stage_styles plan count [] = primIO (stage_integer plan "styles" (cast count))
+stage_styles plan count (region :: rest) =
+  if region.first_utf16 < region.after_utf16 &&
+      (region.destination /= "" || region.heading > 0)
+    then do
+      let key = cast count
+      primIO (stage_integer plan ("from" ++ key) (cast region.first_utf16))
+      primIO (stage_integer plan ("to" ++ key) (cast region.after_utf16))
+      primIO (stage_integer plan ("style" ++ key) (if region.destination /= "" then 0 else region.heading))
+      stage_styles plan (S count) rest
+    else stage_styles plan count rest
+
+apply_styles : ActivityReference → SavedStateReference → Number → Number → IO Bool
+apply_styles activity plan index 0 = pure True
+apply_styles activity plan index (S remaining) = do
+  let key = cast index
+  first ← primIO (staged_integer plan ("from" ++ key))
+  after ← primIO (staged_integer plan ("to" ++ key))
+  style ← primIO (staged_integer plan ("style" ++ key))
+  marked ← primIO (mark_projected_text activity first after style)
+  later ← apply_styles activity plan (S index) remaining
+  pure (marked ≟ 0 && later)
+
+stage_history_controls : SavedStateReference → BrowserHistory → IO ()
+stage_history_controls plan history = do
+  let back = history_back history
+  primIO (stage_integer plan "back" (if available back then 1 else 0))
+  primIO (stage_integer plan "forward" (if available (history_forward history) then 1 else 0))
+  block ← case back of
+    Nothing ⇒ pure (-1)
+    Just prior ⇒ case history_current prior of
+      Nothing ⇒ pure (-1)
+      Just previous ⇒ primIO (saved_link_passage (retained_identity previous)
+        (cast (retained_generation previous)) 1)
+  primIO (stage_integer plan "origin" block)
+
+show_history_controls : ActivityReference → SavedStateReference → Bool → IO ()
+show_history_controls activity plan accepted = do
+  back ← primIO (staged_integer plan "back")
+  forward ← primIO (staged_integer plan "forward")
+  block ← primIO (staged_integer plan "origin")
+  enable_history_control activity back_button (accepted && back ≟ 1)
+  enable_history_control activity forward_button (accepted && forward ≟ 1)
+  origin ← primIO (find_reader_view activity origin_button)
+  if accepted && block > 0
+    then do
+      write_view_text activity origin_button ("↩ Back to passage " ++ cast block)
+      primIO (set_reader_view_visibility origin 0)
+    else primIO (set_reader_view_visibility origin 8)
+
+stage_document : HtmlPrepaintLayout → BrowserHistory → SelectionProjection →
+  Int32 → Text → Text → IO SavedStateReference
+stage_document document history projection target source_id bindings = do
+  plan ← primIO new_projection_plan
+  let title = case document.source_result.revision.title of
+        Nothing ⇒ "IB"
+        Just value ⇒ value
+  let requested = document.source_result.evidence.requested_url
+  let input = if is_google_search_address requested then
+        case original_google_query requested of
+          Right query ⇒ query
+          Left _ ⇒ requested
+        else if has_address_prefix "https://www.google.com/url?" requested ||
+                has_address_prefix "https://www.google.com/goto?" requested
+          then document.source_result.evidence.resolved_url else requested
+  let acquired = case document.source_result.evidence.provenance of
+        RenderedBrowserDom _ ⇒ "Google results — browser rendered; links verified through ICU."
+        OriginalIcuResponse _ ⇒ if is_google_search_address requested
+          then "Google results — retained ICU response."
+          else "Static HTML — scripts and forms are unavailable."
+  let source = projected_source projection
+  origin ← primIO (saved_link_passage source_id (cast document.source_result.evidence.source_generation) 0)
+  let position = passage_display_offset projection origin target
+  primIO (stage_text plan "error" "")
+  primIO (stage_text plan "title" title)
+  primIO (stage_text plan "input" input)
+  primIO (stage_text plan "status" acquired)
+  primIO (stage_text plan "source" source)
+  primIO (stage_text plan "text" (projected_display projection))
+  primIO (stage_text plan "coordinates" (projected_coordinates projection))
+  primIO (stage_text plan "bindings" bindings)
+  primIO (stage_text plan "history" (history_text history))
+  primIO (stage_text plan "visit" (visit_fields title document.source_result.evidence.resolved_url source))
+  primIO (stage_integer plan "target" position)
+  primIO (stage_integer plan "fragment" target)
+  primIO (stage_integer plan "departure" origin)
+  stage_history_controls plan history
+  stage_styles plan 0 (projected_regions projection)
+  styles ← primIO (staged_integer plan "styles")
+  if styles <= 128 && bindings ≟ "" then primIO (stage_integer plan "reusable" 1) else pure ()
+  pure plan
+
+-- Only the projection belongs to a document. The history cursor, Back
+-- label and most recent link departure belong to this particular visit.
+revisited_position : SavedStateReference → Int32 → IO (Maybe Int32)
+revisited_position plan origin = do
+  previous ← primIO (staged_integer plan "departure")
+  if origin ≟ previous then do
+      position ← primIO (staged_integer plan "target")
+      pure (Just position)
+    else do
+      fallback ← primIO (staged_integer plan "fragment")
+      source ← primIO (staged_text plan "source")
+      displayed ← primIO (staged_text plan "text")
+      coordinates ← primIO (staged_text plan "coordinates")
+      pure (restored_passage source displayed coordinates origin fallback)
+
+%export "dex:reader_revisit_layout"
+reader_revisit_layout : SavedStateReference → Text → Int32 → Text → Int32 → IO Int32
+reader_revisit_layout plan source_id generation journal kind = do
+  let selected : Either Text BrowserHistory = do
+        source ← retained_source source_id (cast generation)
+        presented_history source kind journal
+  case selected of
+    Left _ ⇒ pure 0
+    Right history ⇒ do
+      origin ← primIO (saved_link_passage source_id generation 0)
+      position ← revisited_position plan origin
+      case position of
+        Nothing ⇒ pure 0
+        Just target ⇒ do
+          primIO (stage_integer plan "target" target)
+          primIO (stage_integer plan "departure" origin)
+          primIO (stage_text plan "history" (history_text history))
+          stage_history_controls plan history
+          pure 1
+
+refused_plan : Text → Bool → IO SavedStateReference
+refused_plan reason terminal = do
+  plan ← primIO new_projection_plan
+  primIO (stage_text plan "error" reason)
+  primIO (stage_integer plan "refuse" (if terminal then 1 else 0))
+  pure plan
+
+%export "dex:reader_present_layout"
+reader_present_layout : ActivityReference → SavedStateReference → Text → Int32 → IO ()
+reader_present_layout activity plan source_id generation = do
+  reason ← primIO (staged_text plan "error")
+  -- Commit a terminal refusal only after the main thread has rechecked
+  -- the owner and the exact metrics used to prepare this plan.
+  if reason /= "" then do
+      terminal ← primIO (staged_integer plan "refuse")
+      if terminal ≟ 1 then primIO (refuse_acquired_source source_id generation) else pure ()
+      reader_acquisition_failed activity reason
+    else do
+      displayed ← primIO (staged_text plan "text")
+      source ← primIO (staged_text plan "source")
+      coordinates ← primIO (staged_text plan "coordinates")
+      bindings ← primIO (staged_text plan "bindings")
+      shown ← if bindings ≟ "" then primIO (present_projected_text activity displayed source coordinates)
+        else primIO (present_verified_text activity displayed source coordinates bindings)
+      if shown /= 0 then reader_acquisition_failed activity "Native source-linked presentation failed."
+        else do
+          count ← primIO (staged_integer plan "styles")
+          styled ← apply_styles activity plan 0 (cast count)
+          title ← primIO (staged_text plan "title")
+          primIO (set_document_title activity title)
+          write_view_text activity reader_title title
+          -- A slow restore can finish after the user has started editing
+          -- the next address. The open Sources panel owns that draft.
+          panel ← primIO (find_reader_view activity sources_panel)
+          visibility ← primIO (reader_view_visibility panel)
+          if visibility ≟ 0 then pure () else do
+            input ← primIO (staged_text plan "input")
+            write_view_text activity reader_input input
+          target ← primIO (staged_integer plan "target")
+          positioned ← primIO (scroll_fragment_target activity target)
+          history ← primIO (staged_text plan "history")
+          visit ← primIO (staged_text plan "visit")
+          saved ← if positioned ≟ 0
+            then primIO (acknowledge_presented_source source_id generation history visit)
+            else pure (-1)
+          show_history_controls activity plan (saved ≟ 0)
+          acquired ← primIO (staged_text plan "status")
+          write_view_text activity reader_status
+            (if positioned /= 0 then "Document displayed; its fragment position could not be applied."
+             else if saved /= 0 then "Document displayed; saving its last-good source index failed."
+             else if not styled then "Static HTML loaded; native link/heading styling failed."
+             else acquired)
+          refusal ← pending_search_refusal activity
+          case refusal of
+            Just message ⇒ write_view_text activity reader_status message
+            Nothing ⇒ pure ()
+
+%export "dex:reader_layout_mode"
+reader_layout_mode : ActivityReference → IO Int32
+reader_layout_mode activity = do
+  selected ← read_view_text activity reflow_button
+  pure (if selected ≟ "Reflow: Squared" then 1 else 0)
+
+%export "dex:reader_prepare_layout"
+reader_prepare_layout : MetricsReference → Int32 → Text → Text → Text → Text → Int32 → IO SavedStateReference
+reader_prepare_layout metric reflow_mode observations html source_id planned_history kind = do
+  -- Fresh arrivals append to the checked current cursor. Retained reads
+  -- already carry their selected history, including Back and Forward.
+  current_history ← if kind ≟ 0 then primIO retained_history_text else pure planned_history
+  let width = metric_width metric
+  let manner = if reflow_mode ≟ 1 then evenly else promptly
+  let prepared : Either Text (HtmlPrepaintLayout, BrowserHistory, SelectionProjection, Int32) =
+        if width <= 0 then Left "Native viewport is not measured yet"
+        else do
+          evidence ← read_committed_evidence observations
+          case search_response_refusal evidence of
+            Just reason ⇒ Left reason
+            Nothing ⇒ Right ()
+          source ← retained_source source_id evidence.source_generation
+          history ← presented_history source kind current_history
+          initial ← prepare_committed_document_advances evidence html (Requirements (cast width) manner)
+            "android-Paint-codepoint-advances-pixels-times-64-v1"
+            (native_advance metric)
+          document ← fit_native_layout metric initial
+          projection ← selection_projection document.revision_layout
+          fragment ← requested_html_fragment evidence.requested_url
+          target ← case fragment of
+            Nothing ⇒ Right 0
+            Just "" ⇒ Right 0
+            Just label ⇒ html_fragment_display_offset document label
+          Right (document, history, projection, target)
+  case prepared of
+    Left reason ⇒ refused_plan (document_refusal_message observations reason) (kind ≟ 0 && width > 0)
+    Right (document, history, projection, target) ⇒
+      stage_document document history projection target source_id ""
+
+%export "dex:reader_acquisition_ready"
+reader_acquisition_ready : ActivityReference → Text → Text → Text → Int32 → Text → Int32 → IO ()
+reader_acquisition_ready activity observations html source_id generation planned_history kind = do
+  metric ← primIO (snapshot_reader_metrics activity)
+  reflow_mode ← reader_layout_mode activity
+  plan ← reader_prepare_layout metric reflow_mode observations html source_id planned_history kind
+  reader_present_layout activity plan source_id generation
+
+%export "dex:reader_dom_acquisition_ready"
+reader_dom_acquisition_ready : ActivityReference → Text → Text → Text → Int32 → Text → Int32 → IO ()
+reader_dom_acquisition_ready activity observations dom source_id generation planned_history kind = do
+  metric ← primIO (snapshot_reader_metrics activity)
+  selected ← read_view_text activity reflow_button
+  current_history ← if kind ≟ 0 then primIO retained_history_text else pure planned_history
+  count ← primIO (google_target_count source_id generation)
+  let admitted = do
+        evidence ← read_committed_dom_evidence observations
+        convert_committed_browser_dom evidence dom
+  case admitted of
+    Left reason ⇒ do
+      if kind ≟ 0 then primIO (refuse_acquired_source source_id generation) else pure ()
+      reader_acquisition_failed activity ("Google rendered source refused: " ++ reason)
+    Right source ⇒ do
+      destinations ← if count > 0 && count <= 3
+        then load_google_targets source source_id generation 0 (cast count)
+        else pure (Left "Google result destination count is invalid")
+      let width = metric_width metric
+      let manner = if selected ≟ "Reflow: Squared" then evenly else promptly
+      let prepared : Either Text (HtmlPrepaintLayout, BrowserHistory, SelectionProjection, Text) = do
+            if width <= 0 then Left "Native viewport is not measured yet" else Right ()
+            verified ← destinations
+            retained ← retained_source source_id source.evidence.source_generation
+            history ← presented_history retained kind current_history
+            initial ← prepare_committed_dom_advances source verified (Requirements (cast width) manner)
+              "android-Paint-codepoint-advances-pixels-times-64-v1"
+              (native_advance metric)
+            document ← fit_native_layout metric initial
+            projection ← selection_projection document.revision_layout
+            Right (document, history, projection, verified_link_bindings verified)
+      case prepared of
+        Left reason ⇒ do
+          if kind ≟ 0 && width > 0 then primIO (refuse_acquired_source source_id generation) else pure ()
+          reader_acquisition_failed activity ("Google results refused: " ++ reason)
+        Right (document, history, projection, bindings) ⇒ do
+          plan ← stage_document document history projection 0 source_id bindings
+          reader_present_layout activity plan source_id generation
+
+-- Independent ART observers execute this same source/admission/fragment owner
+-- with a declared unit-advance provider. It grants no navigation capability.
+%export "dex:reader_fragment_offset"
+reader_fragment_offset : Text → Text → Int32 → Int32
+reader_fragment_offset observations html width =
+  if width <= 0 then -1 else case (do
+    evidence ← read_committed_evidence observations
+    document ← prepare_committed_document_advances evidence html
+      (Requirements (cast width) promptly) "unit-codepoint-advances-v1" (\_ ⇒ 1)
+    fragment ← requested_html_fragment evidence.requested_url
+    case fragment of
+      Nothing ⇒ Right 0
+      Just "" ⇒ Right 0
+      Just label ⇒ html_fragment_display_offset document label) of
+        Left _ ⇒ -1
+        Right point ⇒ point
+
+
+navigate_to : ActivityReference → Text → IO ()
+navigate_to activity text = do
+  intent ← primIO (incoming_intent activity)
+  consume_initial_request activity intent
+  case navigation_request text of
+    Left reason ⇒ reader_acquisition_failed activity reason
+    Right request ⇒ do
+      accepted ← primIO (acquire_navigation (navigation_address request))
+      if accepted ≟ 0
+        then do
+          primIO (hide_protected_page activity)
+          write_view_text activity reader_status "Loading through Shizuku and ICU…"
+          panel ← primIO (find_reader_view activity sources_panel)
+          primIO (set_reader_view_visibility panel 8)
+        else reader_acquisition_failed activity "A read is pending or its checkpoint is unavailable. Cancel the pending read before starting another."
+
+%export "dex:reader_follow_link"
+reader_follow_link : ActivityReference → Text → IO ()
+reader_follow_link = navigate_to
+
+-- Neither a stale association nor a failed readback authorizes a new GET.
+%export "dex:reader_follow_projected_link"
+reader_follow_projected_link : ActivityReference → Text → Text → IO ()
+reader_follow_projected_link activity address "" = reader_follow_link activity address
+reader_follow_projected_link activity address bindings = do
+  wire ← primIO retained_history_text
+  case read_history wire of
+    Left reason ⇒ reader_acquisition_failed activity reason
+    Right history ⇒ case verified_link_target history bindings address of
+      Left reason ⇒ reader_acquisition_failed activity reason
+      Right (target, digest) ⇒ do
+        let selected = history_arrive target history
+        accepted ← primIO (open_verified_source (retained_identity target)
+          (cast (retained_generation target)) (history_text selected) digest address)
+        if accepted ≟ 0 then write_view_text activity reader_status "Opening the verified result…"
+          else reader_acquisition_failed activity "The verified result is busy or unavailable."
+
+search_from_sources : ActivityReference → Text → IO ()
+search_from_sources activity address = do
+  capability ← primIO current_acquisition_capability
+  if capability ≟ 3 then navigate_to activity address
+    else do
+      intent ← primIO (incoming_intent activity)
+      consume_initial_request activity intent
+      panel ← primIO (find_reader_view activity sources_panel)
+      primIO (set_reader_view_visibility panel 0)
+      write_view_text activity reader_status (search_retry_message capability)
+
+move_history : ActivityReference → Bool → IO ()
+move_history activity backward = do
+  intent ← primIO (incoming_intent activity)
+  consume_initial_request activity intent
+  text ← primIO retained_history_text
+  case existing_history text of
+    Left reason ⇒ reader_acquisition_failed activity ("History refused: " ++ reason)
+    Right history ⇒
+      case (if backward then history_back history else history_forward history) of
+        Nothing ⇒ reader_acquisition_failed activity "No retained document in that direction."
+        Just selected ⇒
+          case history_current selected of
+            Nothing ⇒ reader_acquisition_failed activity "History has no selected source."
+            Just source ⇒ do
+              accepted ← primIO (open_history_source (retained_identity source)
+                (cast (retained_generation source)) (history_text selected))
+              if accepted ≟ 0
+                then write_view_text activity reader_status "Reopening a verified retained source…"
+                else reader_acquisition_failed activity "Retained navigation is busy or unavailable."
+
+process_fresh_reader_request : ActivityReference → IntentReference → IO ()
+process_fresh_reader_request activity intent = do
+  search ← is_search_request intent
+  if search
+    then do
+      requested ← search_address_from_intent activity intent
+      case requested of
+        Left reason ⇒ reader_acquisition_failed activity reason
+        Right address ⇒ do
+          write_view_text activity reader_input address
+          search_from_sources activity address
+    else do
+      raw_text ← primIO (incoming_text intent "android.intent.extra.TEXT")
+      empty ← primIO (raw_text_is_empty raw_text)
+      if empty ≟ 0 then navigate_to activity raw_text
+        else present_source_text activity "Open Sources, enter an HTTP(S) URL, and select Read. Retained documents reopen after layout."
+
+%export "dex:create_reader"
+create_reader : ActivityReference → SavedStateReference → IO ()
+create_reader activity saved_state = do
+  primIO (apply_reader_layout activity reader_layout)
+  primIO (apply_native_theme activity)
+  attached ← primIO (attach_reader_host activity)
+  if attached ≟ 0 then refresh_acquisition_capability activity
+    else reader_acquisition_failed activity "Private source storage or the native reader adapter is unavailable."
+  intent ← primIO (incoming_intent activity)
+  state_object ← primIO (saved_state_object saved_state)
+  fresh ← primIO (saved_state_is_absent state_object)
+  if fresh ≟ 0
+    then do
+      consume_initial_request activity intent
+      present_source_text activity "Reopening the last committed readable document…"
+    else process_fresh_reader_request activity intent
+
+%export "dex:resume_reader"
+resume_reader : ActivityReference → IO ()
+resume_reader activity = do
+  primIO (apply_native_theme activity)
+  capability ← primIO current_acquisition_capability
+  reader_permission_changed activity capability
+  resumed ← primIO (resume_reader_host activity)
+  if resumed ≟ 0 then pure ()
+    else if resumed >= 3 then reader_investigation_status activity resumed
+    else if resumed ≟ 1
+      then write_view_text activity reader_status "Reopening the last committed readable document…"
+      else if resumed ≟ 2
+        then write_view_text activity reader_status "Reader ready. Enter an HTTP(S) URL."
+        else reader_acquisition_failed activity "The native reader could not reclaim this Activity; committed documents are retained."
+  _ ← primIO (resume_protected_page activity)
+  pure ()
+
+%export "dex:destroy_reader"
+destroy_reader : ActivityReference → IO ()
+destroy_reader activity = do
+  primIO (detach_protected_page activity)
+  primIO (detach_reader_host activity)
+
+%export "dex:receive_reader_new_intent"
+receive_reader_new_intent : ActivityReference → IntentReference → IO ()
+receive_reader_new_intent activity delivered = do
+  current ← primIO (incoming_intent activity)
+  consume_initial_request activity current
+  -- API 29/34 does not authenticate a new warm sender through the original
+  -- Activity.getCallingPackage. Require the maintained fresh caller route.
+  write_view_text activity reader_status "Search refused: start a fresh ChordReader handoff or enter a URL in Sources."
+
+present_workbench_sources : ActivityReference → Int32 → List RetainedSource → IO ()
+present_workbench_sources _ _ [] = pure ()
+present_workbench_sources activity position (source :: rest) = do
+  primIO (present_workbench_source activity position (projected_source_label source) "")
+  present_workbench_sources activity (position + 1) rest
+
+open_workbench : ActivityReference → IO ()
+open_workbench activity = do
+  wire ← primIO retained_history_text
+  case existing_history wire of
+    Left reason ⇒ reader_acquisition_failed activity ("History refused: " ++ reason)
+    Right history ⇒ do
+      primIO (hide_protected_page activity)
+      primIO (begin_workbench_projection activity wire)
+      write_view_text activity 2130903068 "Current path. Leave the search empty to browse all visits."
+      present_workbench_sources activity 0 (history_sources history)
+      primIO (show_workbench_projection activity 1)
+
+present_archived_visits : ActivityReference → Int32 → List Text → IO ()
+present_archived_visits _ _ [] = pure ()
+present_archived_visits _ _ [""] = pure ()
+present_archived_visits activity position (wire :: rest) = case archived_label wire of
+  Left reason ⇒ write_view_text activity 2130903068 reason
+  Right label ⇒ do
+    primIO (present_workbench_source activity position label wire)
+    present_archived_visits activity (position + 1) rest
+
+%export "dex:reader_visit_results"
+reader_visit_results : ActivityReference → Text → Text → IO ()
+reader_visit_results activity expected rows = do
+  current ← primIO retained_history_text
+  if expected /= current then write_view_text activity 2130903068 "History changed. Search again."
+    else do
+      primIO (begin_workbench_projection activity current)
+      write_view_text activity 2130903068 (if rows ≟ "" then "No matching visits."
+        else if rows ≟ "!" then "The visit archive is unavailable."
+        else "Matching visits, newest first")
+      if rows ≟ "!" then pure ()
+        else present_archived_visits activity 0 (forget (split (≟ '\n') rows))
+
+search_visits : ActivityReference → Int32 → IO ()
+search_visits activity older = do
+  current ← primIO retained_history_text
+  query ← read_view_text activity 2130903065
+  started ← primIO (find_visits activity (trim query) current older)
+  write_view_text activity 2130903068 (if started ≟ 0 then "Searching saved visits…"
+    else "Could not start the search. Try Find in all visits again.")
+
+open_workbench_source : ActivityReference → ViewReference → Int32 → IO ()
+open_workbench_source activity clicked position = do
+  expected ← primIO (workbench_projection_revision activity clicked)
+  -- A detached button has no authority to present even a failure message.
+  if expected ≟ "" then pure () else do
+    current ← primIO retained_history_text
+    binding ← primIO (workbench_binding clicked)
+    case (if binding ≟ "" then select_projected_source expected current position
+          else select_archived_source expected current binding) of
+      Left reason ⇒ reader_acquisition_failed activity reason
+      Right selected ⇒ case history_current selected of
+        Nothing ⇒ reader_acquisition_failed activity "That retained occurrence has no source."
+        Just source ⇒ do
+          accepted ← primIO (open_history_source (retained_identity source)
+            (cast (retained_generation source)) (history_text selected))
+          if accepted ≟ 0 then primIO (show_workbench_projection activity 0)
+            else reader_acquisition_failed activity "Retained source is busy or unavailable."
+
+%export "dex:receive_reader_action"
+receive_reader_action : ActivityReference → ViewReference → IO ()
+receive_reader_action activity clicked = do
+  identity ← primIO (clicked_view_identity clicked)
+  if identity >= 15794176 && identity < 15794304
+    then open_workbench_source activity clicked (identity - 15794176)
+    else if identity ≟ 2130903066 then search_visits activity 0
+    else if identity ≟ 2130903067 then search_visits activity 1
+    else if identity ≟ 2130903055
+      then do
+        label ← read_view_text activity 2130903055
+        if label ≟ "Reader" then primIO (show_workbench_projection activity 0)
+          else open_workbench activity
+    else if identity ≟ sources_button
+    then do
+      refresh_acquisition_capability activity
+      panel ← primIO (find_reader_view activity sources_panel)
+      visibility ← primIO (reader_view_visibility panel)
+      primIO (set_reader_view_visibility panel (if visibility ≟ 0 then 8 else 0))
+    else if identity ≟ read_button
+      then do
+        text ← read_view_text activity reader_input
+        navigate_to activity text
+      else if identity ≟ search_button
+        then do
+          text ← read_view_text activity reader_input
+          requested ← checked_query_address (search_form_terms text)
+          case requested of
+            Left reason ⇒ reader_acquisition_failed activity reason
+            Right address ⇒ search_from_sources activity address
+        else if identity ≟ protected_open_button
+          then do
+            text ← read_view_text activity reader_input
+            opened ← primIO (open_protected_page activity text)
+            if opened ≟ 0 then write_view_text activity reader_input "" else pure ()
+        else if identity ≟ protected_resume_button
+          then do
+            _ ← primIO (reopen_protected_page activity)
+            pure ()
+        else if identity ≟ permission_button
+          then do
+            queued ← primIO request_acquisition_permission
+            if queued ≟ 0 then pure () else refresh_acquisition_capability activity
+          else if identity ≟ reflow_button
+            then do
+              intent ← primIO (incoming_intent activity)
+              consume_initial_request activity intent
+              selected ← read_view_text activity reflow_button
+              write_view_text activity reflow_button
+                (if selected ≟ "Reflow: Greedy" then "Reflow: Squared" else "Reflow: Greedy")
+              restored ← primIO restore_committed_source
+              if restored ≟ 0 then write_view_text activity reader_status "Reflowing the retained document…"
+                else reader_acquisition_failed activity "No retained readable document is ready for reflow."
+            else if identity ≟ back_button || identity ≟ origin_button then move_history activity True
+              else if identity ≟ forward_button then move_history activity False
+                else if identity ≟ cancel_button then do
+                  cancelled ← primIO (cancel_acquisition activity)
+                  if cancelled ≟ 1 then reader_investigation_status activity 0 else pure ()
+                  write_view_text activity reader_status
+                    (if cancelled ≟ 1 then "Search cancelled; the previous document is retained."
+                     else if cancelled < 0 then "Could not save cancellation. Check the pending read before continuing."
+                     else "No acquisition is running.")
+                  else pure ()
+
+%export "dex:receive_reader_view_action"
+receive_reader_view_action : ViewReference → IO ()
+receive_reader_view_action clicked = do
+  context ← primIO (action_view_context clicked)
+  activity ← primIO (context_as_reader_activity context)
+  receive_reader_action activity clicked
+
+%cg dex extends Landroid/app/Activity;
+%cg dex override onCreate (Landroid/os/Bundle;)V create_reader
+%cg dex override onResume ()V resume_reader
+%cg dex override onDestroy ()V destroy_reader
+%cg dex override onNewIntent (Landroid/content/Intent;)V receive_reader_new_intent
+%cg dex callback Landroid/view/View$OnClickListener; onClick (Landroid/view/View;)V receive_reader_view_action
+
+main : IO ()
+main = pure ()
