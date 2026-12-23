@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "ib_reader_lookup.h"
+#include "ib_reader_activity.h"
 
 static unsigned references;
 static jobject collected;
@@ -13,6 +14,16 @@ static jboolean same(JNIEnv *e, jobject a, jobject b) { (void)e; return a == b; 
 static jobject local(JNIEnv *e, jobject value) { (void)e; return value == collected ? NULL : value; }
 
 int main(void) {
+    /* An open panel may cover the target until the next real layout.
+     * No panel means an undersized viewport is a genuine refusal. */
+    assert(ib_reader_anchor_room(0, 30, 30, 54, 1) == IB_ANCHOR_DEFER);
+    assert(ib_reader_anchor_room(113, 30, 30, 54, 1) == IB_ANCHOR_DEFER);
+    assert(ib_reader_anchor_room(113, 30, 30, 54, 0) == IB_ANCHOR_REFUSE);
+    assert(ib_reader_anchor_room(114, 30, 30, 54, 0) == IB_ANCHOR_FITS);
+    assert(ib_reader_anchor_room(114, 30, 30, 54, 1) == IB_ANCHOR_FITS);
+    assert(ib_reader_anchor_room(114, -1, 30, 54, 1) == IB_ANCHOR_REFUSE);
+    assert(ib_reader_anchor_room(INT32_MAX, INT32_MAX, 1, 54, 0) == IB_ANCHOR_REFUSE);
+    puts("PASS covered fragment waits for space, visible viewport still requires the whole line");
     static const struct JNINativeInterface mock = {
         .ExceptionCheck = healthy, .ExceptionClear = clear_exception,
         .NewWeakGlobalRef = remember, .DeleteWeakGlobalRef = release,

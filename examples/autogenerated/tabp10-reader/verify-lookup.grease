@@ -13,5 +13,6 @@ cp "$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/jni.h" "$evid
   -I "$evidence" -I "$repository/native/android" "$repository/tests/test_reader_lookup.c" -o "$evidence/lookup-test"
 "$evidence/lookup-test" > "$evidence/lookup.txt"
 rg -Fx 'PASS exact projection, source, display, coordinate and range identity, weak answer eviction' "$evidence/lookup.txt"
-sha256sum "$compiler" "$repository/native/android/ib_reader_lookup.h" "$repository/tests/test_reader_lookup.c" \
+rg -Fx 'PASS covered fragment waits for space, visible viewport still requires the whole line' "$evidence/lookup.txt"
+sha256sum "$compiler" "$repository/native/android/ib_reader_lookup.h" "$repository/native/android/ib_reader_activity.h" "$repository/tests/test_reader_lookup.c" \
   "$evidence/jni.h" "$evidence/lookup-test" > "$evidence/lookup.sha256"

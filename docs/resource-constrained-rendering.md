@@ -43,7 +43,7 @@ The first view may be incomplete. Better information may replace or augment it w
 
 `bin/prepaint_arxiv_progressively.grease` joins the scientific-media fetch boundary to the Idriç information projection without starting a heavyweight renderer. It selects arXiv HTML first and gives the information core progressive 4, 16, and 32 KiB prefixes.
 
-For arXiv paper `2203.11355`, the live regression requires the title at 4 KiB, the paper heading at 16 KiB, and the abstract heading and opening text at 32 KiB while script text remains absent. It reports complete-document size, bytes admitted at each stage, and zero heavyweight-renderer invocations. A deterministic arXiv-shaped fixture exercises the same boundary without the live network.
+For arXiv paper `2203.11355`, the live regression requires the title at 4 KiB, the paper heading as soon as the first H1 closes, and the heading and opening text of the abstract at 32 KiB. It checks the 16 KiB prefix separately. If the H1 fits it must appear. If the site's navigation pushes the entire H1 past that point, IB must show the abstract link and must not present the title as a source heading. A deterministic regression ends the H1 exactly at byte 16,384. Script text must remain absent and no heavyweight renderer may run.
 
 ## Renderer-neutral extracted representation
 

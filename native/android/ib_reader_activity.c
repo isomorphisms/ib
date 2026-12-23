@@ -686,8 +686,11 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
     pthread_mutex_lock(&application.mutex);
     reader_job *previous = application.active;
     int fresh_read = !retained && !saved;
+    /* The saved task has no new user selection. It cannot displace an
+     * automatic open or a selected destination. Offline history moves do
+     * have an explicit selection and leave a waiting checkpoint untouched. */
     job->navigation = ib_reader_next_navigation(application.navigation,
-        previous ? previous->retained : IB_READER_IDLE, fresh_read);
+        previous ? previous->retained : IB_READER_IDLE, saved ? IB_READER_RECOVER : retained);
     ok = ok && application.ready && application.activity && job->navigation &&
         application.activity_epoch < UINT64_MAX;
     if (ok) {

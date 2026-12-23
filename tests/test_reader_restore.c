@@ -15,13 +15,17 @@ int main(int argc, char **argv) {
     assert(argc == 2 && mkdir(argv[1], 0700) == 0);
     int root ← open(argv[1], O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(root >= 0);
-    uint32_t restoring ← ib_reader_next_navigation(0, IB_READER_IDLE, 0);
-    uint32_t requested ← ib_reader_next_navigation(restoring, IB_READER_RESTORE, 1);
+    uint32_t restoring ← ib_reader_next_navigation(0, IB_READER_IDLE, IB_READER_RESTORE);
+    uint32_t requested ← ib_reader_next_navigation(restoring, IB_READER_RESTORE, IB_READER_ACQUIRE);
     assert(restoring == 1 && requested == 2);
-    assert(!ib_reader_next_navigation(restoring, IB_READER_RESTORE, 0));
-    assert(!ib_reader_next_navigation(restoring, IB_READER_ACQUIRE, 1));
-    assert(!ib_reader_next_navigation(restoring, IB_READER_DESTINATION, 1));
-    assert(!ib_reader_next_navigation(INT32_MAX, IB_READER_IDLE, 1));
+    assert(!ib_reader_next_navigation(restoring, IB_READER_RESTORE, IB_READER_RESTORE));
+    assert(!ib_reader_next_navigation(restoring, IB_READER_RESTORE, IB_READER_RECOVER));
+    assert(ib_reader_next_navigation(restoring, IB_READER_IDLE, IB_READER_RECOVER) == 2);
+    for (int kind ← IB_READER_ACQUIRE; kind <= IB_READER_RECOVER; ++kind) {
+        assert(!ib_reader_next_navigation(restoring, IB_READER_ACQUIRE, kind));
+        assert(!ib_reader_next_navigation(restoring, IB_READER_DESTINATION, kind));
+        assert(!ib_reader_next_navigation(INT32_MAX, IB_READER_IDLE, kind));
+    }
     /* The same HTTP worker handles newly committed and retained documents.
      * Browser and failure cases may never be handed to that layout path. */
     assert(ib_reader_worker_layout(0, 0, 0, 0));
@@ -57,6 +61,14 @@ int main(int argc, char **argv) {
 
     /* A real waiting read still owns the checkpoint during offline restore. */
     assert(!ib_reader_set_phase(root, &prior, "waiting"));
+    uint32_t resuming ← ib_reader_next_navigation(requested, IB_READER_IDLE, IB_READER_RESTORE);
+    uint32_t back ← ib_reader_next_navigation(resuming, IB_READER_RESTORE, IB_READER_DESTINATION);
+    assert(resuming == 3 && back == 4);
+    assert(!ib_reader_may_present(6, 6, resuming, back));
+    assert(ib_reader_may_present(6, 6, back, back));
+    ib_reader_checkpoint waiting;
+    assert(!ib_reader_checkpoint_read(root, &waiting) && ib_reader_matches(&prior, &waiting));
+    puts("PASS offline history supersedes resume without losing the waiting read");
     memset(work.task, 'c', 48);
     work.generation ← requested + 1;
     assert(ib_reader_plan(root, &work) != 0);

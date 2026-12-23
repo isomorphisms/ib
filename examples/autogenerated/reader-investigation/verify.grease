@@ -56,6 +56,13 @@ proc build_restore(name, investigation) {
 build_restore restore "$driver"
 "$evidence/restore" "$evidence/restore-arena" > "$evidence/restore.txt"
 rg -xF 'PASS explicit Read during restore, late PFD and presentation refused, waiting read protected' "$evidence/restore.txt"
+rg -xF 'PASS offline history supersedes resume without losing the waiting read' "$evidence/restore.txt"
+sed 's/ || requested == IB_READER_DESTINATION//' "$driver" > "$evidence/busy-history.c"
+build_restore busy-history "$evidence/busy-history.c"
+try { "$evidence/busy-history" "$evidence/busy-history-arena" > "$evidence/busy-history.log" 2>&1 }
+if (_error.code !== 134) { echo 'FAIL busy history missed expected abort' >&2; exit 1 }
+rg -F 'Assertion' "$evidence/busy-history.log" | rg -F 'resuming == 3 && back == 4'
+printf 'busy-history\tREJECTED\n' >> "$evidence/controls.tsv"
 # Restore the old busy check. It must reject the explicit request, not fail
 # later on an unrelated checkpoint, descriptor or permission assertion.
 sed 's/active == IB_READER_RESTORE/active == IB_READER_IDLE/' "$driver" > "$evidence/busy-restore.c"

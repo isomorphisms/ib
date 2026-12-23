@@ -12,6 +12,7 @@
 static ib_reader_lookup last_copy, last_tap;
 
 #define BODY_VIEW 2130903040
+#define SOURCES_PANEL 2130903042
 #define ANDROID_COPY 16908321
 
 static jmethodID sdk_method(JNIEnv *e, const char *owner, const char *name, const char *signature) {
@@ -228,11 +229,17 @@ static int position_fragment(JNIEnv *e, jobject view, jint point) {
     jint viewport = (*e)->CallIntMethod(e, parent, get_height);
     jint before = (*e)->CallIntMethod(e, parent, parent_top);
     jint after_padding = (*e)->CallIntMethod(e, parent, parent_bottom);
-    if ((*e)->ExceptionCheck(e) || top < 0 || bottom <= top || above < 0 ||
-        height < 1 || child_top < 0 || before < 0 || after_padding < 0 ||
-        (int64_t)before + after_padding >= viewport) return 0;
+    if ((*e)->ExceptionCheck(e) || top < 0 || bottom <= top || above < 0 || child_top < 0) return 0;
+    if (ib_reader_anchor_room(viewport, before, after_padding, bottom - top, 0) != IB_ANCHOR_FITS) {
+        jobject activity ← activity_context(e, view);
+        jmethodID find ← activity ? sdk_method(e, "android/app/Activity", "findViewById", "(I)Landroid/view/View;") : NULL;
+        jobject panel ← find ? (*e)->CallObjectMethod(e, activity, find, SOURCES_PANEL) : NULL;
+        jmethodID visibility ← panel ? sdk_method(e, "android/view/View", "getVisibility", "()I") : NULL;
+        int open ← visibility && (*e)->CallIntMethod(e, panel, visibility) == 0 && !(*e)->ExceptionCheck(e);
+        return ib_reader_anchor_room(viewport, before, after_padding, bottom - top, open);
+    }
     int64_t first = (int64_t)top + above, after = (int64_t)bottom + above;
-    if (after <= first || after > height || after - first > (int64_t)viewport - before - after_padding) return 0;
+    if (after <= first || after > height) return 0;
     int64_t wanted = (int64_t)child_top + first - before;
     if (wanted < 0) wanted = 0;
     if (wanted > INT32_MAX) return 0;
@@ -268,26 +275,36 @@ Java_org_isomorphisms_ib_ReaderAnchorListener_onPreDraw(JNIEnv *e, jobject self)
         jobject observer = tree ? (*e)->CallObjectMethod(e, view, tree) : NULL;
         jmethodID remove = observer ? sdk_method(e, "android/view/ViewTreeObserver", "removeOnPreDrawListener",
             "(Landroid/view/ViewTreeObserver$OnPreDrawListener;)V") : NULL;
-        if (remove) (*e)->CallVoidMethod(e, observer, remove, self);
-        int failed = (*e)->ExceptionCheck(e);
-        if (failed) (*e)->ExceptionClear(e);
-        /* Break the listener/view cycle even when a newer projection won. */
-        (*e)->SetObjectField(e, self, target, NULL);
-        (*e)->SetObjectField(e, self, owner, NULL);
-        (*e)->SetObjectField(e, self, offset, NULL);
         jfieldID current_field = view_field(e, view, "projection", "Lorg/isomorphisms/ib/NativeTextProjection;");
         jobject current = current_field ? (*e)->GetObjectField(e, view, current_field) : NULL;
         int attached = !(*e)->ExceptionCheck(e) && ib_reader_activity_current(e, activity_context(e, view));
-        int same = attached && !failed && current && projection && (*e)->IsSameObject(e, current, projection);
-        if (attached && failed) report_refusal(e, view, "The native fragment observer failed; the document is retained.");
+        int same ← attached && current && projection && (*e)->IsSameObject(e, current, projection);
+        int positioned ← IB_ANCHOR_REFUSE;
         if (same && number && !(*e)->ExceptionCheck(e)) {
             jmethodID integer = sdk_method(e, "java/lang/Integer", "intValue", "()I");
             jint point = integer ? (*e)->CallIntMethod(e, number, integer) : -1;
             jstring source = NULL, display = NULL, coordinates = NULL;
             int bounded = point >= 0 && projection_texts(e, view, &source, &display, &coordinates) &&
                 point <= (*e)->GetStringLength(e, display);
-            int positioned = bounded && !(*e)->ExceptionCheck(e) && position_fragment(e, view, point);
-            if (!positioned || (*e)->ExceptionCheck(e))
+            if (bounded && !(*e)->ExceptionCheck(e)) positioned ← position_fragment(e, view, point);
+            /* Do not force another draw. Closing Sources requests layout.
+             * On that draw recheck both the Activity and the projection. */
+            if (positioned == IB_ANCHOR_DEFER && !(*e)->ExceptionCheck(e)) {
+                (*e)->PopLocalFrame(e, NULL);
+                return JNI_TRUE;
+            }
+        }
+        int failed ← (*e)->ExceptionCheck(e);
+        if (failed) (*e)->ExceptionClear(e);
+        if (remove) (*e)->CallVoidMethod(e, observer, remove, self);
+        if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); failed ← 1; }
+        /* A newer projection or Activity always retires this listener. */
+        (*e)->SetObjectField(e, self, target, NULL);
+        (*e)->SetObjectField(e, self, owner, NULL);
+        (*e)->SetObjectField(e, self, offset, NULL);
+        if (attached && failed) report_refusal(e, view, "The native fragment observer failed; the document is retained.");
+        else if (same && number) {
+            if (positioned != IB_ANCHOR_FITS || (*e)->ExceptionCheck(e))
                 report_refusal(e, view, "The source-linked fragment could not be positioned; its document is retained.");
             else ib_reader_watch_commit(e, observer);
         }

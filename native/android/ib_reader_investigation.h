@@ -21,10 +21,11 @@ enum { IB_WORK_ERROR = -1, IB_WORK_READY = 0, IB_WORK_WAIT = 1,
        IB_WORK_MANUAL = 2, IB_WORK_STALE = 3 };
 
 /* ReaderBridge uses 0 for an acquisition, 1 for the selected source and
- * 2 for an explicit history destination. Only 1 is a disposable restore. */
+ * 2 for an explicit history destination. RECOVER marks a saved acquisition
+ * only at admission. Once running, it owns the same slot as ACQUIRE. */
 enum { IB_READER_IDLE = -1, IB_READER_ACQUIRE = 0, IB_READER_RESTORE = 1,
-       IB_READER_DESTINATION = 2 };
-uint32_t ib_reader_next_navigation(uint32_t selected, int active, int fresh_read);
+       IB_READER_DESTINATION = 2, IB_READER_RECOVER = 3 };
+uint32_t ib_reader_next_navigation(uint32_t selected, int active, int requested);
 /* A verified ordinary HTTP source can use the copied Paint on the worker.
  * Browser acquisition and DOM projections keep their own callbacks. */
 int ib_reader_worker_layout(int result, int is_dom, int needs_browser, int browser_started);

@@ -9,12 +9,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* A launch or resize may already be preparing the old page when the user
- * presses Read. Never preempt a pending acquisition or history selection.
- * The caller publishes this generation only after its checkpoint succeeds. */
-uint32_t ib_reader_next_navigation(uint32_t selected, int active, int fresh_read) {
-    if (selected >= INT32_MAX) return 0;
-    if (active != IB_READER_IDLE && !(fresh_read && active == IB_READER_RESTORE)) return 0;
+/* A launch or resume can still be preparing the old page when the user
+ * presses Read, Back or Forward. A saved attempt may run when idle but
+ * must never preempt a selection. No choice replaces a live acquisition. */
+uint32_t ib_reader_next_navigation(uint32_t selected, int active, int requested) {
+    if (selected >= INT32_MAX || requested < IB_READER_ACQUIRE || requested > IB_READER_RECOVER) return 0;
+    int explicit_selection ← requested == IB_READER_ACQUIRE || requested == IB_READER_DESTINATION;
+    if (active != IB_READER_IDLE && !(explicit_selection && active == IB_READER_RESTORE)) return 0;
     return selected + 1U;
 }
 
