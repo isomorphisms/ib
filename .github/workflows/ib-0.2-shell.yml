@@ -2,10 +2,13 @@ name: ib 0.2 shell smoke
 
 on:
   pull_request:
-    branches: [main]
+    branches: [ib, main]
   push:
     branches:
       - '0.2/**'
+
+permissions:
+  contents: read
 
 jobs:
   shell-smoke:

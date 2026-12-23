@@ -8,9 +8,12 @@ on:
       - '0.2/takeout-*'
   pull_request:
     branches:
+      - 'ib'
       - 'main'
       - '0.2/pensieve-arxiv'
     paths:
+      - 'bin/ib'
+      - 'lib/ib/**'
       - 'bin/pensieve_hyperplane_inputs.grease'
       - 'experiments/pensieve-hyperplanes/**'
       - 'tests/test_pensieve_hyperplane_hook.grease'
@@ -40,7 +43,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.11'
 
@@ -172,7 +175,7 @@ jobs:
           cat /tmp/ib-body-live/summary.txt
 
       - name: Preserve reproducible derived evidence without paper bodies
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ib-pensieve-real-body-hyperplane
           path: |
