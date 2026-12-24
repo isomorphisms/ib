@@ -135,6 +135,10 @@ exercise_core() {
 
 exercise_workbench() {
   cd "$repository_root"
+  sh -n lib/durable_object_store.grease
+  sh -n tests/test_durable_object_store.grease
+  # Inherited POSIX compatibility execution; this is not a Grease runtime receipt.
+  IB_STORE_TEST_SHELL=sh sh tests/test_durable_object_store.grease
   sh -n tests/test_real_world_url_fixture.grease
   sh tests/test_real_world_url_fixture.grease
 
