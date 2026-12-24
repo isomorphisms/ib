@@ -3,13 +3,36 @@ module Main
 import System
 import Data.Text
 import IB.Reader.Investigation
+import IB.Reader.Navigation
+import IB.Reader.Document
+import IB.Reader.Selection
+import IB.Prepaint
+import IB.Prepaint.Reflow
+import IB.HtmlPrepaint
+import IB.Reflow
+import IB.Reflow.SourceBreaks
+import NativeReader
 
--- The host drives the same two decisions as the Android managed exports.
+-- The host exercises the reader decisions and source projection without Android.
 -- Only public fixture addresses and synthetic identities belong here.
 main : IO ()
 main = do
   args ← getArgs
   case args of
+    [_, "tap", state, address] ⇒
+      case source_read_request (cast state) address of
+        Left message ⇒ putStrLn ("hold " ++ message)
+        Right request ⇒ putStrLn ("submit " ++ navigation_address request)
+    [_, "project", fields, html] ⇒ do
+      let display = do
+            evidence ← read_committed_evidence fields
+            document ← prepare_committed_document_advances evidence html
+              (Requirements 20 promptly) "fixture-codepoints" (\_ ⇒ 1)
+            projection ← selection_projection document.revision_layout
+            Right (document.source_result.revision.title, trim (projected_display projection))
+      case display of
+        Right (Just title, body) ⇒ putStrLn (title ++ "\t" ++ body)
+        _ ⇒ exitFailure
     [_, "next", work, result, address, started, authority] ⇒
       printLn (reader_attempt work result address (cast started) (cast authority))
     [_, "accept", expected_work, expected_result, expected_attempt, work, result, attempt, started] ⇒

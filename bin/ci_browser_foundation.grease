@@ -100,6 +100,13 @@ exercise_core() {
   grep -Fx 'temporary-needs-language-model=True' /tmp/ib-smoke.txt
   grep -Fx 'prefetch-bounded=2' /tmp/ib-smoke.txt
   grep -Fx 'prefetch-reading=1' /tmp/ib-smoke.txt
+  grep -Fx 'google-query-spaces=True' /tmp/ib-smoke.txt
+  grep -Fx 'google-query-unicode=True' /tmp/ib-smoke.txt
+  grep -Fx 'google-query-reserved=True' /tmp/ib-smoke.txt
+  grep -Fx 'google-query-empty-refused=True' /tmp/ib-smoke.txt
+  grep -Fx 'google-query-control-refused=True' /tmp/ib-smoke.txt
+  grep -Fx 'google-query-trailing-control-refused=True' /tmp/ib-smoke.txt
+  grep -Fx 'google-query-length-refused=True' /tmp/ib-smoke.txt
 
   "$idric_prefix/bin/idris2" OccurrenceSmoke.idric -o ib-occurrence-smoke \
     2>&1 | tee /tmp/idric-occurrence-compile.txt
@@ -166,6 +173,18 @@ build_information_programs() {
     2>&1 | tee /tmp/idric-arxiv-prepaint-compile.txt
   test -x ./build/exec/ib-arxiv-prepaint
   ! grep -q '^Error:' /tmp/idric-arxiv-prepaint-compile.txt
+  "$idric_prefix/bin/idris2" LegacyArticleReflowSmoke.idric -o ib-legacy-article-reflow \
+    2>&1 | tee /tmp/idric-legacy-article-reflow-compile.txt
+  test -x ./build/exec/ib-legacy-article-reflow
+  ! grep -q '^Error:' /tmp/idric-legacy-article-reflow-compile.txt
+  "$idric_prefix/bin/idris2" ReflowSmoke.idric -o ib-reflow-smoke \
+    2>&1 | tee /tmp/idric-reflow-compile.txt
+  test -x ./build/exec/ib-reflow-smoke
+  ! grep -q '^Error:' /tmp/idric-reflow-compile.txt
+  "$idric_prefix/bin/idris2" SourceReflowSmoke.idric -o ib-source-reflow-smoke \
+    2>&1 | tee /tmp/idric-source-reflow-compile.txt
+  test -x ./build/exec/ib-source-reflow-smoke
+  ! grep -q '^Error:' /tmp/idric-source-reflow-compile.txt
 }
 
 exercise_information() {
@@ -188,6 +207,39 @@ exercise_information() {
   grep -Fx 'phone-api-row=True' /tmp/ib-information-smoke.txt
   grep -Fx 'phone-lines=8' /tmp/ib-information-smoke.txt
   grep -Fx 'phone-width-bounded=True' /tmp/ib-information-smoke.txt
+  grep -Fx 'explicit-html-breaks=True' /tmp/ib-information-smoke.txt
+  src/build/exec/ib-legacy-article-reflow | tee /tmp/ib-legacy-article-reflow.txt
+  grep -Fx 'legacy-article-narrow-wide-narrow=True' /tmp/ib-legacy-article-reflow.txt
+  grep -Fx 'legacy-article-checked-windows1252=True' /tmp/ib-legacy-article-reflow.txt
+  grep -Fx 'reflow-selected-greedy=True' /tmp/ib-information-smoke.txt
+  grep -Fx 'reflow-selected-balanced=True' /tmp/ib-information-smoke.txt
+  grep -Fx 'reflow-greedy-correct=True' /tmp/ib-information-smoke.txt
+  grep -Fx 'reflow-balanced-correct=True' /tmp/ib-information-smoke.txt
+  grep -Fx 'reflow-overwide-word-intact=True' /tmp/ib-information-smoke.txt
+  grep -Fx 'reflow-empty-intact=True' /tmp/ib-information-smoke.txt
+  grep -Fx 'reflow-zero-width-refused=True' /tmp/ib-information-smoke.txt
+  src/build/exec/ib-reflow-smoke | tee /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-greedy=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-streaming-batch=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-streaming-early=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-streaming-chunks=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-streaming-paragraphs=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-balanced=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-cubic=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-final-line-free=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-minimax=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-threshold=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-squared-discriminates=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-preserves-content=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-overwide-intact=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-empty=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-zero-refused=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-stream-zero-refused=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-knuth-spacings=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-incremental-revisions=True' /tmp/ib-reflow-smoke.txt
+  grep -Fx 'reflow-arithmetic=True' /tmp/ib-reflow-smoke.txt
+  src/build/exec/ib-source-reflow-smoke | tee /tmp/ib-source-reflow-smoke.txt
+  grep -Fx 'source-reflow-unicode-offset-cases=True' /tmp/ib-source-reflow-smoke.txt
   sh -n bin/prepaint_arxiv_progressively.grease
   sh -n tests/test_arxiv_progressive_prepaint.grease
   sh tests/test_arxiv_progressive_prepaint.grease
@@ -259,6 +311,39 @@ exercise_scientific_media() {
   timeout 30 sh tests/test_scientific_navigation_prefetch.grease
 }
 
+
+exercise_exact_math() {
+  cd "$repository_root"
+  surfer="$repository_root/.tools/surfer"
+  test -d "$surfer/.git"
+  test "$(git -C "$surfer" rev-parse HEAD)" = 9113596d732f1c44db7d6e11ad8a12df3dc8d369
+
+  test -x "$idric_prefix/bin/idris2" || build_idric
+  cd "$repository_root/src"
+  "$idric_prefix/bin/idris2" ExactSurfaceReceipt.idric -o ib-exact-surface \
+    2>&1 | tee /tmp/ib-exact-math-idric-compile.txt
+  test -x build/exec/ib-exact-surface
+  ! grep -q '^Error:' /tmp/ib-exact-math-idric-compile.txt
+  cd "$repository_root"
+  cc -std=c17 -Wall -Wextra -Werror -pedantic -O2 -fno-fast-math \
+    -ffp-contract=off -I "$surfer/native" -I "$surfer/native/android" \
+    native/surfer_equation_probe.c \
+    "$surfer/native/android/formula.c" "$surfer/native/surfer_raytracer.c" \
+    -lm -o /tmp/ib-surfer-equation-probe
+  export IB_SURFER_PROBE=/tmp/ib-surfer-equation-probe
+  export IB_EXACT_SURFACE_POLICY="$repository_root/src/build/exec/ib-exact-surface"
+  sh -n bin/accept_scientific_equations.grease
+  sh -n tests/test_exact_scientific_equation.grease
+  sh tests/test_exact_scientific_equation.grease \
+    | tee /tmp/ib-exact-math-acceptance.txt
+  grep -Fx 'IB exact MathML extraction, SURFER real parser/host probe, selection/refusal: PASS' \
+    /tmp/ib-exact-math-acceptance.txt
+  sha256sum native/surfer_equation_probe.c \
+    "$surfer/native/android/formula.c" "$surfer/native/surfer_raytracer.c" \
+    "$IB_SURFER_PROBE" "$IB_EXACT_SURFACE_POLICY" \
+    > /tmp/ib-exact-math-input-hashes.txt
+}
+
 exercise_live_arxiv() {
   cd "$repository_root"
   sh -n tests/live_arxiv_image_harvest.grease
@@ -281,10 +366,11 @@ case "${1:-}" in
   exercise-core) exercise_core ;;
   exercise-workbench) exercise_workbench ;;
   exercise-scientific-media) exercise_scientific_media ;;
+  exercise-exact-math) exercise_exact_math ;;
   exercise-live-arxiv) exercise_live_arxiv ;;
   exercise-live-arxiv-prepaint) exercise_live_arxiv_prepaint ;;
   *)
-    printf 'usage: %s {install-dependencies|build-idric|verify-pdf-harvester|exercise-information|exercise-hostile-ingestion|exercise-core|exercise-workbench|exercise-scientific-media|exercise-live-arxiv|exercise-live-arxiv-prepaint}\n' "$0" >&2
+    printf 'usage: %s {install-dependencies|build-idric|verify-pdf-harvester|exercise-information|exercise-hostile-ingestion|exercise-core|exercise-workbench|exercise-scientific-media|exercise-exact-math|exercise-live-arxiv|exercise-live-arxiv-prepaint}\n' "$0" >&2
     exit 2
     ;;
 esac

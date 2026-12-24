@@ -18,6 +18,7 @@ for fixture in valid malformed link-query {
   cp "$aici/ib-source/reader/network-fixtures/bodies/$fixture.html" "$bodies/$fixture.html"
 }
 printf '%s\n' '<html><title>River song</title><body><pre>  C     G7<br>one     two</pre></body></html>' > "$bodies/chart.html"
+cp "$(dirname "$0")/ordinary.html" "$bodies/ordinary.html"
 sed 's/G7/D7/' "$bodies/chart.html" > "$bodies/changed.html"
 if cmp -s "$bodies/chart.html" "$bodies/changed.html" { exit 1 }
 var server = "$evidence/fixture-server"
@@ -125,7 +126,69 @@ proc checked_reflow(before, after) {
 }
 var held = 'http://10.0.2.2:18491/held-uncommitted'
 var stale = 'http://10.0.2.2:18492/held-uncommitted'
+# A short first paragraph fits on one line even in the 320 dp emulator.
+# Match actual visible nodes, not the URL, History, a title or a log entry.
+proc readable_body(ui) {
+  awk '
+    function shown(id,    box,xy) {
+      if (/visible-to-user="false"/ || !index($0,"resource-id=\"org.isomorphisms.ib.prepaint:id/" id "\"") ||
+          !match($0,/bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"/)) return 0
+      box=substr($0,RSTART+9,RLENGTH-11)
+      gsub(/\]\[/,",",box)
+      return split(box,xy,",")==4 && xy[3]+0>xy[1]+0 && xy[4]+0>xy[2]+0
+    }
+    shown("reader_title") && / text="Depot"/ {title++}
+    shown("reader_scroll") {scroll++}
+    shown("reader_body") && / text=" *Tram 47 is here\. *"/ {body++}
+    shown("workbench_scroll") || shown("visits_panel") || shown("sources_panel") || shown("protected_panel") {covered++}
+    END {exit !(title==1 && scroll==1 && body==1 && !covered)}
+  ' "$ui"
+}
+# Only the current process and the fresh navigation whose generation is
+# in the verified task may contribute. Callback return is too early.
+proc first_frame(log, generation, size) {
+  awk -v n="$generation" -v size="$size" '
+    $0=="committed source acquired=1 result=0 bytes=" size " navigation=" n " source_generation=" n " rendered_dom=0" {acquired++}
+    $1=="fresh" && $2=="layout" && $3=="navigation=" n && acquired {prepared=1}
+    $1=="reader" && $2=="timing" && $3=="navigation=" n && $4=="retained=0" && prepared {returned++}
+    $1=="frame" && $2=="committed" && $3=="navigation=" n && returned &&
+       $4~/^request_to_commit_us=[1-9][0-9]*$/ {split($4,a,"="); us=a[2]; frames++}
+    END {
+      if (acquired!=1) {print "FAIL acquisition or verified readback"; exit 1}
+      if (!prepared || returned!=1) {print "FAIL layout or presentation"; exit 1}
+      if (frames!=1) {print "FAIL missing or ambiguous committed frame"; exit 1}
+      print "request_to_readable_frame_us\t" us
+      if (us+0>=2000000) {print "FAIL two-second local page budget"; exit 1}
+    }
+  ' "$log"
+}
 if (host) {
+  var nodes = "$evidence/visible.ui"
+  for id, text in ({reader_title: 'Depot', reader_scroll: '', reader_body: 'Tram 47 is here.'}) {
+    printf 'node text="%s" resource-id="org.isomorphisms.ib.prepaint:id/%s" bounds="[10,20][280,70]"\n' "$text" "$id" >> "$nodes"
+  }
+  readable_body "$nodes"
+  for fault in 's/reader_body/reader_input/' 's/Tram 47 is here.//g' 's/47/48/' '3s/280,70/10,20/' \
+               's/reader_scroll/workbench_scroll/' '3s/node/node visible-to-user="false"/' {
+    sed "$fault" "$nodes" > "$evidence/bad.ui"
+    try { readable_body "$evidence/bad.ui" }
+    test "$[_error.code]" = 1
+  }
+  sed -n 'p; /reader_scroll/ {s/reader_scroll/sources_panel/p;}' "$nodes" > "$evidence/covered.ui"
+  try { readable_body "$evidence/covered.ui" }
+  test "$[_error.code]" = 1
+  var trace = "$evidence/fresh.log"
+  printf '%s\n' 'committed source acquired=1 result=0 bytes=88 navigation=7 source_generation=7 rendered_dom=0' \
+    'fresh layout navigation=7 pass=1' 'reader timing navigation=7 retained=0 callback_us=500' \
+    'frame committed navigation=7 request_to_commit_us=250000 tap_up_to_commit_us=-1' > "$trace"
+  first_frame "$trace" 7 88 > "$evidence/control.tsv"
+  for fault in '1d' '2d' '3s/retained=0/retained=1/' '4d' '4s/navigation=7/navigation=6/' '4s/250000/2000000/' {
+    sed "$fault" "$trace" > "$evidence/bad.log"
+    try { first_frame "$evidence/bad.log" 7 88 > "$evidence/rejection" }
+    test "$[_error.code]" = 1
+    rg -q '^FAIL ' "$evidence/rejection"
+  }
+  echo 'PASS ordinary page observer rejects hidden, wrong, missing, stale and slow evidence.'
   # Exercise the real barrier and the observer's rejection controls without
   # claiming Android execution. This mode never talks to a device.
   printf 'PID NAME\n128 app_process\n' > "$evidence/starting"
@@ -168,6 +231,11 @@ if (host) {
     cmp "$bodies/$version.html" "$evidence/$version.html"
   }
   finish chart 2
+  serve ordinary 18494 ordinary
+  printf 'release\n' > "$evidence/ordinary/go"
+  curl --noproxy '*' --max-time 10 -fsS http://127.0.0.1:18494/held-uncommitted -o "$evidence/response.html"
+  cmp "$bodies/ordinary.html" "$evidence/response.html"
+  finish ordinary 1
   echo 'PASS same chart URL delivers G7 then D7 in the host control.'
   for step in 1 2 {
     var file = "$evidence/attempt-$step"
@@ -337,7 +405,7 @@ proc unchanged(before, after) {
   }
   diff -r "$before/receipts" "$after/receipts"
 }
-proc publication(before, after, task, body) {
+proc publication(before, after, task, body, address) {
   var index = "$after/last-source"
   var result = $(sed -n '3p' "$task")
   var generation = $(sed -n '5p' "$task")
@@ -353,7 +421,7 @@ proc publication(before, after, task, body) {
   var used = $(cat "$before/responses.arena.used")
   cmp -n "$used" "$before/responses.arena" "$after/responses.arena"
   diff -r --exclude="$result.tsv" "$before/receipts" "$after/receipts"
-  sh "$aici/ib-source/verify.sh" "$after" "$result" "$generation" "$held" > "$after/readback"
+  sh "$aici/ib-source/verify.sh" "$after" "$result" "$generation" "$address" > "$after/readback"
   var receipt = "$after/receipts/$result.tsv"
   test "$(awk -F '\t' '$1=="arena_offset" {print $2}' "$receipt")" = "$used"
   test "$(awk -F '\t' '$1=="arena_end" {print $2}' "$receipt")" = "$(cat "$after/responses.arena.used")"
@@ -372,7 +440,7 @@ proc complete(label, body, attempts, count) {
   snapshot "$label"
   var accepted = "$evidence/$label-arena"
   cmp "$accepted/investigation" "$evidence/$label.done.task"
-  publication "$baseline" "$accepted" "$accepted/investigation" "$body"
+  publication "$baseline" "$accepted" "$accepted/investigation" "$body" "$held"
   # Neither the authority nor this fixture's origin exists at offline launch.
   authority_off
   shell_user am force-stop "$app"
@@ -610,6 +678,76 @@ device exec-out cat "$arena/reader-visits" > "$evidence/after-forward.visits"
 cmp "$baseline/reader-visits" "$evidence/after-forward.visits"
 printf 'offline_archive_title_search\tPASS\nretained_chart_generation\tPASS\nforward_without_new_visit\tPASS\n' > "$evidence/archive.tsv"
 
+# The server is reachable throughout. Only the worker is absent. The new
+# origin and sentence have never been opened in this process or history.
+var address = 'http://10.0.2.2:18494/held-uncommitted'
+serve ordinary 18494 ordinary
+printf 'release\n' > "$evidence/ordinary/go"
+sample_ui tail
+tap_history tail "resource-id=\"$app:id/workbench_button\""
+sample_ui history
+tap_history history "resource-id=\"$app:id/sources_button\""
+sample_ui form
+tap_history form "resource-id=\"$app:id/reader_input\""
+shell_user input keyevent KEYCODE_MOVE_END
+for group in 1 2 3 4 5 6 { shell_user input keyevent 67 67 67 67 67 67 67 67 67 67 }
+shell_user input text "$address"
+device shell dumpsys input_method > "$evidence/form.keyboard"
+if rg -q 'mInputShown=true' "$evidence/form.keyboard" { shell_user input keyevent KEYCODE_BACK }
+proc draft(label) {
+  sample_ui "$label"
+  rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/$label.ui" | rg -F "text=\"$address\""
+  rg -F "resource-id=\"$app:id/workbench_button\"" "$evidence/$label.ui" | rg -i 'text="Reader"'
+  if rg 'Tram 47|:id/investigation_status"' "$evidence/$label.ui" { exit 1 }
+  device exec-out cat "$arena/investigation" | cmp - "$baseline/investigation"
+  if rg -x HELD_REQUEST "$evidence/ordinary/server.log" { echo 'FAIL unexpected early GET' >&2; exit 1 }
+}
+draft typed
+for label in typed blocked {
+  tap_history "$label" "resource-id=\"$app:id/read_button\""
+  draft blocked
+  rg -F "resource-id=\"$app:id/reader_status\"" "$evidence/blocked.ui" | rg -F 'Read needs Shizuku'
+}
+authority_on ordinary
+for attempt in @(seq 1 6) {
+  draft ready
+  if rg -q -F 'Shizuku authorized. Tap Read' "$evidence/ready.ui" { break }
+}
+rg -F "resource-id=\"$app:id/reader_status\"" "$evidence/ready.ui" | rg -F 'Shizuku authorized. Tap Read'
+var process = $(cat "$evidence/after-protected.pid")
+test "$(device shell pidof "$app" | tr -d '\r')" = "$process"
+reader_timings prior after-protected
+tap_history ready "resource-id=\"$app:id/read_button\""
+for attempt in @(seq 1 5) {
+  sample_ui ordinary
+  if readable_body "$evidence/ordinary.ui" { break }
+}
+device exec-out screencap -p > "$evidence/ordinary.png"
+test -s "$evidence/ordinary.png"
+test "$(device shell pidof "$app" | tr -d '\r')" = "$process"
+device logcat -d --pid="$process" -v raw -s IBReader:I '*:S' | tr -d '\r' > "$evidence/ordinary.log"
+device exec-out cat "$arena/investigation" > "$evidence/ordinary.task"
+if ! rg -qx HELD_REQUEST "$evidence/ordinary/server.log" { echo 'FAIL no GET reached the origin' >&2; exit 1 }
+finish ordinary 1
+var generation = $(sed -n '5p' "$evidence/ordinary.task")
+printf '%s\n' "$generation" | rg -qx '[1-9][0-9]*'
+if rg -q " navigation=$generation " "$evidence/prior.timing" { echo 'FAIL stale navigation' >&2; exit 1 }
+if ! rg -qx "committed source acquired=1 result=0 bytes=[1-9][0-9]* navigation=$generation source_generation=$generation rendered_dom=0" "$evidence/ordinary.log" {
+  echo 'FAIL origin replied but no verified source was opened' >&2; exit 1
+}
+if test "$(sed -n '7p' "$evidence/ordinary.task")" = refused {
+  echo 'FAIL acquired response refused before presentation' >&2; exit 1
+}
+first_frame "$evidence/ordinary.log" "$generation" "$(wc -c < "$bodies/ordinary.html")" > "$evidence/ordinary.frame" || {
+  cat "$evidence/ordinary.frame" >&2
+  exit 1
+}
+if ! readable_body "$evidence/ordinary.ui" { echo 'FAIL document text not visible in reader' >&2; exit 1 }
+validate "$evidence/ordinary.task" presented 1 "$address"
+snapshot ordinary
+publication "$baseline" "$evidence/ordinary-arena" "$evidence/ordinary.task" ordinary "$address"
+cp "$evidence/ordinary.frame" "$evidence/ordinary.tsv"
+authority_off
 device unroot > "$evidence/unroot.txt" 2>&1
 device wait-for-device
 device shell id -u | tr -d '\r' | rg -x 2000
@@ -620,4 +758,6 @@ printf 'schema\tib-held-investigation-v1\napi\t%s\nhost_loss_and_authority_retur
   "$[ENV.AICI_EXPECTED_ANDROID_API]" > "$evidence/receipt.tsv"
 printf 'protected_lost_reply_once\tPASS\noffline_reader_after_protected_loss\tPASS\n' >> "$evidence/receipt.tsv"
 printf 'chart_reflow_single_GET\tPASS\nchart_cold_offline_original_columns\tPASS\n' >> "$evidence/receipt.tsv"
+printf 'unavailable_draft_preserved\tPASS\nordinary_read_visible\tPASS\nphysical_A1\tNOT_RUN\n' >> "$evidence/receipt.tsv"
+cat "$evidence/ordinary.tsv" >> "$evidence/receipt.tsv"
 cat "$evidence/receipt.tsv"

@@ -38,7 +38,13 @@ uses the Idriç decisions exported to DEX, real file descriptors and Arena
 appends. A barrier holds the response during replacement and cancellation.
 The replacement request must reach the occupied worker before release.
 The driver kills host processes before delivery and after the receipt,
-checks the reopened bytes and counts seven receipts over all scenarios.
+checks the reopened bytes and counts eight receipts over all scenarios.
+One scenario loses authority before the first GET. It must preserve the
+waiting task across a refused second plan and issue exactly one GET on
+recovery. The Sources form checks the same address before planning and
+keeps it editable while authorization is missing. A host projection of
+`ordinary.html` checks the title and sentence using synthetic evidence
+and unit character widths. Android visibility is checked separately.
 Three compiled controls remove the Activity comparison, worker wait and
 publication lock in turn. Each must trip its designated assertion.
 
