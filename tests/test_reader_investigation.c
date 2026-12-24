@@ -350,6 +350,30 @@ static void revoke_and_restore(void) {
     puts("PASS revoked ingress cannot publish, no offline redispatch, restored authority mints one retry");
 }
 
+/* Replay what happens below the UI if a request is admitted just before
+ * losing the provider, or if a previous build saved it while offline.
+ * Waiting is neither an HTTP failure nor a license to replace the task. */
+static void unavailable_before_first_get(void) {
+    flight pending = plan(10);
+    ib_reader_checkpoint retry = pending.work;
+    pending.allowed = 0;
+    run(&pending);
+    assert(pending.outcome == IB_WORK_WAIT && pending.requests == 0);
+    ib_reader_checkpoint saved = checkpoint();
+    assert(!strcmp(saved.phase, "waiting") && !saved.attempts && !strcmp(saved.attempt, "-"));
+    mint(retry.task);
+    mint(retry.result);
+    assert(ib_reader_plan(root, &retry) != 0);
+    ib_reader_checkpoint current = checkpoint();
+    assert(ib_reader_matches(&saved, &current));
+    offline();
+    pending.allowed = 1;
+    run(&pending);
+    assert(!strcmp(pending.work.task, saved.task) && !strcmp(pending.work.result, saved.result));
+    acknowledge(&pending, 1, 1);
+    puts("PASS unavailable before first GET: zero requests, second plan blocked, one GET on recovery");
+}
+
 static void host_death(unsigned generation, int after_commit) {
     flight f = plan(generation);
     pid_t pid = fork();
@@ -428,6 +452,7 @@ int main(int argc, char **argv) {
     run(&exhausted);
     assert(exhausted.outcome == IB_WORK_MANUAL && exhausted.requests == 2);
     offline();
+    unavailable_before_first_get();
     puts("PASS worker loss permits one bounded retry, exhausted task remains manual across reopen");
     assert(pthread_barrier_destroy(&queued) == 0);
     assert(pthread_barrier_destroy(&gate) == 0 && close(root) == 0);

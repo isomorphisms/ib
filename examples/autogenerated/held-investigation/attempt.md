@@ -66,6 +66,34 @@ The test uses an HTTP exception for 127.0.0.1 only. It cannot qualify
 methods that WebView never presents for interception or side effects
 disguised as reads.
 
-The local SDK provides build tools but no adb or emulator. Android and C67
-execution remain unverified. The Android observer must fail if emulator-only
-privileged readback or the shell UID boundary is unavailable.
+## Ordinary Read from History
+
+With Shizuku stopped, open History, open Sources, enter the fixture URL
+and tap Read twice. Before the repair the reader could reserve its only
+unfinished task before checking authority. The first tap could wait without
+issuing a GET and the second could be refused. Both taps must now leave the
+address editable, the previous task unchanged and the origin untouched.
+Start Shizuku with IB authorized and tap Read once. The reader must replace
+History and display the title “Depot” and the sentence “Tram 47 is here.”
+The fixture uses an immediate response at
+`http://10.0.2.2:18494/held-uncommitted` on the emulator.
+
+`receive_reader_action` checks the typed URL and capability before
+`ReaderBridge.navigate`. The native worker checks authority again before
+the Binder service runs the ICU GET. The reader reopens the committed
+bytes, prepares the document and selection layout and installs the text
+in the reader view. A saved interrupted read still uses normal recovery.
+
+The installed observer distinguishes no request at the origin, a response
+without a verified source, rejected layout or presentation, and missing
+visible text. It requires one GET, the original digest, one new visit and a
+fresh frame for the same navigation. The timer runs from native submission
+to frame commit. A separate UI dump must show the exact paragraph with
+nonempty bounds and no covering panel. Polling time and Shizuku setup are
+excluded. The two-second limit applies to this small local page only.
+
+Run the integrated reader workflow on API 29 and 34. Inspect
+`investigation/ordinary.ui`, `ordinary.png`, `ordinary.log`, `ordinary.tsv`
+and the origin log with the final receipt. The host fixture check exercises
+the rejection conditions without Android. Physical A1 and C67 each need
+their own installation, observed text and timings over a reachable origin.

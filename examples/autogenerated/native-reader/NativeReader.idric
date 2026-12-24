@@ -263,6 +263,22 @@ search_retry_message : Int32 → Text
 search_retry_message 2 = "Tap Authorize Shizuku, allow IB, then tap Search Google to retry."
 search_retry_message state = capability_message state ++ " Tap Search Google to retry."
 
+read_retry_message : Int32 → Text
+read_retry_message 0 = "Read needs Shizuku. Start it and tap Read, or choose Open protected page for a live view."
+read_retry_message 1 = "Connecting to Shizuku. Tap Read when authorized."
+read_retry_message 2 = "Tap Authorize Shizuku, allow IB, then tap Read."
+read_retry_message 3 = "Shizuku authorized. Tap Read to load this address."
+read_retry_message _ = "Shizuku connection failed. Restart it, then tap Read."
+
+-- This hint can postpone a tap, never grant a worker permission. Validate
+-- the draft first. A refusal must not create an IBWORK1 record or consume
+-- the slot needed by the next explicit Read.
+export
+source_read_request : Int32 → Text → Either Text NavigationRequest
+source_read_request capability text = do
+  request ← navigation_request text
+  if capability ≟ 3 then Right request else Left (read_retry_message capability)
+
 -- An asynchronous reply must preserve provenance, unrelated refusals and
 -- the user's choice of when to retry a search.
 %export "dex:reader_permission_changed"
@@ -273,7 +289,9 @@ reader_permission_changed activity capability = do
         then capability_message capability
         else if any (\state ⇒ search_retry_message state ≟ previous) [0, 1, 2, 3, 4]
           then search_retry_message capability
-          else previous
+          else if any (\state ⇒ read_retry_message state ≟ previous) [0, 1, 2, 3, 4]
+            then read_retry_message capability
+            else previous
   if updated ≟ previous then pure () else write_view_text activity reader_status updated
 
 refresh_acquisition_capability : ActivityReference → IO ()
@@ -457,7 +475,7 @@ reader_next_attempt = reader_attempt
 reader_investigation_status : ActivityReference → Int32 → IO ()
 reader_investigation_status activity state = do
   view ← primIO (find_reader_view activity 2130903063)
-  let message = if state ≟ 3 then "Waiting for Shizuku. The unfinished read is saved."
+  let message = if state ≟ 3 then "Waiting for Shizuku. The saved read resumes when authorized. Cancel to change addresses."
                 else if state ≟ 4 then "Resuming the unfinished read…"
                 else if state ≟ 5 then "Read paused. Automatic retries stopped. Cancel to start another read."
                 else if state ≟ 6 then "Waiting for the cancelled request to finish closing…"
@@ -856,21 +874,29 @@ reader_fragment_offset observations html width =
         Right point ⇒ point
 
 
-navigate_to : ActivityReference → Text → IO ()
-navigate_to activity text = do
+submit_navigation : ActivityReference → Either Text NavigationRequest → IO ()
+submit_navigation activity checked = do
   intent ← primIO (incoming_intent activity)
   consume_initial_request activity intent
-  case navigation_request text of
+  case checked of
     Left reason ⇒ reader_acquisition_failed activity reason
     Right request ⇒ do
       accepted ← primIO (acquire_navigation (navigation_address request))
       if accepted ≟ 0
         then do
           primIO (hide_protected_page activity)
+          -- History and Sources can both be open. Return to the reader
+          -- at submission, never from a late callback after a new choice.
+          primIO (show_workbench_projection activity 0)
           write_view_text activity reader_status "Loading through Shizuku and ICU…"
           panel ← primIO (find_reader_view activity sources_panel)
           primIO (set_reader_view_visibility panel 8)
-        else reader_acquisition_failed activity "A read is pending or its checkpoint is unavailable. Cancel the pending read before starting another."
+        else reader_acquisition_failed activity "Could not start Read. Check for an unfinished read or a storage error."
+
+-- Incoming requests can arrive before provider attachment on cold start.
+-- Preserve their recovery path separately from the editable Sources form.
+navigate_to : ActivityReference → Text → IO ()
+navigate_to activity text = submit_navigation activity (navigation_request text)
 
 %export "dex:reader_follow_link"
 reader_follow_link : ActivityReference → Text → IO ()
@@ -1078,7 +1104,8 @@ receive_reader_action activity clicked = do
     else if identity ≟ read_button
       then do
         text ← read_view_text activity reader_input
-        navigate_to activity text
+        capability ← primIO current_acquisition_capability
+        submit_navigation activity (source_read_request capability text)
       else if identity ≟ search_button
         then do
           text ← read_view_text activity reader_input
