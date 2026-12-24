@@ -1,3 +1,4 @@
 .tools/
 build/
 android-native/dist/
+_/quick-settings-check/
