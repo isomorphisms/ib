@@ -163,6 +163,26 @@ proc first_frame(log, generation, size) {
     }
   ' "$log"
 }
+proc verify_ordinary(address, size) {
+  var generation = $(sed -n '5p' "$evidence/ordinary.task")
+  printf '%s\n' "$generation" | rg -qx '[1-9][0-9]*'
+  if rg -q " navigation=$generation " "$evidence/prior.timing" { echo 'FAIL stale navigation' >&2; exit 1 }
+  if ! rg -qx "committed source acquired=1 result=0 bytes=[1-9][0-9]* navigation=$generation source_generation=$generation rendered_dom=0" "$evidence/ordinary.log" {
+    echo 'FAIL origin replied but no verified source was opened' >&2; exit 1
+  }
+  var phase = $(sed -n '7p' "$evidence/ordinary.task")
+  if (phase === 'refused') {
+    echo 'FAIL acquired response refused before presentation' >&2; exit 1
+  }
+  try { first_frame "$evidence/ordinary.log" "$generation" "$size" > "$evidence/ordinary.frame" }
+  if (_error.code !== 0) {
+    cat "$evidence/ordinary.frame" >&2
+    exit 1
+  }
+  try { readable_body "$evidence/ordinary.ui" }
+  if (_error.code !== 0) { echo 'FAIL document text not visible in reader' >&2; exit 1 }
+  validate "$evidence/ordinary.task" presented 1 "$address"
+}
 if (host) {
   var nodes = "$evidence/visible.ui"
   for id, text in ({reader_title: 'Depot', reader_scroll: '', reader_body: 'Tram 47 is here. Board at platform 6.'}) {
@@ -189,6 +209,15 @@ if (host) {
     test "$[_error.code]" = 1
     rg -q '^FAIL ' "$evidence/rejection"
   }
+  # Run the complete post-fetch check under the same strict Grease as ART.
+  cp "$trace" "$evidence/ordinary.log"
+  cp "$nodes" "$evidence/ordinary.ui"
+  printf 'reader timing navigation=6 retained=0\n' > "$evidence/prior.timing"
+  printf 'IBWORK1\n%048d\n%048d\n%048d\n7\n1\npresented\n%s\n' 1 2 3 "$held" > "$evidence/ordinary.task"
+  var checksum = $(sha256sum "$evidence/ordinary.task" | cut -d ' ' -f 1)
+  printf '%s\n' "$checksum" >> "$evidence/ordinary.task"
+  verify_ordinary "$held" 88
+  cmp "$evidence/control.tsv" "$evidence/ordinary.frame"
   echo 'PASS ordinary page observer rejects hidden, wrong, missing, stale and slow evidence.'
   # Exercise the real barrier and the observer's rejection controls without
   # claiming Android execution. This mode never talks to a device.
@@ -731,24 +760,8 @@ device logcat -d --pid="$process" -v raw -s IBReader:I '*:S' | tr -d '\r' > "$ev
 device exec-out cat "$arena/investigation" > "$evidence/ordinary.task"
 if ! rg -qx HELD_REQUEST "$evidence/ordinary/server.log" { echo 'FAIL no GET reached the origin' >&2; exit 1 }
 finish ordinary 1
-var generation = $(sed -n '5p' "$evidence/ordinary.task")
-printf '%s\n' "$generation" | rg -qx '[1-9][0-9]*'
-if rg -q " navigation=$generation " "$evidence/prior.timing" { echo 'FAIL stale navigation' >&2; exit 1 }
-if ! rg -qx "committed source acquired=1 result=0 bytes=[1-9][0-9]* navigation=$generation source_generation=$generation rendered_dom=0" "$evidence/ordinary.log" {
-  echo 'FAIL origin replied but no verified source was opened' >&2; exit 1
-}
-if test "$(sed -n '7p' "$evidence/ordinary.task")" = refused {
-  echo 'FAIL acquired response refused before presentation' >&2; exit 1
-}
 var size = $(wc -c < "$bodies/ordinary.html")
-try { first_frame "$evidence/ordinary.log" "$generation" "$size" > "$evidence/ordinary.frame" }
-if (_error.code !== 0) {
-  cat "$evidence/ordinary.frame" >&2
-  exit 1
-}
-try { readable_body "$evidence/ordinary.ui" }
-if (_error.code !== 0) { echo 'FAIL document text not visible in reader' >&2; exit 1 }
-validate "$evidence/ordinary.task" presented 1 "$address"
+verify_ordinary "$address" "$size"
 snapshot ordinary
 publication "$baseline" "$evidence/ordinary-arena" "$evidence/ordinary.task" ordinary "$address"
 cp "$evidence/ordinary.frame" "$evidence/ordinary.tsv"
