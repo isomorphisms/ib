@@ -57,10 +57,25 @@ for number in @(seq -w 1 30) {
     try { "$grease" "$independent/ib-source/reader/classify-google.grease" "$snapshot" "$evidence/semantic-$number" > "$evidence/semantic-$number.txt" 2>&1 }
     var semantic_status = _error.code
     printf '%s\t%s\n' "$number" "$semantic_status" >> "$evidence/semantic-exits.tsv"
-    if (semantic_status === 0) { setvar positives += 1 }
+    var receipt = "$evidence/semantic-$number/receipt.tsv"
+    if (semantic_status === 0) {
+      rg -qxF 'original_body_semantics	PASS' "$receipt"
+      rg -qx 'Google_titled_public_destinations\t[1-9][0-9]*' "$receipt"
+      setvar positives += 1
+    } else {
+      # A negative classification is an observation. A missing or broken
+      # classifier must fail the job, even if another snapshot was usable.
+      test "$semantic_status" = 1
+      rg -qx 'Google_results\t(REFUSED_CONSENT_OR_CHALLENGE|NO_TITLED_PUBLIC_RESULTS|JAVASCRIPT_REQUIRED|TITLED_TARGETS_NOT_VERIFIED_PUBLIC)' "$receipt"
+    }
   }
 }
-printf 'browser_rendered_positive_snapshots\t%s\nICU_only_results\tFAIL\nproduction_integration\tNOT_RUN\nphysical_ARM\tNOT_RUN\n' "$positives" > "$evidence/receipt.tsv"
+var result = 'TITLED_DESTINATIONS_OBSERVED'
+if (positives === 0) {
+  setvar result = 'NO_POSITIVE_SNAPSHOT'
+  echo '::warning::No verified public result in any Google snapshot. This probe only observes the frontend.'
+}
+printf 'browser_rendered_positive_snapshots\t%s\nbrowser_result\t%s\nICU_only_results\tNOT_RUN\nproduction_integration\tNOT_RUN\nphysical_ARM\tNOT_RUN\n' "$positives" "$result" > "$evidence/receipt.tsv"
 cat "$evidence/receipt.tsv"
 test -s "$evidence/browser-probe/terminal.txt"
 if (not terminal) { echo 'FAIL browser adapter did not terminate within the observation deadline' >&2; exit 1 }

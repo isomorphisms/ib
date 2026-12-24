@@ -1,0 +1,31 @@
+#!/usr/bin/env grease
+# Verify the immutable review archive offline. No publication or installation.
+set -eu -o pipefail
+if (len(ARGV) !== 1 or not ARGV[0].startsWith('/')) { exit 2 }
+var repository = ARGV[0]
+var revision = '19431517fa8e33bef1a74b162b77d285558498b5'
+var signature = 'de9b1d47c5a65e6d46a204b79dd9ee566b9d3c9832ba81ebc4213d3392e92ff9'
+git -C "$repository" cat-file -e "$revision^{commit}"
+printf 'archive\tsource\tpath\tbytes\tsha256\treceipt_sha256\n'
+for name in a7349efc 966a613a fb9b34a9 f43af998 {
+  var stem = "candidates/ib-reader-$name"
+  var apk = "$revision:$stem.apk"
+  var receipt = "$revision:$stem.receipt.tsv"
+  var bytes = $(git -C "$repository" cat-file -s "$apk")
+  var hash = $(git -C "$repository" cat-file blob "$apk" | sha256sum | cut -d ' ' -f 1)
+  var record = $(git -C "$repository" cat-file blob "$receipt" | sha256sum | cut -d ' ' -f 1)
+  var source = $(git -C "$repository" cat-file blob "$receipt" |
+    awk -F '\t' -v id="$name" -v hash="$hash" -v signer="$signature" '
+      $1=="source" {s++;source=$2}
+      $1=="APK_sha256" {h++;actual=$2}
+      $1=="package" {p++;name=$2}
+      $1=="signer_sha256" {k++;key=$2}
+      END {
+        if (s!=1 || h!=1 || p!=1 || k!=1 || name!="org.isomorphisms.ib.prepaint" ||
+            actual!=hash || key!=signer || length(source)!=40 || source!~/^[0-9a-f]+$/ ||
+            substr(source,1,8)!=id) exit 1
+        print source
+      }')
+  git -C "$repository" cat-file -e "$source^{commit}"
+  printf '%s\t%s\t%s.apk\t%s\t%s\t%s\n' "$revision" "$source" "$stem" "$bytes" "$hash" "$record"
+}

@@ -531,6 +531,37 @@ static int lv_allowed(JNIEnv *env, jstring url) {
     return lv_nonempty(env, checked);
 }
 
+#if defined(__x86_64__)
+/* The API 29 x86_64 system WebView 74.0.3729.185 can abort the whole IB
+ * process in SkGlyph during GPU rasterization. Limit the software layer to
+ * that provider build and this protected view. Leave the window and the
+ * ordinary native reader hardware accelerated. */
+static int lv_legacy_webview_layer(JNIEnv *env, jclass web_type, jobject browser) {
+    jclass version ← (*env)->FindClass(env, "android/os/Build$VERSION");
+    jfieldID sdk ← version ? (*env)->GetStaticFieldID(env, version, "SDK_INT", "I") : NULL;
+    if (!sdk || (*env)->GetStaticIntField(env, version, sdk) != 29) return !(*env)->ExceptionCheck(env);
+    jmethodID current ← (*env)->GetStaticMethodID(env, web_type, "getCurrentWebViewPackage",
+        "()Landroid/content/pm/PackageInfo;");
+    jobject info ← current ? (*env)->CallStaticObjectMethod(env, web_type, current) : NULL;
+    if (!info || (*env)->ExceptionCheck(env)) return !(*env)->ExceptionCheck(env);
+    jclass type ← (*env)->GetObjectClass(env, info);
+    jmethodID code ← type ? (*env)->GetMethodID(env, type, "getLongVersionCode", "()J") : NULL;
+    if (!code || (*env)->CallLongMethod(env, info, code) != 373018565) return !(*env)->ExceptionCheck(env);
+    jfieldID field ← (*env)->GetFieldID(env, type, "packageName", "Ljava/lang/String;");
+    jstring name ← field ? (*env)->GetObjectField(env, info, field) : NULL;
+    char provider[64];
+    if (!lv_ascii(env, name, provider, sizeof(provider)) || strcmp(provider, "com.android.webview"))
+        return !(*env)->ExceptionCheck(env);
+    jmethodID layer ← lv_method(env, "android/view/View", "setLayerType", "(ILandroid/graphics/Paint;)V");
+    jmethodID readback ← lv_method(env, "android/view/View", "getLayerType", "()I");
+    if (!layer || !readback) return 0;
+    (*env)->CallVoidMethod(env, browser, layer, 1 /* LAYER_TYPE_SOFTWARE */, NULL);
+    if ((*env)->ExceptionCheck(env) || (*env)->CallIntMethod(env, browser, readback) != 1) return 0;
+    __android_log_print(ANDROID_LOG_INFO, "IBLongView", "protected WebView 373018565 software layer");
+    return 1;
+}
+#endif
+
 static int lv_start_renderer(JNIEnv *env, jobject activity, jstring url) {
     if (protected_view.broken || protected_view.browser || !lv_allowed(env, url)) return -1;
     char task[IB_ADMIN_TASK_CAP + 1];
@@ -551,6 +582,12 @@ static int lv_start_renderer(JNIEnv *env, jobject activity, jstring url) {
     protected_view.document_at ← -1;
     lv_clear_started_url(env);
     protected_view.browser ← (*env)->NewGlobalRef(env, browser);
+#if defined(__x86_64__)
+    if (protected_view.browser && !lv_legacy_webview_layer(env, web_type, browser)) {
+        lv_destroy_browser(env);
+        return -1;
+    }
+#endif
     if (!protected_view.browser || lv_save(env, next, 0) != 0) {
         lv_destroy_browser(env);
         return -1;

@@ -1,4 +1,4 @@
-name: First-party Google browser adapter qualification
+name: Google frontend observations (diagnostic only)
 on:
   pull_request:
     paths:

@@ -6,6 +6,7 @@ import Data.List1
 import IB.Reader.Document
 import IB.Reader.Navigation
 import IB.Reader.Investigation
+import IB.ScholarlyAccess
 import IB.Reader.Workbench
 import IB.Reader.Selection
 import IB.HtmlPrepaint
@@ -263,6 +264,22 @@ search_retry_message : Int32 → Text
 search_retry_message 2 = "Tap Authorize Shizuku, allow IB, then tap Search Google to retry."
 search_retry_message state = capability_message state ++ " Tap Search Google to retry."
 
+read_retry_message : Int32 → Text
+read_retry_message 0 = "Read needs Shizuku. Start it and tap Read, or choose Open protected page for a live view."
+read_retry_message 1 = "Connecting to Shizuku. Tap Read when authorized."
+read_retry_message 2 = "Tap Authorize Shizuku, allow IB, then tap Read."
+read_retry_message 3 = "Shizuku authorized. Tap Read to load this address."
+read_retry_message _ = "Shizuku connection failed. Restart it, then tap Read."
+
+-- This hint can postpone a tap, never grant a worker permission. Validate
+-- the draft first. A refusal must not create an IBWORK1 record or consume
+-- the slot needed by the next explicit Read.
+export
+source_read_request : Int32 → Text → Either Text NavigationRequest
+source_read_request capability text = do
+  request ← navigation_request text
+  if capability ≟ 3 then Right request else Left (read_retry_message capability)
+
 -- An asynchronous reply must preserve provenance, unrelated refusals and
 -- the user's choice of when to retry a search.
 %export "dex:reader_permission_changed"
@@ -273,7 +290,9 @@ reader_permission_changed activity capability = do
         then capability_message capability
         else if any (\state ⇒ search_retry_message state ≟ previous) [0, 1, 2, 3, 4]
           then search_retry_message capability
-          else previous
+          else if any (\state ⇒ read_retry_message state ≟ previous) [0, 1, 2, 3, 4]
+            then read_retry_message capability
+            else previous
   if updated ≟ previous then pure () else write_view_text activity reader_status updated
 
 refresh_acquisition_capability : ActivityReference → IO ()
@@ -457,7 +476,7 @@ reader_next_attempt = reader_attempt
 reader_investigation_status : ActivityReference → Int32 → IO ()
 reader_investigation_status activity state = do
   view ← primIO (find_reader_view activity 2130903063)
-  let message = if state ≟ 3 then "Waiting for Shizuku. The unfinished read is saved."
+  let message = if state ≟ 3 then "Waiting for Shizuku. The saved read resumes when authorized. Cancel to change addresses."
                 else if state ≟ 4 then "Resuming the unfinished read…"
                 else if state ≟ 5 then "Read paused. Automatic retries stopped. Cancel to start another read."
                 else if state ≟ 6 then "Waiting for the cancelled request to finish closing…"
@@ -619,8 +638,8 @@ show_history_controls activity plan accepted = do
     else primIO (set_reader_view_visibility origin 8)
 
 stage_document : HtmlPrepaintLayout → BrowserHistory → SelectionProjection →
-  Int32 → Text → Text → IO SavedStateReference
-stage_document document history projection target source_id bindings = do
+  Int32 → Text → Text → Text → IO SavedStateReference
+stage_document document history projection target source_id bindings html = do
   plan ← primIO new_projection_plan
   let title = case document.source_result.revision.title of
         Nothing ⇒ "IB"
@@ -635,9 +654,10 @@ stage_document document history projection target source_id bindings = do
           then document.source_result.evidence.resolved_url else requested
   let acquired = case document.source_result.evidence.provenance of
         RenderedBrowserDom _ ⇒ "Google results — browser rendered; links verified through ICU."
-        OriginalIcuResponse _ ⇒ if is_google_search_address requested
+        OriginalIcuResponse evidence ⇒ if is_google_search_address requested
           then "Google results — retained ICU response."
-          else "Static HTML — scripts and forms are unavailable."
+          else scholarly_reader_status evidence.resolved_url evidence.http_status html
+            "Static HTML — scripts and forms are unavailable."
   let source = projected_source projection
   origin ← primIO (saved_link_passage source_id (cast document.source_result.evidence.source_generation) 0)
   let position = passage_display_offset projection origin target
@@ -789,7 +809,7 @@ reader_prepare_layout metric reflow_mode observations html source_id planned_his
   case prepared of
     Left reason ⇒ refused_plan (document_refusal_message observations reason) (kind ≟ 0 && width > 0)
     Right (document, history, projection, target) ⇒
-      stage_document document history projection target source_id ""
+      stage_document document history projection target source_id "" html
 
 %export "dex:reader_acquisition_ready"
 reader_acquisition_ready : ActivityReference → Text → Text → Text → Int32 → Text → Int32 → IO ()
@@ -835,7 +855,7 @@ reader_dom_acquisition_ready activity observations dom source_id generation plan
           if kind ≟ 0 && width > 0 then primIO (refuse_acquired_source source_id generation) else pure ()
           reader_acquisition_failed activity ("Google results refused: " ++ reason)
         Right (document, history, projection, bindings) ⇒ do
-          plan ← stage_document document history projection 0 source_id bindings
+          plan ← stage_document document history projection 0 source_id bindings ""
           reader_present_layout activity plan source_id generation
 
 -- Independent ART observers execute this same source/admission/fragment owner
@@ -856,21 +876,29 @@ reader_fragment_offset observations html width =
         Right point ⇒ point
 
 
-navigate_to : ActivityReference → Text → IO ()
-navigate_to activity text = do
+submit_navigation : ActivityReference → Either Text NavigationRequest → IO ()
+submit_navigation activity checked = do
   intent ← primIO (incoming_intent activity)
   consume_initial_request activity intent
-  case navigation_request text of
+  case checked of
     Left reason ⇒ reader_acquisition_failed activity reason
     Right request ⇒ do
       accepted ← primIO (acquire_navigation (navigation_address request))
       if accepted ≟ 0
         then do
           primIO (hide_protected_page activity)
+          -- History and Sources can both be open. Return to the reader
+          -- at submission, never from a late callback after a new choice.
+          primIO (show_workbench_projection activity 0)
           write_view_text activity reader_status "Loading through Shizuku and ICU…"
           panel ← primIO (find_reader_view activity sources_panel)
           primIO (set_reader_view_visibility panel 8)
-        else reader_acquisition_failed activity "A read is pending or its checkpoint is unavailable. Cancel the pending read before starting another."
+        else reader_acquisition_failed activity "Could not start Read. Check for an unfinished read or a storage error."
+
+-- Incoming requests can arrive before provider attachment on cold start.
+-- Preserve their recovery path separately from the editable Sources form.
+navigate_to : ActivityReference → Text → IO ()
+navigate_to activity text = submit_navigation activity (navigation_request text)
 
 %export "dex:reader_follow_link"
 reader_follow_link : ActivityReference → Text → IO ()
@@ -1078,7 +1106,8 @@ receive_reader_action activity clicked = do
     else if identity ≟ read_button
       then do
         text ← read_view_text activity reader_input
-        navigate_to activity text
+        capability ← primIO current_acquisition_capability
+        submit_navigation activity (source_read_request capability text)
       else if identity ≟ search_button
         then do
           text ← read_view_text activity reader_input
