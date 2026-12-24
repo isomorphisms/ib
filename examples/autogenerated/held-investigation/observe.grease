@@ -126,7 +126,8 @@ proc checked_reflow(before, after) {
 }
 var held = 'http://10.0.2.2:18491/held-uncommitted'
 var stale = 'http://10.0.2.2:18492/held-uncommitted'
-# A short first paragraph fits on one line even in the 320 dp emulator.
+# Both short paragraphs fit the 320 dp emulator. The next independent
+# link observer reopens this body and requires at least 32 characters.
 # Match actual visible nodes, not the URL, History, a title or a log entry.
 proc readable_body(ui) {
   awk '
@@ -139,7 +140,7 @@ proc readable_body(ui) {
     }
     shown("reader_title") && / text="Depot"/ {title++}
     shown("reader_scroll") {scroll++}
-    shown("reader_body") && / text=" *Tram 47 is here\. *"/ {body++}
+    shown("reader_body") && / text=" *Tram 47 is here\. +Board at platform 6\. *"/ {body++}
     shown("workbench_scroll") || shown("visits_panel") || shown("sources_panel") || shown("protected_panel") {covered++}
     END {exit !(title==1 && scroll==1 && body==1 && !covered)}
   ' "$ui"
@@ -164,11 +165,11 @@ proc first_frame(log, generation, size) {
 }
 if (host) {
   var nodes = "$evidence/visible.ui"
-  for id, text in ({reader_title: 'Depot', reader_scroll: '', reader_body: 'Tram 47 is here.'}) {
+  for id, text in ({reader_title: 'Depot', reader_scroll: '', reader_body: 'Tram 47 is here. Board at platform 6.'}) {
     printf 'node text="%s" resource-id="org.isomorphisms.ib.prepaint:id/%s" bounds="[10,20][280,70]"\n' "$text" "$id" >> "$nodes"
   }
   readable_body "$nodes"
-  for fault in 's/reader_body/reader_input/' 's/Tram 47 is here.//g' 's/47/48/' '3s/280,70/10,20/' \
+  for fault in 's/reader_body/reader_input/' 's/Tram 47 is here.//g' 's/Board at platform 6.//' 's/47/48/' '3s/280,70/10,20/' \
                's/reader_scroll/workbench_scroll/' '3s/node/node visible-to-user="false"/' {
     sed "$fault" "$nodes" > "$evidence/bad.ui"
     try { readable_body "$evidence/bad.ui" }
@@ -720,7 +721,8 @@ reader_timings prior after-protected
 tap_history ready "resource-id=\"$app:id/read_button\""
 for attempt in @(seq 1 5) {
   sample_ui ordinary
-  if readable_body "$evidence/ordinary.ui" { break }
+  try { readable_body "$evidence/ordinary.ui" }
+  if (_error.code === 0) { break }
 }
 device exec-out screencap -p > "$evidence/ordinary.png"
 test -s "$evidence/ordinary.png"
@@ -738,11 +740,14 @@ if ! rg -qx "committed source acquired=1 result=0 bytes=[1-9][0-9]* navigation=$
 if test "$(sed -n '7p' "$evidence/ordinary.task")" = refused {
   echo 'FAIL acquired response refused before presentation' >&2; exit 1
 }
-first_frame "$evidence/ordinary.log" "$generation" "$(wc -c < "$bodies/ordinary.html")" > "$evidence/ordinary.frame" || {
+var size = $(wc -c < "$bodies/ordinary.html")
+try { first_frame "$evidence/ordinary.log" "$generation" "$size" > "$evidence/ordinary.frame" }
+if (_error.code !== 0) {
   cat "$evidence/ordinary.frame" >&2
   exit 1
 }
-if ! readable_body "$evidence/ordinary.ui" { echo 'FAIL document text not visible in reader' >&2; exit 1 }
+try { readable_body "$evidence/ordinary.ui" }
+if (_error.code !== 0) { echo 'FAIL document text not visible in reader' >&2; exit 1 }
 validate "$evidence/ordinary.task" presented 1 "$address"
 snapshot ordinary
 publication "$baseline" "$evidence/ordinary-arena" "$evidence/ordinary.task" ordinary "$address"

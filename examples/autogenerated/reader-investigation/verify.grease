@@ -45,7 +45,14 @@ var size = $(printf '%s' "$html" | wc -c)
 var digest = $(printf '%s' "$html" | sha256sum | cut -d ' ' -f 1)
 var fields = $(printf 'arena:fixture\t1\t%s\t%s\t%s\t%s\t%s\t%s\ttext/html\tutf-8\t200\tverified-utf8\tcomplete' \
   "$digest" "$digest" "$size" "$size" "$address" "$address")
-"$evidence/policy" project "$fields" "$html" | rg -xF 'Depot	Tram 47 is here.'
+"$evidence/policy" project "$fields" "$html" | awk '
+  NR==1 && sub(/^Depot\t/,"") {title=1}
+  {body=body " " $0}
+  END {
+    gsub(/[[:space:]]+/," ",body)
+    if (!title || body!=" Tram 47 is here. Board at platform 6." || length(body)-1<32) exit 1
+    print "Depot\t" substr(body,2)
+  }'
 "$frontend/_/build/exec/idris2" --source-dir "$repository/src" --build-dir "$evidence/lifecycle" \
   --output-dir "$evidence" "$repository/src/WorkerLifecycleSmoke.idric" -o worker
 "$evidence/worker" > "$evidence/worker.txt"
