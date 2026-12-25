@@ -118,10 +118,33 @@ proc checked_reflow(before, after) {
   awk '
       { split($3,nav,"="); n=nav[2]+0 }
       NR==FNR { if (n>prior) prior=n; next }
-      n>prior && /^retained layout navigation=[1-9][0-9]* pass=[1-9][0-9]* worker_us=[0-9]+ layout_reused=0 paint_calls=[1-9][0-9]* advance_hits=[0-9]+ paint_us=[0-9]+$/ { prepared[n]=1 }
-      n>prior && /^reader timing navigation=[1-9][0-9]* retained=1 callback_us=[0-9]+ request_to_return_us=[0-9]+$/ { shown[n]=1 }
-      n>prior && /^retained storage navigation=[1-9][0-9]* durable=1 storage_us=[0-9]+$/ { saved[n]=1 }
-      END { for (i in prepared) if (shown[i] && saved[i]) exit 0; exit 1 }
+      n<=prior { next }
+      # Only the final pass was presented. Storage runs asynchronously
+      # and may finish on either side of the timing record.
+      ($1=="fresh" || $1=="retained") && $2=="layout" {
+        if (shown[n] || saved[n] || $4!="pass=" (passes[n]+1) ||
+            $0!~/^retained layout navigation=[1-9][0-9]* pass=[123] worker_us=[0-9]+ layout_reused=[01] paint_calls=[0-9]+ advance_hits=[0-9]+ paint_us=[0-9]+$/)
+          invalid[n]=1
+        passes[n]++
+        measured[n]=($6=="layout_reused=0" && $7~/^paint_calls=[1-9][0-9]*$/)
+      }
+      $1=="reader" && $2=="timing" {
+        if (!passes[n] || shown[n] || $0!~/^reader timing navigation=[1-9][0-9]* retained=1 callback_us=[0-9]+ request_to_return_us=[0-9]+$/)
+          invalid[n]=1
+        split($5,callback,"="); split($6,elapsed,"=")
+        if (callback[2]+0>elapsed[2]+0) { invalid[n]=1; bad_clock=1 }
+        shown[n]=1
+      }
+      $1=="retained" && $2=="storage" {
+        if (!passes[n] || saved[n] || $0!~/^retained storage navigation=[1-9][0-9]* durable=1 storage_us=[0-9]+$/)
+          invalid[n]=1
+        saved[n]=1
+      }
+      END {
+        for (i in measured) if (measured[i] && !invalid[i] && shown[i] && saved[i]) exit 0
+        if (bad_clock) print "FAIL reflow callback longer than request"
+        exit 1
+      }
     ' "$before" "$after"
 }
 var held = 'http://10.0.2.2:18491/held-uncommitted'
@@ -149,19 +172,72 @@ proc readable_body(ui) {
 # in the verified task may contribute. Callback return is too early.
 proc first_frame(log, generation, size) {
   awk -v n="$generation" -v size="$size" '
-    $0=="committed source acquired=1 result=0 bytes=" size " navigation=" n " source_generation=" n " rendered_dom=0" {acquired++}
-    $1=="fresh" && $2=="layout" && $3=="navigation=" n && acquired {prepared=1}
-    $1=="reader" && $2=="timing" && $3=="navigation=" n && $4=="retained=0" && prepared {returned++}
-    $1=="frame" && $2=="committed" && $3=="navigation=" n && returned &&
-       $4~/^request_to_commit_us=[1-9][0-9]*$/ {split($4,a,"="); us=a[2]; frames++}
+    function reject(reason) { failed=1; print "FAIL " reason; exit 1 }
+    BEGIN { nav="navigation=" n; target="(^|[[:space:]])" nav "([[:space:]]|$)" }
+    # The main Looper emits begin, an unnumbered return, then timing.
+    # Worker output may interleave. A different callback cannot supply a return.
+    $1=="checked" && $2=="renderer" && $3=="callback" && $4=="begin" {
+      if (began && !returned) reject("mixed renderer callbacks")
+      if ($0!~target) next
+      if (!passes || began || $0!="checked renderer callback begin " nav " source_generation=" n)
+        reject("invalid renderer begin")
+      began=1
+      next
+    }
+    began && !returned && $1=="checked" && $2=="renderer" && $3=="callback" && $4=="returned" {
+      if (rendered || $0!="checked renderer callback returned exception=0")
+        reject("invalid renderer return")
+      rendered=1
+      next
+    }
+    began && !returned && $1=="reader" && $2=="timing" && $3!=nav { reject("mixed renderer callbacks") }
+    # Select the navigation before testing success. A later good record
+    # cannot cancel an earlier failed acquisition or an out-of-order frame.
+    $0 !~ target { next }
+    $1=="committed" && $2=="source" {
+      if (acquired || $0!="committed source acquired=1 result=0 bytes=" size " " nav " source_generation=" n " rendered_dom=0")
+        reject("acquisition or verified readback")
+      acquired=1
+    }
+    $1=="retained" && ($2=="layout" || $2=="storage") { reject("retained event on fresh read") }
+    $1=="fresh" && $2=="layout" {
+      # A viewport change can cause up to two more passes over the same source.
+      if (!acquired || began || passes>=3 || $3!=nav || $4!="pass=" (passes+1) ||
+          $0!~/^fresh layout navigation=[0-9]+ pass=[123] worker_us=[0-9]+ layout_reused=0 paint_calls=[0-9]+ advance_hits=[0-9]+ paint_us=[0-9]+$/)
+        reject("invalid fresh layout sequence")
+      passes++
+    }
+    $1=="reader" && $2=="timing" {
+      if (!rendered || returned || $3!=nav ||
+          $0!~/^reader timing navigation=[0-9]+ retained=0 callback_us=[0-9]+ request_to_return_us=[0-9]+$/)
+        reject("invalid fresh presentation")
+      split($5,callback,"="); split($6,elapsed,"=")
+      if (callback[2]+0>elapsed[2]+0) reject("callback longer than request")
+      returned=1
+    }
+    $1=="frame" && $2=="committed" {
+      if (!returned || frames || $3!=nav ||
+          $0!~/^frame committed navigation=[0-9]+ request_to_commit_us=[1-9][0-9]* tap_up_to_commit_us=(-1|[0-9]+)$/)
+        reject("invalid committed frame sequence")
+      split($4,a,"="); us=a[2]
+      if (elapsed[2]+0>us+0) reject("frame precedes callback return")
+      frames++
+    }
     END {
-      if (acquired!=1) {print "FAIL acquisition or verified readback"; exit 1}
-      if (!prepared || returned!=1) {print "FAIL layout or presentation"; exit 1}
-      if (frames!=1) {print "FAIL missing or ambiguous committed frame"; exit 1}
+      if (failed) exit 1
+      if (!acquired) reject("acquisition or verified readback")
+      if (!returned) reject("layout or presentation")
+      if (!frames) reject("missing committed frame")
+      if (us+0>=2000000) reject("two-second local page budget")
       print "request_to_readable_frame_us\t" us
-      if (us+0>=2000000) {print "FAIL two-second local page budget"; exit 1}
     }
   ' "$log"
+}
+proc reject_frame(trace, fault, reason) {
+  sed "$fault" "$trace" > "$evidence/bad.log"
+  try { first_frame "$evidence/bad.log" 7 88 > "$evidence/rejection" }
+  test "$[_error.code]" = 1
+  rg -qxF "FAIL $reason" "$evidence/rejection"
 }
 proc verify_ordinary(address, size) {
   var generation = $(sed -n '5p' "$evidence/ordinary.task")
@@ -200,15 +276,55 @@ if (host) {
   test "$[_error.code]" = 1
   var trace = "$evidence/fresh.log"
   printf '%s\n' 'committed source acquired=1 result=0 bytes=88 navigation=7 source_generation=7 rendered_dom=0' \
-    'fresh layout navigation=7 pass=1' 'reader timing navigation=7 retained=0 callback_us=500' \
+    'fresh layout navigation=7 pass=1 worker_us=1000 layout_reused=0 paint_calls=15 advance_hits=6 paint_us=200' \
+    'checked renderer callback begin navigation=7 source_generation=7' \
+    'checked renderer callback returned exception=0' \
+    'reader timing navigation=7 retained=0 callback_us=500 request_to_return_us=230000' \
     'frame committed navigation=7 request_to_commit_us=250000 tap_up_to_commit_us=-1' > "$trace"
   first_frame "$trace" 7 88 > "$evidence/control.tsv"
-  for fault in '1d' '2d' '3s/retained=0/retained=1/' '4d' '4s/navigation=7/navigation=6/' '4s/250000/2000000/' {
-    sed "$fault" "$trace" > "$evidence/bad.log"
-    try { first_frame "$evidence/bad.log" 7 88 > "$evidence/rejection" }
-    test "$[_error.code]" = 1
-    rg -q '^FAIL ' "$evidence/rejection"
-  }
+  printf 'request_to_readable_frame_us\t250000\n' | cmp - "$evidence/control.tsv"
+  # Viewport retries and a slow frame on navigation 70 are legal.
+  sed '2{p; s/pass=1/pass=2/; p; s/pass=2/pass=3/;}; 6{h; s/navigation=7/navigation=70/; s/250000/2200000/; p; g;}' \
+    "$trace" > "$evidence/relayout.log"
+  first_frame "$evidence/relayout.log" 7 88 > "$evidence/relayout.tsv"
+  cmp "$evidence/relayout.tsv" "$evidence/control.tsv"
+  # An earlier navigation failed. Equal timestamps on the new one are legal.
+  sed 's/navigation=7/navigation=6/; s/source_generation=7/source_generation=6/; s/exception=0/exception=1/; 6d' \
+    "$trace" > "$evidence/earlier.log"
+  sed '5s/callback_us=500 request_to_return_us=230000/callback_us=250000 request_to_return_us=250000/' \
+    "$trace" >> "$evidence/earlier.log"
+  first_frame "$evidence/earlier.log" 7 88 > "$evidence/earlier.tsv"
+  cmp "$evidence/earlier.tsv" "$evidence/control.tsv"
+  reject_frame "$trace" '1d' 'invalid fresh layout sequence'
+  reject_frame "$trace" '2d' 'invalid renderer begin'
+  reject_frame "$trace" '3d' 'invalid fresh presentation'
+  reject_frame "$trace" '3s/source_generation=7/source_generation=6/' 'invalid renderer begin'
+  reject_frame "$trace" '4d' 'invalid fresh presentation'
+  reject_frame "$trace" '4s/exception=0/exception=1/' 'invalid renderer return'
+  reject_frame "$trace" '5s/retained=0/retained=1/' 'invalid fresh presentation'
+  reject_frame "$trace" '5s/callback_us=500/callback_us=230001/' 'callback longer than request'
+  reject_frame "$trace" '5s/230000/2500000/' 'frame precedes callback return'
+  reject_frame "$trace" '6d' 'missing committed frame'
+  reject_frame "$trace" '6s/navigation=7/navigation=6/' 'missing committed frame'
+  reject_frame "$trace" '6s/250000/2000000/' 'two-second local page budget'
+  # Leave the successful observations intact while injecting contrary evidence.
+  reject_frame "$trace" '1{p; s/acquired=1 result=0 bytes=88/acquired=0 result=-1 bytes=0/;}' 'acquisition or verified readback'
+  reject_frame "$trace" '1p' 'acquisition or verified readback'
+  reject_frame "$trace" '2{p; s/fresh/retained/;}' 'retained event on fresh read'
+  reject_frame "$trace" '6a retained storage navigation=7 durable=1 storage_us=25' 'retained event on fresh read'
+  reject_frame "$trace" '2p' 'invalid fresh layout sequence'
+  reject_frame "$trace" '2{p; s/pass=1/pass=3/;}' 'invalid fresh layout sequence'
+  reject_frame "$trace" '2{p; s/layout_reused=0/layout_reused=1/; s/pass=1/pass=2/;}' 'invalid fresh layout sequence'
+  reject_frame "$trace" '2h; 6{p; g; s/pass=1/pass=2/;}' 'invalid fresh layout sequence'
+  reject_frame "$trace" '3{p; s/navigation=7 source_generation=7/navigation=8 source_generation=8/;}' 'mixed renderer callbacks'
+  reject_frame "$trace" '4p' 'invalid renderer return'
+  reject_frame "$trace" '5{h; s/navigation=7/navigation=8/; p; g;}' 'mixed renderer callbacks'
+  reject_frame "$trace" '5{p; s/retained=0/retained=1/;}' 'invalid fresh presentation'
+  reject_frame "$trace" '5p' 'invalid fresh presentation'
+  reject_frame "$trace" '1i frame committed navigation=7 request_to_commit_us=2200000 tap_up_to_commit_us=-1' 'invalid committed frame sequence'
+  reject_frame "$trace" '6p' 'invalid committed frame sequence'
+  # The same field must not supply two contradictory timings.
+  reject_frame "$trace" '6s/$/ request_to_commit_us=2200000/' 'invalid committed frame sequence'
   # Run the complete post-fetch check under the same strict Grease as ART.
   cp "$trace" "$evidence/ordinary.log"
   cp "$nodes" "$evidence/ordinary.ui"
@@ -289,8 +405,19 @@ if (host) {
     'reader timing navigation=9 retained=1 callback_us=7 request_to_return_us=31' \
     'retained storage navigation=9 durable=1 storage_us=100' > "$evidence/after"
   checked_reflow "$evidence/before" "$evidence/after"
+  sed -n '1p; 2h; 3{p; g; p;}' "$evidence/after" > "$evidence/storage-first"
+  checked_reflow "$evidence/before" "$evidence/storage-first"
+  sed '1{p; s/pass=1/pass=2/;}; 3{p; s/navigation=9/navigation=10/; s/durable=1/durable=0/;}' \
+    "$evidence/after" > "$evidence/retried-reflow"
+  checked_reflow "$evidence/before" "$evidence/retried-reflow"
+  sed '2s/callback_us=7/callback_us=32/' "$evidence/after" > "$evidence/bad-timing"
+  try { checked_reflow "$evidence/before" "$evidence/bad-timing" > "$evidence/rejection" }
+  test "$[_error.code]" = 1
+  rg -qxF 'FAIL reflow callback longer than request' "$evidence/rejection"
   for change in 's/navigation=9/navigation=8/' '3s/navigation=9/navigation=10/' 's/durable=1/durable=0/' \
-                's/layout_reused=0/layout_reused=1/' 's/paint_calls=17/paint_calls=0/' 's/ layout_reused=.*//' {
+                's/layout_reused=0/layout_reused=1/' 's/paint_calls=17/paint_calls=0/' 's/ layout_reused=.*//' \
+                '2{h; s/retained=1/retained=0/; p; g;}' '3{h; s/durable=1/durable=0/; p; g;}' \
+                '1p' '2p' '3p' '1{p; s/retained/fresh/;}' '1{p; s/pass=1/pass=2/; s/layout_reused=0/layout_reused=1/;}' {
     sed "$change" "$evidence/after" > "$evidence/bad-timing"
     try { checked_reflow "$evidence/before" "$evidence/bad-timing" }
     test "$[_error.code]" = 1
@@ -494,7 +621,7 @@ proc start_read(label, body) {
 # three independent events, filtering out any other process and prior reads.
 proc reader_timings(label, process) {
   device logcat -d --pid="$(cat "$evidence/$process.pid")" -v raw -s IBReader:I '*:S' |
-    tr -d '\r' | awk '/^(retained layout|reader timing|retained storage|frame committed) navigation=[0-9]+ /' > "$evidence/$label.timing"
+    tr -d '\r' | awk '/^(fresh layout|retained layout|reader timing|retained storage|frame committed) navigation=[0-9]+ /' > "$evidence/$label.timing"
 }
 proc await_reflow {
   for attempt in @(seq 1 80) {
