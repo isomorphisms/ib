@@ -92,6 +92,18 @@ to frame commit. A separate UI dump must show the exact paragraph with
 nonempty bounds and no covering panel. Polling time and Shizuku setup are
 excluded. The two-second limit applies to this small local page only.
 
+The host controls keep every successful line while adding a failed
+acquisition, an early slow frame or a second timing for the same
+navigation. Earlier checks could still report 250,000 microseconds for
+that trace. The fresh read must progress from one acquisition through
+one to three consecutive layout passes, one callback and one frame.
+A slow frame for another navigation has no bearing on this measurement.
+
+Reflow has a different order. Storage runs asynchronously and can finish
+before or after the callback. Both records must agree with the new
+retained layout. A failed write alongside a successful one invalidates
+that navigation. These checks cover the collected log interval only.
+
 Run the integrated reader workflow on API 29 and 34. Inspect
 `investigation/ordinary.ui`, `ordinary.png`, `ordinary.log`, `ordinary.tsv`
 and the origin log with the final receipt. The host fixture check exercises
