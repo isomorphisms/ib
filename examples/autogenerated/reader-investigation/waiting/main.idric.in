@@ -1,0 +1,15 @@
+
+main : IO ()
+main = do
+  args ← getArgs
+  case args of
+    [_, "read"] ⇒ receive_reader_action 0 read_button
+    [_, "sources"] ⇒ receive_reader_action 0 sources_button
+    [_, "permission"] ⇒ receive_reader_action 0 permission_button
+    [_, "history"] ⇒ receive_reader_action 0 2130903055
+    [_, "waiting"] ⇒ reader_investigation_status 0 3
+    [_, "next", work, result, address, started, authority] ⇒
+      printLn (reader_next_attempt work result address (cast started) (cast authority))
+    [_, "accept", ew, er, ea, work, result, attempt, started] ⇒
+      printLn (reader_accept_receipt ew er ea work result attempt (cast started))
+    _ ⇒ exitFailure

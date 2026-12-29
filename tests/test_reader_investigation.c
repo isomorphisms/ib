@@ -374,6 +374,111 @@ static void unavailable_before_first_get(void) {
     puts("PASS unavailable before first GET: zero requests, second plan blocked, one GET on recovery");
 }
 
+/* Drive the compiled Sources handler with host view bindings. Its navigate
+ * call, if any, receives the real planner's reply before it updates the UI.
+ * No Android scheduler, Binder service or HTTP connection is involved. */
+enum submission { HELD, ACCEPTED, BUSY };
+static enum submission tap_read(const char *address, int capability, flight *f) {
+    int input[2], output[2];
+    assert(!pipe2(input, O_CLOEXEC) && !pipe2(output, O_CLOEXEC));
+    pid_t child ← fork();
+    assert(child >= 0);
+    if (!child) {
+        if (dup2(input[0], STDIN_FILENO) < 0 || dup2(output[1], STDOUT_FILENO) < 0) _exit(126);
+        execl(policy, policy, "read", (char *)NULL);
+        _exit(127);
+    }
+    assert(!close(input[0]) && !close(output[1]));
+    FILE *events ← fdopen(output[0], "r");
+    assert(events && dprintf(input[1], "%s\n", address) > 0);
+    enum submission result ← HELD;
+    char line[2304];
+    assert(fgets(line, sizeof(line), events) && !strcmp(line, "read 2130903041\n"));
+    while (fgets(line, sizeof(line), events)) {
+        assert(strchr(line, '\n'));
+        fputs(line, stdout);
+        if (!strcmp(line, "capability\n")) {
+            assert(result == HELD && dprintf(input[1], "%d\n", capability) > 0);
+        } else if (!strncmp(line, "navigate ", 9)) {
+            line[strcspn(line, "\n")] ← 0;
+            assert(result == HELD && !strcmp(line + 9, address));
+            ib_reader_checkpoint *work ← &f->work;
+            mint(work->task);
+            mint(work->result);
+            strcpy(work->phase, "planned");
+            strcpy(work->attempt, "-");
+            assert(strlen(address) < sizeof(work->url));
+            strcpy(work->url, address);
+            work->generation ← serial;
+            int answer ← ib_reader_plan(root, work);
+            result ← answer ? BUSY : ACCEPTED;
+            assert(dprintf(input[1], "%d\n", answer) > 0);
+        } else {
+            assert(!strncmp(line, "text 2130903045 ", 16) ||
+                   !strcmp(line, "visibility 2130903042 8\n") || !strcmp(line, "history 0\n"));
+            if (result != ACCEPTED) assert(!strncmp(line, "text ", 5));
+        }
+    }
+    int status;
+    assert(feof(events) && !fclose(events) && !close(input[1]));
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    return result;
+}
+
+static void waiting_update(const char *old_policy, const char *address) {
+    pid_t child ← fork();
+    assert(child >= 0);
+    if (!child) {
+        policy ← old_policy;
+        serial ← 1000;
+        flight pending ← {0}, retry ← {0};
+        puts("before");
+        assert(tap_read(address, 0, &pending) == ACCEPTED);
+        run(&pending);
+        assert(pending.outcome == IB_WORK_WAIT && pending.requests == 0);
+        ib_reader_checkpoint saved ← checkpoint();
+        assert(!strcmp(saved.phase, "waiting") && !saved.attempts && !strcmp(saved.attempt, "-"));
+        assert(tap_read(address, 0, &retry) == BUSY);
+        ib_reader_checkpoint current ← checkpoint();
+        assert(ib_reader_matches(&saved, &current));
+        offline();
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    assert(!close(root));
+    root ← open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    assert(root >= 0 && ib_ingress_arena_init(&publisher, path) == 0);
+    ib_reader_checkpoint saved ← checkpoint();
+    assert(!strcmp(saved.phase, "waiting") && !saved.attempts && !strcmp(saved.url, address));
+    puts("after");
+    flight draft ← {0}, busy ← {0}, recovered ← {.work = saved};
+    assert(tap_read(address, 0, &draft) == HELD);
+    /* A different address must not replace a real unfinished task, even
+     * when the display reports permission before recovery runs. */
+    assert(tap_read("https://example.org/different", 3, &busy) == BUSY);
+    run(&recovered);
+    assert(recovered.outcome == IB_WORK_WAIT && !recovered.requests);
+    ib_reader_checkpoint current ← checkpoint();
+    assert(ib_reader_matches(&saved, &current));
+    offline();
+    recovered.allowed ← 1;
+    run(&recovered);
+    assert(!strcmp(recovered.work.task, saved.task) && !strcmp(recovered.work.result, saved.result));
+    assert(!strcmp(recovered.work.url, saved.url) && recovered.work.generation == saved.generation);
+    acknowledge(&recovered, 1, 1);
+    puts("fresh");
+    flight first ← {0}, second ← {0}, approved ← {.allowed = 1};
+    assert(tap_read(address, 0, &first) == HELD && tap_read(address, 0, &second) == HELD);
+    current ← checkpoint();
+    assert(ib_reader_matches(&current, &last_good));
+    offline();
+    assert(tap_read(address, 3, &approved) == ACCEPTED);
+    run(&approved);
+    acknowledge(&approved, 1, 1);
+    puts("PASS old request blocked before dispatch, recovered once after reopen, fresh retry dispatched once");
+}
+
 static void host_death(unsigned generation, int after_commit) {
     flight f = plan(generation);
     pid_t pid = fork();
@@ -410,13 +515,13 @@ static void host_death(unsigned generation, int after_commit) {
 }
 
 int main(int argc, char **argv) {
-    assert((argc == 2 || argc == 3) && argv[1][0] == '/' && access(argv[1], X_OK) == 0);
+    assert((argc == 2 || argc == 3 || argc == 5) && argv[1][0] == '/' && access(argv[1], X_OK) == 0);
     policy = argv[1];
     setvbuf(stdout, NULL, _IONBF, 0);
     alarm(90); /* Deadlock guard only. The barrier orders all interventions. */
     assert(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
     char temporary[] = "/tmp/ib-investigation.XXXXXX";
-    if (argc == 3) {
+    if (argc >= 3) {
         path = argv[2];
         assert(path[0] == '/' && mkdir(path, 0700) == 0);
     } else {
@@ -434,6 +539,11 @@ int main(int argc, char **argv) {
     flight first = plan(1);
     run(&first);
     acknowledge(&first, 1, 1);
+    if (argc == 5) {
+        waiting_update(argv[3], argv[4]);
+        assert(!pthread_barrier_destroy(&queued) && !pthread_barrier_destroy(&gate) && !close(root));
+        return 0;
+    }
     replace_caller();
     cancel_and_retry();
     revoke_and_restore();
