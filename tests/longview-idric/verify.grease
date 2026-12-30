@@ -62,7 +62,7 @@ echo 'PASS actual Idric lifecycle host execution; not Android execution' > "$evi
 
 # Reject wrong behavior through the same executable assertions. Compiler
 # failures never count as a successful mutation test.
-for mutation in wrong-host accept-stale {
+for mutation in wrong-host accept-stale reset-host {
   var mutant_source = "$evidence/$mutation/source"
   var mutant_output = "$evidence/$mutation/program"
   mkdir -p "$mutant_source/IB"
@@ -74,9 +74,15 @@ for mutation in wrong-host accept-stale {
       "$repository/src/IB/LongViewLifecycle.idric" > "$mutant_source/IB/LongViewLifecycle.idric"
     setvar expected_failure = 'FAIL same host means activity recreation'
   } else {
-    sed 's/if observes_current_renderer observation task/if True/' \
-      "$repository/src/IB/LongViewLifecycle.idric" > "$mutant_source/IB/LongViewLifecycle.idric"
-    setvar expected_failure = 'FAIL duplicate loss is refused'
+    if (mutation === 'reset-host') {
+      sed 's/else host_process_restarted host task/else { host_generation := 2 } (host_process_restarted host task)/' \
+        "$repository/src/IB/LongViewLifecycle.idric" > "$mutant_source/IB/LongViewLifecycle.idric"
+      setvar expected_failure = 'FAIL Activity recreation retains an eighth host'
+    } else {
+      sed 's/if observes_current_renderer observation task/if True/' \
+        "$repository/src/IB/LongViewLifecycle.idric" > "$mutant_source/IB/LongViewLifecycle.idric"
+      setvar expected_failure = 'FAIL duplicate loss is refused'
+    }
   }
   if cmp -s "$repository/src/IB/LongViewLifecycle.idric" "$mutant_source/IB/LongViewLifecycle.idric" {
     echo 'FAIL mutation did not change the production module' >&2

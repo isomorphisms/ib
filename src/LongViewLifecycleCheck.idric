@@ -69,6 +69,28 @@ main = case fixture of
         check "renderer loss revokes session and heap claims" (session_unproven lost && heap_unavailable lost)
         check "duplicate loss is refused" (was_refused (record_renderer_loss observation lost))
         check "late page commit after loss is refused" (was_refused (record_page_commit observation lost))
+    -- Start from a history that a fresh-task projection cannot reproduce.
+    let original_host = live.host_process_identity
+    let twice = open_in_host original_host (open_in_host other live)
+    let four = open_in_host original_host (open_in_host other twice)
+    let six = open_in_host original_host (open_in_host other four)
+    let eight = open_in_host other six
+    let same = open_in_host other eight
+    check "Activity recreation retains an eighth host"
+      (same_durable_identity live same && eight.host_generation ≟ 8 &&
+       same.host_generation ≟ 8 && same.activity_generation ≟ 9)
+    let eighth = attach_renderer renderer same
+    let previous = ObservedRenderer live.task_identity live.tab_identity live.navigation_identity
+          other 8 renderer eighth.renderer_generation
+    check "eighth host accepts its attached renderer"
+      (observes_current_renderer previous eighth)
+    let ninth = attach_renderer renderer (open_in_host original_host eighth)
+    let current = ObservedRenderer live.task_identity live.tab_identity live.navigation_identity
+          original_host 9 renderer ninth.renderer_generation
+    check "returning host advances generation and rejects earlier commit"
+      (same_durable_identity live ninth && ninth.host_generation ≟ 9 &&
+       ninth.activity_generation ≟ 10 && was_refused (record_page_commit previous ninth) &&
+       not (was_refused (record_page_commit current ninth)))
     check "wrong task callback refused" (was_refused (record_renderer_loss
       (ObservedRenderer other live.tab_identity live.navigation_identity live.host_process_identity
         live.host_generation renderer live.renderer_generation) live))
