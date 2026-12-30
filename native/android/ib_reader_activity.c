@@ -122,6 +122,7 @@ static jstring source_text(JNIEnv *e, const unsigned char *bytes, size_t count, 
 static unsigned char *browser_utf8(JNIEnv *e, jstring text, size_t *byte_count);
 static int recover_read(JNIEnv *e, int restore);
 static void attachment_changed(JNIEnv *e);
+static void log_reader_exception(JNIEnv *e);
 static jmethodID method(JNIEnv *e, const char *type, const char *name, const char *signature);
 static void cursor_written(uint32_t navigation, uint64_t epoch, int durable, int64_t elapsed);
 
@@ -451,6 +452,7 @@ static int layout_matches(JNIEnv *e, reader_job *job, jobject activity, jobject 
 }
 
 #include "ib_reader_layout_cache.h"
+#include "ib_reader_layout_worker.h"
 
 JNIEXPORT void JNICALL
 Java_org_isomorphisms_ib_ReaderMemoryListener_onLowMemory(JNIEnv *e, jobject listener) {
@@ -1311,7 +1313,12 @@ static void post_layout_completion(JNIEnv *e, reader_job *job, jobject metrics, 
         if (layout_field && !(*e)->ExceptionCheck(e)) {
             (*e)->SetObjectField(e, completion, metric_field, metrics);
             (*e)->SetObjectField(e, completion, layout_field, layout);
-        } else job->result = -1;
+        } else {
+            __android_log_print(ANDROID_LOG_ERROR, "IBReader",
+                "layout handoff failed navigation=%u", job->navigation);
+            if ((*e)->ExceptionCheck(e)) log_reader_exception(e);
+            job->result ← -1;
+        }
     }
     int posted = post_main(e, completion);
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "source completion posted=%d exception=%d", posted, (*e)->ExceptionCheck(e));
@@ -1394,15 +1401,27 @@ static void prepare_http_layout(JNIEnv *e, reader_job *job, jobject self, jstrin
     if (!layout && journal && !(*e)->ExceptionCheck(e)) {
         if (!body) body = http_source_body(e, &job->observations, &job->source);
         if (body && !(*e)->ExceptionCheck(e)) {
+            if (!begin_reader_layout(job)) {
+                /* Superseded while waiting. Retire through the usual
+                 * completion path without touching the committed source. */
+                __android_log_print(ANDROID_LOG_INFO, "IBReader",
+                    "skipped obsolete layout navigation=%u", job->navigation);
+                post_job_completion(e, job);
+                return;
+            }
             pthread_once(&paint_once, create_paint_key);
             if (paint_key_ready) pthread_setspecific(paint_key, &pass);
             layout = (*e)->CallStaticObjectMethod(e, application.generated, application.prepare_layout,
                 metrics, (jint)job->layout_mode, evidence, body, id, journal, (jint)job->retained);
             if (paint_key_ready) pthread_setspecific(paint_key, NULL);
+            end_reader_layout();
         }
     }
     if (!layout || (*e)->ExceptionCheck(e)) {
-        if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+        __android_log_print(ANDROID_LOG_ERROR, "IBReader",
+            "layout preparation failed navigation=%u pass=%u retained=%d exception=%d",
+            job->navigation, job->layout_passes, job->retained, (*e)->ExceptionCheck(e));
+        if ((*e)->ExceptionCheck(e)) log_reader_exception(e);
         job->result = -1;
         layout = NULL;
     } else if (eligible) {
