@@ -1,0 +1,35 @@
+# Host-only, sourced by the Grease entrypoints. The caller sets repository.
+# Build the independent reader once for the whole set of candidates.
+proc build_ib_dex_reader(ick, out) {
+  if (ick[0] !== '/' or out[0] !== '/') { echo 'FAIL absolute ICK and output paths required' >&2; exit 2 }
+  test -x "$ick"
+  mkdir "$out"
+  var revision = $(cat "$repository/android-native/dex-reader.rev")
+  var checkout = "${IB_DEX_READER_SOURCE:-}"
+  mkdir "$out/src"
+  for file in Makefile code_items.h read_dex.c fixture.c mutate.c expected.tsv operations.tsv {
+    if (checkout === '') {
+      curl --retry 3 -fsSL "https://raw.githubusercontent.com/isomorphisms/dex-reader-ndk/$revision/$file" -o "$out/src/$file"
+    } else {
+      cp "$checkout/$file" "$out/src/$file"
+    }
+  }
+  var here = $(pwd)
+  cd "$out/src"
+  sha256sum --strict -c "$repository/android-native/dex-reader.sha256"
+  make check "ICK=$ick" "OUT=$out/bin"
+  cd "$here"
+  printf '%s\n' "$revision" > "$out/revision"
+  sha256sum "$out/bin/read-dex" | cut -d ' ' -f1 > "$out/reader.sha256"
+}
+
+# Never inspect a pipe prefix. read-dex can reject a file after printing rows.
+proc check_ib_dex(reader, contract, dex, records) {
+  cmp "$repository/android-native/dex-reader.rev" "$reader/revision"
+  sha256sum "$reader/bin/read-dex" | cut -d ' ' -f1 | cmp - "$reader/reader.sha256"
+  if test -e "$records" { echo "FAIL reused DEX evidence $records" >&2; exit 2 }
+  "$reader/bin/read-dex" --operations "$dex" > "$records.partial"
+  awk -F '\t' -v requested="$contract" -f "$repository/android-native/dex-contracts.awk" \
+    "$repository/android-native/dex-contracts.tsv" "$records.partial"
+  mv "$records.partial" "$records"
+}
