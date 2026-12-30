@@ -1,0 +1,40 @@
+#!/usr/bin/env grease
+set -eu -o pipefail
+if (len(ARGV) !== 7) {
+  echo 'usage: grease verify-client-dex.grease IB DEX_READER APK ACTIVITY_DEX PLATFORM_DEX WORKER_DEX NEW_EVIDENCE' >&2
+  exit 2
+}
+var repository = ARGV[0]
+var reader = ARGV[1]
+var apk = ARGV[2]
+var activity = ARGV[3]
+var platform = ARGV[4]
+var worker = ARGV[5]
+var evidence = ARGV[6]
+source "$repository/android-native/dex-reader.grease"
+mkdir "$evidence"
+
+# Compare the three packaged members directly to the original compiler outputs.
+unzip -p "$apk" classes.dex > "$evidence/activity.dex"
+unzip -p "$apk" classes2.dex > "$evidence/platform.dex"
+unzip -p "$apk" assets/icu-worker.dex > "$evidence/icu-worker.dex"
+cmp "$activity" "$evidence/activity.dex"
+cmp "$platform" "$evidence/platform.dex"
+cmp "$worker" "$evidence/icu-worker.dex"
+
+check_ib_dex "$reader" shizuku-client "$evidence/activity.dex" "$evidence/activity.tsv" \
+  native-reader results-activity admin-native
+check_ib_dex "$reader" shizuku-platform "$evidence/platform.dex" "$evidence/platform.tsv" \
+  parcelable results-platform admin-platform
+check_ib_dex "$reader" icu-worker "$evidence/icu-worker.dex" "$evidence/icu-worker.tsv"
+
+# A valid Activity has the worker's class name but cannot launch the ICU worker.
+try {
+  check_ib_dex "$reader" shizuku-client "$evidence/activity.dex" "$evidence/wrong-role.tsv" \
+    icu-worker 2> "$evidence/wrong-role.log"
+}
+if (_error.code !== 1) { echo 'FAIL expected rejection of Activity as worker' >&2; exit 1 }
+grep -Fx 'FAIL icu-worker missing method LIdric/Generated; main([Ljava/lang/String;)V 9' "$evidence/wrong-role.log" > /dev/null
+test ! -e "$evidence/wrong-role.tsv"
+rm "$evidence/wrong-role.tsv.partial"
+echo 'PASS packaged IB Activity, platform and ICU worker DEX, rejected Activity as worker'

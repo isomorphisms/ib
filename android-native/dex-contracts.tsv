@@ -61,3 +61,10 @@ shizuku-client	invoke	LIdric/Generated;	*	Lorg/isomorphisms/ib/ReaderBridge;->re
 shizuku-client	invoke	LIdric/Generated;	*	Lorg/isomorphisms/ib/ReaderBridge;->detach(Landroid/app/Activity;)V
 shizuku-client	method	LIdric/Generated;	onResume()V	1
 shizuku-client	method	LIdric/Generated;	onDestroy()V	1
+icu-worker	method	LIdric/Generated;	main([Ljava/lang/String;)V	9
+icu-worker	invoke	LIdric/Generated;	main([Ljava/lang/String;)V	LIdric/Generated;->icu_checked_main()V
+icu-worker	method	LIdric/Generated;	icu_checked_main()V	9
+icu-worker	method	LIdric/Generated;	icuSendHttp(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;I)I	109
+icu-worker	method	LIdric/Generated;	icuSendHttps(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;I)I	109
+icu-worker	invoke	LIdric/Generated;	*	LIdric/Generated;->icuSendHttp(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;I)I
+icu-worker	invoke	LIdric/Generated;	*	LIdric/Generated;->icuSendHttps(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;I)I
