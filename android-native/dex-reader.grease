@@ -5,7 +5,7 @@ proc build_ib_dex_reader(ick, out) {
   test -x "$ick"
   mkdir "$out"
   var revision = $(cat "$repository/android-native/dex-reader.rev")
-  var checkout = "${IB_DEX_READER_SOURCE:-}"
+  var checkout = get(ENV, 'IB_DEX_READER_SOURCE', '')
   mkdir "$out/src"
   for file in Makefile code_items.h read_dex.c fixture.c mutate.c expected.tsv operations.tsv {
     if (checkout === '') {
@@ -24,12 +24,14 @@ proc build_ib_dex_reader(ick, out) {
 }
 
 # Never inspect a pipe prefix. read-dex can reject a file after printing rows.
-proc check_ib_dex(reader, contract, dex, records) {
+proc check_ib_dex(reader, contract, dex, records, ...additional) {
   cmp "$repository/android-native/dex-reader.rev" "$reader/revision"
   sha256sum "$reader/bin/read-dex" | cut -d ' ' -f1 | cmp - "$reader/reader.sha256"
   if test -e "$records" { echo "FAIL reused DEX evidence $records" >&2; exit 2 }
   "$reader/bin/read-dex" --operations "$dex" > "$records.partial"
-  awk -F '\t' -v requested="$contract" -f "$repository/android-native/dex-contracts.awk" \
-    "$repository/android-native/dex-contracts.tsv" "$records.partial"
+  for profile in "$contract" @additional {
+    awk -F '\t' -v requested="$profile" -f "$repository/android-native/dex-contracts.awk" \
+      "$repository/android-native/dex-contracts.tsv" "$records.partial"
+  }
   mv "$records.partial" "$records"
 }
