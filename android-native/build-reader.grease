@@ -1,7 +1,8 @@
 #!/usr/bin/env grease
 # Stages remain separate: source/backend, parser, resources, packaging, signer.
+set -eu -o pipefail
 if (len(ARGV) !== 12) {
-  echo 'usage: grease build-reader.grease IB DRIVER PREFIX SCHEME AAPT FRAMEWORK ZIPALIGN APKSIGNER_JAR KEYSTORE NEW_OUTPUT GREASE DEXDUMP' >&2
+  echo 'usage: grease build-reader.grease IB DRIVER PREFIX SCHEME AAPT FRAMEWORK ZIPALIGN APKSIGNER_JAR KEYSTORE NEW_OUTPUT GREASE ICK' >&2
   exit 2
 }
 var repository = ARGV[0]
@@ -15,11 +16,11 @@ var signer = ARGV[7]
 var keystore = ARGV[8]
 var output = ARGV[9]
 var grease = ARGV[10]
-var dexdump = ARGV[11]
-for path in "$repository" "$driver" "$prefix" "$scheme" "$aapt" "$framework" "$zipalign" "$signer" "$keystore" "$output" "$grease" "$dexdump" {
+var ick = ARGV[11]
+for path in "$repository" "$driver" "$prefix" "$scheme" "$aapt" "$framework" "$zipalign" "$signer" "$keystore" "$output" "$grease" "$ick" {
   if (path[0] !== '/') { echo 'absolute path required' >&2; exit 2 }
 }
-for program in "$driver" "$scheme" "$aapt" "$zipalign" "$grease" "$dexdump" { test -x "$program" }
+for program in "$driver" "$scheme" "$aapt" "$zipalign" "$grease" "$ick" { test -x "$program" }
 for input in "$framework" "$signer" "$keystore" { test -s "$input" }
 if test -e "$output" { echo 'refusing reused package output' >&2; exit 1 }
 "$grease" "$repository/android-native/check-source.grease" "$repository"
@@ -32,12 +33,9 @@ env IDRIS2_PREFIX="$prefix" IDRIS2_PATH="$libraries" CHEZ="$scheme" \
 try { rg -n '^[[:space:]]*(Error:|INTERNAL ERROR)' "$output/compile.txt" }
 if (_error.code !== 1) { echo 'FAIL checked native reader compiler diagnostics' >&2; exit 1 }
 for suffix in dex dex.plan checked.anf smali { test -s "$output/reader.$suffix" }
-"$dexdump" -c "$output/reader.dex" > "$output/dex-checksum.txt" 2>&1
-"$dexdump" -d "$output/reader.dex" > "$output/dex-disassembly.txt" 2>&1
-rg -q -F "Superclass        : 'Landroid/app/Activity;'" "$output/dex-disassembly.txt"
-rg -q -F 'invoke-super' "$output/dex-disassembly.txt"
-rg -q -F 'check-cast' "$output/dex-disassembly.txt"
-rg -q -F 'setText' "$output/dex-disassembly.txt"
+source "$repository/android-native/dex-reader.grease"
+build_ib_dex_reader "$ick" "$output/dex-reader"
+check_ib_dex "$output/dex-reader" native-reader "$output/reader.dex" "$output/reader.tsv"
 
 "$aapt" package -f -M "$repository/android-native/AndroidManifest.xml" \
   -S "$repository/android-native/res" -I "$framework" -F "$output/resources.apk"

@@ -1,18 +1,19 @@
 #!/usr/bin/env grease
 # Compile the actual codec through checked DEX; this is not installed ART.
 set -eu -o pipefail
-if (len(ARGV) !== 5) { echo 'usage: grease verify-dex.grease IB FRONTEND BACKEND BAKSMALI NEW_EVIDENCE' >&2; exit 2 }
+if (len(ARGV) !== 5) { echo 'usage: grease verify-dex.grease IB FRONTEND BACKEND ICK NEW_EVIDENCE' >&2; exit 2 }
 var repository = ARGV[0]
 var frontend = ARGV[1]
 var backend = ARGV[2]
-var baksmali = ARGV[3]
+var ick = ARGV[3]
 var evidence = ARGV[4]
-for path in "$repository" "$frontend" "$backend" "$baksmali" "$evidence" {
+for path in "$repository" "$frontend" "$backend" "$ick" "$evidence" {
   if (path[0] !== '/') { echo 'FAIL absolute path required' >&2; exit 2 }
 }
 if test -e "$evidence" { echo 'FAIL evidence directory already exists' >&2; exit 2 }
-printf '%s  %s\n' 37ae4a41a8886e15c20b8362fa4250f96bbdb55e1a608199ad8b5dff068b588f "$baksmali" | sha256sum -c -
 mkdir -p "$evidence/source/IB"
+source "$repository/android-native/dex-reader.grease"
+build_ib_dex_reader "$ick" "$evidence/dex-reader"
 cp "$repository/src/IB/LongViewTask.idric" "$evidence/source/IB/"
 cp "$repository/src/IB/LongViewLifecycle.idric" "$evidence/source/IB/"
 cp "$repository/src/IB/LongViewNative.idric" "$evidence/source/IB/"
@@ -39,16 +40,7 @@ printf '%s\n' "$status" > "$evidence/compiler.exit"
 if (status !== 0) { cat "$evidence/compiler.txt"; exit "$status" }
 if rg -n '(^Error:|INTERNAL ERROR|compiling hole)' "$evidence/compiler.txt" { cat "$evidence/compiler.txt"; exit 1 }
 test -s "$evidence/core.dex"
-java -jar "$baksmali" disassemble "$evidence/core.dex" -o "$evidence/decoded"
-for declaration in \
-  '.method public static admin_core_start(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;' \
-  '.method public static admin_core_open(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;' \
-  '.method public static admin_core_attach(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;' \
-  '.method public static admin_core_observe(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;III)Ljava/lang/String;' \
-  '.method public static admin_core_field(Ljava/lang/String;I)Ljava/lang/String;' \
-  '.method public static admin_core_counter(Ljava/lang/String;I)I' {
-  rg -x -F "$declaration" "$evidence/decoded/Idric/Generated.smali"
-}
+check_ib_dex "$evidence/dex-reader" admin-core "$evidence/core.dex" "$evidence/core.tsv"
 sha256sum "$evidence/core.dex" > "$evidence/output.sha256"
-printf 'checked_core_DEX\tPASS\nindependent_disassembly\tPASS\ninstalled_Activity\tNOT_RUN\nAndroid_ART\tNOT_RUN\nphysical_C67\tNOT_RUN\nlive_Google_YouTube\tNOT_RUN\n' > "$evidence/receipt.tsv"
-printf '\033[32mPASS\033[0m production codec DEX and independent disassembly; installed and live acceptance NOT_RUN\n'
+printf 'checked_core_DEX\tPASS\nindependent_decode\tPASS\ninstalled_Activity\tNOT_RUN\nAndroid_ART\tNOT_RUN\nphysical_C67\tNOT_RUN\nlive_Google_YouTube\tNOT_RUN\n' > "$evidence/receipt.tsv"
+printf '\033[32mPASS\033[0m production codec DEX and independent DEX decoding; installed and live acceptance NOT_RUN\n'
