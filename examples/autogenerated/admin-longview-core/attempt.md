@@ -105,6 +105,30 @@ The additional cases cover ordinary tab durability and method classification.
 The checked wrong-host, stale-renderer and false-session mutations must each
 fail their own assertion. No alternate compiler or implementation is used.
 
+## Reopening an existing task
+
+The reader build invokes `verify-restart.grease` with the repository, Idriç
+frontend, ICK executable and a fresh evidence directory. It saves a checked
+task at host generation 8 and Activity generation 10 through the production
+native store. Each writer exits before a new process discovers the selected
+task, tab and navigation. The checked transitions consume those reopened bytes.
+Recreating the Activity keeps host 8 and advances the Activity to 11. Replacing
+the host advances both counters to 9 and 12. A third read checks the current
+renderer and rejects the previous renderer's commit. Two controls skip the
+Activity checkpoint or reset the stored host generation to 1.
+
+These host processes exercise disk persistence. The host identities supplied
+to the checked lifecycle are synthetic. On API 29 and 34, `observe-restart.grease`
+extracts the DEX files from the signed reader APK and compares them with the
+compiler outputs. A separate ART observer feeds the three disk checkpoints to
+the packaged Idriç entry points. Both transitions must reproduce the next
+checkpoint byte for byte. The current renderer must succeed before and after
+the host change, and the old callback must fail after the change.
+
+The installed application test in `admin-longview-fixture` checks actual
+process and Activity replacement separately. The ART observer cannot
+establish Android process death.
+
 ## Idriç language work exposed
 
 First blocking capability: none observed in the host compiler or checked DEX
