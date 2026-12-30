@@ -37,10 +37,10 @@ if rg -n '(^Error:|INTERNAL ERROR|compiling hole)' "$evidence/boundary-compiler.
 "$evidence/boundary" "$evidence/payload/classes2.dex"
 "$evidence/boundary" "$evidence/platform-repeat.dex"
 cmp "$evidence/payload/classes2.dex" "$evidence/platform-repeat.dex"
-java -jar "$evidence/../compiler/oracles/baksmali.jar" disassemble "$evidence/activity.dex" -o "$evidence/activity-decoded"
-java -jar "$evidence/../compiler/oracles/baksmali.jar" disassemble "$evidence/payload/classes2.dex" -o "$evidence/boundary-decoded"
-rg -x -F '.super Landroid/app/Activity;' "$evidence/activity-decoded/Idric/Generated.smali"
-rg -x -F '.super Landroid/webkit/WebViewClient;' "$evidence/boundary-decoded/org/isomorphisms/ib/googleprobe/Client.smali"
+source "$repository/android-native/dex-reader.grease"
+var dex_reader = "$evidence/../compiler/dex-reader"
+check_ib_dex "$dex_reader" activity "$evidence/activity.dex" "$evidence/activity.tsv"
+check_ib_dex "$dex_reader" google-platform "$evidence/payload/classes2.dex" "$evidence/boundary.tsv"
 wget -q -O "$evidence/public-test-keystore" \
   https://raw.githubusercontent.com/isomorphismes/wegert/89dcfb840cec1a66ee04c7f7404954cbd6c09839/_/build/app/wegert-debug.keystore
 printf '%s  %s\n' d83f7a36a205e49b4c755f37d27a0ded02779acc0da82a22e19d458dc6e5a89a "$evidence/public-test-keystore" | sha256sum -c -
