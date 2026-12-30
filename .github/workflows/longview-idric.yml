@@ -1,6 +1,10 @@
 name: Long View Idric model and direct DEX
 
 on:
+  # A conflicting PR has no synthetic merge ref. Keep the source diagnostic
+  # runnable on this branch without claiming integration with Pensieve.
+  push:
+    branches: ['repair/idric-longview-android']
   pull_request:
     paths:
       - 'src/**'
