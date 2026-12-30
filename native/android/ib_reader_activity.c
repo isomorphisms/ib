@@ -622,6 +622,10 @@ Java_org_isomorphisms_ib_ReaderBridge_acknowledge(JNIEnv *e, jclass type, jstrin
         strcpy(application.presented.source_id, job->id);
         application.presented.generation = ok ? job->source_generation : 0;
         job->acknowledged ← ok;
+        if (ok)
+            __android_log_print(ANDROID_LOG_INFO, "IBReader",
+                "reader presented navigation=%u source_generation=%u surface=%" PRIu64,
+                job->navigation, job->source_generation, job->epoch);
         application.presented.block = 0;
         if (frame_trace.callback) (*e)->DeleteWeakGlobalRef(e, frame_trace.callback);
         frame_trace.callback = NULL;
@@ -662,7 +666,7 @@ Java_org_isomorphisms_ib_ReaderBridge_refused(JNIEnv *e, jclass type, jstring id
 
 static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, jint generation,
                         jstring journal, const ib_reader_checkpoint *saved, jstring verified_digest,
-                        const char *notice_after_restore) {
+                        const char *notice_after_restore, int explicit_reflow) {
     reader_job *job = calloc(1, sizeof(*job));
     if (!job) return -1;
     atomic_init(&job->references, 1);
@@ -724,6 +728,12 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
             job->replaced_restore = 1;
             application.restore_after_retirement = 0;
         }
+        /* Snapshot the displayed chart before dispatch. The worker only
+         * learns its retained source later, when last_source reads the cursor. */
+        if (explicit_reflow)
+            __android_log_print(ANDROID_LOG_INFO, "IBReader",
+                "reflow requested navigation=%u source_generation=%u surface=%" PRIu64,
+                job->navigation, application.presented.generation, application.presented_epoch);
         application.navigation = job->navigation;
         application.active = job;
         if (!saved && application.presented.block &&
@@ -750,7 +760,7 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
 }
 
 static int enqueue(JNIEnv *e, jstring url_text, int retained, jstring id, jint generation, jstring journal) {
-    return enqueue_read(e, url_text, retained, id, generation, journal, NULL, NULL, NULL);
+    return enqueue_read(e, url_text, retained, id, generation, journal, NULL, NULL, NULL, 0);
 }
 
 /* Only the UI thread selects work. The reader may browse its verified local
@@ -789,7 +799,7 @@ static int recover_read(JNIEnv *e, int restore) {
             if (!strcmp(work.phase, "waiting") &&
                 (ib_shizuku_client_display(&uid) != IB_SHIZUKU_AUTHORIZED || uid != 2000))
                 status = 3;
-            else return !enqueue_read(e, NULL, 0, NULL, 0, NULL, &work, NULL, NULL) ? 4 : 7;
+            else return !enqueue_read(e, NULL, 0, NULL, 0, NULL, &work, NULL, NULL, 0) ? 4 : 7;
         }
     }
     if (restore) {
@@ -835,7 +845,8 @@ Java_org_isomorphisms_ib_ReaderBridge_navigate(JNIEnv *e, jclass type, jstring u
 }
 JNIEXPORT jint JNICALL
 Java_org_isomorphisms_ib_ReaderBridge_restore(JNIEnv *e, jclass type) {
-    (void)type; return enqueue(e, NULL, 1, NULL, 0, NULL);
+    /* Only the checked Reflow button calls this entry. Automatic restores use enqueue. */
+    (void)type; return enqueue_read(e, NULL, IB_READER_RESTORE, NULL, 0, NULL, NULL, NULL, NULL, 1);
 }
 
 JNIEXPORT jint JNICALL
@@ -849,7 +860,7 @@ Java_org_isomorphisms_ib_ReaderBridge_openVerified(JNIEnv *e, jclass type, jstri
                                                  jint generation, jstring journal,
                                                  jstring digest, jstring resolved) {
     (void)type;
-    return digest && resolved ? enqueue_read(e, resolved, 2, id, generation, journal, NULL, digest, NULL) : -1;
+    return digest && resolved ? enqueue_read(e, resolved, 2, id, generation, journal, NULL, digest, NULL, 0) : -1;
 }
 
 JNIEXPORT jint JNICALL
@@ -1732,7 +1743,7 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
         !strcmp(job->work.phase, "refused");
     retire_job(e, job, 1);
     if (deferred_notice) {
-        if (enqueue_read(e, NULL, IB_READER_RESTORE, NULL, 0, NULL, NULL, NULL, deferred_notice) &&
+        if (enqueue_read(e, NULL, IB_READER_RESTORE, NULL, 0, NULL, NULL, NULL, deferred_notice, 0) &&
                 ib_reader_activity_current(e, activity)) {
             jstring reason ← (*e)->NewStringUTF(e, deferred_notice);
             if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);

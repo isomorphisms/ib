@@ -102,12 +102,20 @@ to return. That time cannot exceed the time to frame commit. The main
 Looper serializes renderer calls, so the unnumbered return must belong to
 the matching begin before the timing record. A slow frame for another navigation has no bearing on this measurement.
 
-Reflow has a different order. Storage runs asynchronously and can finish
-before or after the callback. Both records must agree with the new
-retained layout. A failed write alongside a successful one invalidates
-that navigation. This filtered trace checks layout, timing and storage.
-Only the ordinary read checks the full renderer log and frame. Both checks
-cover the collected log interval only.
+The reflow button requests a new navigation for the chart already on
+screen. Before dispatch, IB records the new navigation, the displayed
+source generation and the Activity epoch. The observer compares those
+last two fields with the pre-tap chart checkpoint and presentation.
+The worker must read the same source and the renderer must acknowledge
+it on that surface. The observer then requires a successful return and a
+committed frame for the requested navigation. Reflow reads the retained
+document locally. A redirect or an independent navigation cannot replace it.
+
+The cursor writer runs asynchronously during or after presentation.
+One durable write is required, even when it finishes after the frame.
+A trace that presents only a second navigation fails. Interleaving that
+same second navigation with a complete reflow preserves the requested
+frame time. These checks cover the collected log interval only.
 
 Run the integrated reader workflow on API 29 and 34. Inspect
 `investigation/ordinary.ui`, `ordinary.png`, `ordinary.log`, `ordinary.tsv`
