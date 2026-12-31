@@ -1,0 +1,52 @@
+name: IB Android ICK
+on:
+  workflow_call:
+    inputs:
+      abi:
+        required: true
+        type: string
+    outputs:
+      artifact_id:
+        value: ${{ jobs.compiler.outputs.artifact_id }}
+      artifact_digest:
+        value: ${{ jobs.compiler.outputs.artifact_digest }}
+permissions:
+  contents: read
+jobs:
+  compiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      artifact_id: ${{ steps.archive.outputs.artifact-id }}
+      artifact_digest: ${{ steps.archive.outputs.artifact-digest }}
+    env:
+      ABI: ${{ inputs.abi }}
+    steps:
+      - name: Install the qualification NDK
+        id: ndk
+        shell: sh
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          printf 'path=%s/ndk/27.2.12479018\n' "$ANDROID_HOME" >> "$GITHUB_OUTPUT"
+      # The producer builds on cache miss and reruns qualification on every hit.
+      - name: Build and qualify ICK for Android
+        uses: isomorphisms/ai-ci/ick-android@82cc8716b3feb05a05e5aa7fa0bac7b4db40f8c6
+        with:
+          abi: ${{ inputs.abi }}
+          ndk: ${{ steps.ndk.outputs.path }}
+          fortify-source: '2'
+      - name: Preserve the qualified compiler and executable permissions
+        shell: sh
+        run: |
+          cd "$RUNNER_TEMP/ick-android-$ABI-stage"
+          sha256sum --strict -c qualification/compiler.sha256
+          sha256sum --strict -c qualification/artifacts.sha256
+          tar -czf "$RUNNER_TEMP/ick-android-$ABI-stage.tar.gz" .
+      - id: archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ib-android-ick-${{ inputs.abi }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ick-android-${{ inputs.abi }}-stage.tar.gz
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error

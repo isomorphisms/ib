@@ -97,15 +97,28 @@ proc check_note(ui) {
     END { exit !(notes==1 && !covered) }
   ' "$ui"
 }
-proc empty_source(ui) {
+proc source_field(ui) {
   # Android may expose the hint as the accessibility text of an empty field.
   awk '
     /resource-id="org[.]isomorphisms[.]ib[.]prepaint:id\/reader_input"/ {
       fields++
-      if (/ text="(URL or search terms)?"/ && /enabled="true"/ && !/visible-to-user="false"/) empty++
+      if (/ text="[^"]*"/ && /enabled="true"/ && !/visible-to-user="false"/)
+        state = / text="(URL or search terms)?"/ ? "empty" : "occupied"
     }
-    END {exit !(fields==1 && empty==1)}
+    END {if (fields!=1 || !state) exit 1; print state}
   ' "$ui"
+}
+proc empty_source(ui) {
+  test "$(source_field "$ui")" = empty
+}
+proc clear_source(ui) {
+  # Strict Grease requires one status per command conditional. Decide from
+  # the same field observation used to guard the blank search.
+  var state = $(source_field "$ui")
+  if (state === 'occupied') {
+    shell_user input keyevent KEYCODE_MOVE_END
+    for group in 1 2 3 4 5 6 { shell_user input keyevent 67 67 67 67 67 67 67 67 67 67 }
+  }
 }
 proc check_download(file, task, digest) {
   # The download must identify this task and receipt, not just its URL.
@@ -158,11 +171,20 @@ proc checked_reflow(before, after, generation) {
   awk -v source="$generation" '
     function fail(message) { print "FAIL " message; invalid=1; exit 1 }
     function value(field) { split(field, pieces, "="); return pieces[2] }
-    BEGIN { chart="navigation=" source; original="source_generation=" source }
+    BEGIN { original="source_generation=" source }
     NR==FNR {
-      if ($1=="reader" && $2=="presented" && $3==chart && $4==original &&
-          NF==5 && $5~/^surface=[1-9][0-9]*$/) { surface=$5; charts++ }
-      if ($1=="reader" && $2=="timing" && $3==chart && $4=="retained=0") fresh++
+      # A resumed task keeps its source generation but gets a new navigation.
+      # Earlier retained reads can have the same generation on another surface.
+      if ($1=="reader" && $2=="presented") {
+        latest=$3
+        presentations[$3]++
+        if (NF==5 && $3~/^navigation=[1-9][0-9]*$/ && $4==original && $5~/^surface=[1-9][0-9]*$/)
+          surfaces[$3]=$5
+      }
+      if ($1=="reader" && $2=="timing") {
+        timings[$3]++
+        if ($4=="retained=0" && ($3 in surfaces)) { chart=$3; surface=surfaces[$3]; fresh++ }
+      }
       if ($3~/^navigation=[1-9][0-9]*$/ && value($3)+0>prior) prior=value($3)+0
       next
     }
@@ -170,7 +192,8 @@ proc checked_reflow(before, after, generation) {
     # at the button on the chart that the pre-tap checkpoint selected.
     $1=="reflow" && $2=="requested" {
       if (value($3)+0<=prior) next
-      if (target || charts!=1 || fresh!=1 || NF!=5 || $3!~/^navigation=[1-9][0-9]*$/ ||
+      if (target || fresh!=1 || chart!=latest || presentations[chart]!=1 || timings[chart]!=1 ||
+          NF!=5 || $3!~/^navigation=[1-9][0-9]*$/ ||
           $4!=original || $5!=surface) fail("ambiguous reflow request or wrong chart surface")
       if ($3 in earlier) fail("reflow evidence precedes request")
       target=$3
@@ -486,9 +509,18 @@ if (host) {
   empty_source "$evidence/blank.ui"
   sed 's/text=""/text="URL or search terms"/' "$evidence/blank.ui" > "$evidence/hint.ui"
   empty_source "$evidence/hint.ui"
-  for fault in 's/text=""/text="maple4729"/' 's/reader_input/reader_status/' 'p' {
-    sed "$fault" "$evidence/blank.ui" > "$evidence/nonblank.ui"
-    try { empty_source "$evidence/nonblank.ui" }
+  # Exercise the actual Android branch on the host. Neither empty spelling
+  # may send a key event. No device commands exist in this mode.
+  clear_source "$evidence/blank.ui"
+  clear_source "$evidence/hint.ui"
+  sed 's/text=""/text="maple4729"/' "$evidence/blank.ui" > "$evidence/nonblank.ui"
+  test "$(source_field "$evidence/nonblank.ui")" = occupied
+  try { empty_source "$evidence/nonblank.ui" }
+  test "$[_error.code]" = 1
+  for fault in 's/reader_input/reader_status/' 's/node/node visible-to-user="false"/' \
+      's/enabled="true"/enabled="false"/' 's/text=""//' 'p' {
+    sed "$fault" "$evidence/blank.ui" > "$evidence/invalid-source.ui"
+    try { source_field "$evidence/invalid-source.ui" }
     test "$[_error.code]" = 1
   }
   echo 'PASS visible note and empty Sources field checks reject hidden, ambiguous and changed evidence.'
@@ -521,6 +553,21 @@ if (host) {
     'frame committed navigation=9 request_to_commit_us=50 tap_up_to_commit_us=-1' > "$evidence/after"
   checked_reflow "$evidence/before" "$evidence/after" 8 > "$evidence/reflow.tsv"
   printf 'navigation=9\tsource_generation=8\tsurface=3\trequest_to_commit_us=50\n' | cmp - "$evidence/reflow.tsv"
+  # Recovery can renumber the fresh navigation. The retained surface with
+  # the same generation does not identify the chart selected before the tap.
+  printf '%s\n' 'reader presented navigation=2 source_generation=2 surface=1' \
+    'reader timing navigation=2 retained=1 callback_us=5 request_to_return_us=11' > "$evidence/recovered"
+  sed 's/source_generation=8/source_generation=2/' "$evidence/before" >> "$evidence/recovered"
+  sed 's/source_generation=8/source_generation=2/' "$evidence/after" > "$evidence/recovered-after"
+  checked_reflow "$evidence/recovered" "$evidence/recovered-after" 2 > "$evidence/recovered.tsv"
+  sed 's/source_generation=8/source_generation=2/' "$evidence/reflow.tsv" | cmp - "$evidence/recovered.tsv"
+  for fault in '2s/retained=1/retained=0/' '3p' '4p' '4s/navigation=8/navigation=7/' \
+               '3s/surface=3/surface=1/' '1h; 4G' {
+    sed "$fault" "$evidence/recovered" > "$evidence/bad-before"
+    try { checked_reflow "$evidence/bad-before" "$evidence/recovered-after" 2 > "$evidence/rejection" }
+    test "$[_error.code]" = 1
+    rg -qxF 'FAIL ambiguous reflow request or wrong chart surface' "$evidence/rejection"
+  }
   # The cursor writer can finish before presentation or after the frame.
   for order in '4h; 4d; 5H; 5d; 6H; 6d; 7G' '7h; 7d; 8G' '2{p; s/pass=1/pass=2/;}' {
     sed "$order" "$evidence/after" > "$evidence/ordered"
@@ -1072,10 +1119,7 @@ proc enter_source(label, url) {
   tap_history "$label.reader" "resource-id=\"$app:id/sources_button\""
   sample_ui "$label.sources"
   tap_history "$label.sources" "resource-id=\"$app:id/reader_input\""
-  if ! rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/$label.sources.ui" | rg -q -F 'text=""' {
-    shell_user input keyevent KEYCODE_MOVE_END
-    for group in 1 2 3 4 5 6 { shell_user input keyevent 67 67 67 67 67 67 67 67 67 67 }
-  }
+  clear_source "$evidence/$label.sources.ui"
   shell_user input text "$url"
   close_keyboard "$label"
   sample_ui "$label"
@@ -1220,7 +1264,8 @@ var prior_visits = int($(wc -c < "$following/reader-visits"))
 # The ordered writer publishes the cursor before appending the visit.
 for attempt in @(seq 1 80) {
   device exec-out cat "$arena/reader-visits" > "$evidence/download.visits"
-  if test "$(wc -c < "$evidence/download.visits")" = "$[prior_visits + 2048]" { break }
+  var observed_bytes = int($(wc -c < "$evidence/download.visits"))
+  if (observed_bytes === prior_visits + 2048) { break }
   sleep 0.1
 }
 test "$(wc -c < "$evidence/download.visits")" = "$[prior_visits + 2048]"
