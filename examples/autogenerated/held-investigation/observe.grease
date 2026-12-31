@@ -132,10 +132,17 @@ proc checked_reflow(before, after, generation) {
       if (value($3)+0<=prior) next
       if (target || charts!=1 || fresh!=1 || NF!=5 || $3!~/^navigation=[1-9][0-9]*$/ ||
           $4!=original || $5!=surface) fail("ambiguous reflow request or wrong chart surface")
+      if ($3 in earlier) fail("reflow evidence precedes request")
       target=$3
       next
     }
-    !target { next }
+    # The target is unknown until the request. Remember only the navigation
+    # of earlier observations so unrelated reads can still finish here.
+    !target {
+      if ($3~/^navigation=/) earlier[$3]=1
+      if ($3=="callback" && $4=="begin") earlier[$5]=1
+      next
+    }
     $1=="checked" && $2=="renderer" && $3=="callback" && $4=="begin" {
       if (began && !shown) fail("overlapping reflow callbacks")
       if ($5!=target) next
@@ -462,6 +469,18 @@ if (host) {
   test "$[_error.code]" = 1
   sed "7r $evidence/other" "$evidence/after" > "$evidence/interleaved"
   checked_reflow "$evidence/before" "$evidence/interleaved" 8 | cmp - "$evidence/reflow.tsv"
+  cat "$evidence/other" "$evidence/after" > "$evidence/ordered"
+  checked_reflow "$evidence/before" "$evidence/ordered" 8 | cmp - "$evidence/reflow.tsv"
+  # Keep the complete successful trace after each contradictory observation.
+  for early in 'retained storage navigation=9 durable=0 storage_us=100' \
+               'frame committed navigation=9 request_to_commit_us=2200000 tap_up_to_commit_us=-1' \
+               'checked renderer callback begin navigation=9 source_generation=8' {
+    printf '%s\n' "$early" > "$evidence/bad-timing"
+    cat "$evidence/after" >> "$evidence/bad-timing"
+    try { checked_reflow "$evidence/before" "$evidence/bad-timing" 8 > "$evidence/rejection" }
+    test "$[_error.code]" = 1
+    rg -qxF 'FAIL reflow evidence precedes request' "$evidence/rejection"
+  }
   sed '6s/callback_us=7/callback_us=32/' "$evidence/after" > "$evidence/bad-timing"
   try { checked_reflow "$evidence/before" "$evidence/bad-timing" 8 > "$evidence/rejection" }
   test "$[_error.code]" = 1
