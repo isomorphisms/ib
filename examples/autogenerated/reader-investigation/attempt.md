@@ -53,3 +53,34 @@ held-investigation observer drives the installed APK through the pinned
 Android lifecycle test and the protected HTTP fixture. Only that run can
 establish Binder, Shizuku and WebView behavior on Android. C67 qualification
 requires separate physical evidence.
+
+## Restart with a waiting, zero-attempt read
+
+Run `waiting/verify.grease` with the same absolute paths as this directory's
+`verify.grease`, inserting a clean second IB worktree at
+`2fc21a5a8df9344ff84903a942f0e8fbcdf9f1e2` immediately after the candidate
+worktree. Set `IB_GREASE` to the absolute path of the same Grease executable.
+Use the integrated reader workflow's pinned Idriç frontend, AppendFAT checkout
+and qualified host ICK. Supply a new evidence directory.
+
+The host compiles the two original `receive_reader_action` bodies and
+worker decisions with instrumented view and permission bindings. Each
+`navigate` event sends the handler's URL to the existing C driver and gets
+the real checkpoint planner's result. The adapter uses a synthetic response,
+never a live URL. Both native input sets must match. The old process exits
+with a waiting task, zero dispatches and a refused second tap. The parent
+reopens the same directory. It checks that a different draft cannot displace
+the saved task, resumes the original exactly once, then tries a fresh pair
+of blocked taps followed by one authorized tap. Previous source bytes and
+the history head are checked throughout. The test exercises both complete
+URL schemes and the unqualified double-slash fragment.
+
+The independent status probes check which field each action updates. They
+do not infer tap order or that a draft identifies a saved task. A final
+control removes the actual return to Reader. Dispatch and byte checks must
+still pass while the missing view selection fails. The unchanged older
+handler must separately fail the new permission gate.
+
+This is a host test. The parent explicitly invokes recovery. Android
+installation, callback scheduling, Binder, network activity, real visit
+creation, layout, frame timing and visible pixels require separate evidence.
