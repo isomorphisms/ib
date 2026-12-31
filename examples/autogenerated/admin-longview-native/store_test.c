@@ -145,6 +145,32 @@ int main(int argc, char **argv) {
     require(unlink(tasks) == 0 && rename(saved_tasks, tasks) == 0, "restore owned descendant fixture");
     require(ib_longview_store_open(&store, trusted) == 0, "recovery after descendant refusal");
     current(&store, second);
+    require(ib_longview_store_commit(&store, "task-2", "tab-2", "nav-2",
+        (const unsigned char *)first, strlen(first), 1) == 0, "second selection");
+    const char lookup[] ← "IBLV1\ntask-2\ntab-2\n";
+    require(ib_longview_store_commit(&store, "task-1", "tab-1", "navigation-1",
+        (const unsigned char *)first, strlen(first), 0) == -1 && contents(task_record, second),
+        "stale checkpoint cannot select the old task");
+    require(ib_longview_store_select(&store, "task-1", "tab-1", "nav-2",
+        (const unsigned char *)second, strlen(second)) == -1 && contents(selector, lookup),
+        "wrong navigation leaves lookup selected");
+    put(history, "IBLH1\nnavigation\tnavigation-1");
+    require(!ib_longview_store_matches(&store, "task-1", "tab-1", "navigation-1",
+        (const unsigned char *)second, strlen(second)), "torn candidate rejected before live detach");
+    require(ib_longview_store_select(&store, "task-1", "tab-1", "navigation-1",
+        (const unsigned char *)second, strlen(second)) == -1 && contents(selector, lookup),
+        "torn candidate history leaves lookup selected");
+    put(history, "IBLH1\nnavigation\tnavigation-1\n");
+    require(rename(task_record, backup) == 0 && symlink(sentinel, task_record) == 0,
+        "replace candidate after discovery");
+    require(ib_longview_store_select(&store, "task-1", "tab-1", "navigation-1",
+        (const unsigned char *)second, strlen(second)) == -1 && contents(selector, lookup) &&
+        contents(sentinel, "OUTSIDE UNCHANGED\n"), "linked candidate cannot replace the lookup");
+    require(unlink(task_record) == 0 && rename(backup, task_record) == 0, "restore candidate");
+    require(ib_longview_store_select(&store, "task-1", "tab-1", "navigation-1",
+        (const unsigned char *)second, strlen(second)) == 0 && contents(selector, selected) &&
+        contents(history, "IBLH1\nnavigation\tnavigation-1\n"), "reselection preserves history");
+    current(&store, second);
     ib_longview_store_close(&store);
     printf("PASS %u kernel store checks; checked record semantics and Android remain separate\n", checks);
     return 0;

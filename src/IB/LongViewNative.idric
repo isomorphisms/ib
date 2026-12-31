@@ -281,6 +281,18 @@ field encoded selected = case read_record encoded of
   Nothing ⇒ ""
   Just task ⇒ field_value task selected
 
+-- A journal belongs to a task, even when two pages share a neutral origin.
+-- The abbreviated identity is only a label. Selection uses the full record.
+export
+pending_review_label : Text → Text → Text
+pending_review_label journal_task encoded = case read_record encoded of
+  Nothing ⇒ ""
+  Just task ⇒
+    if journal_task ≟ identity_text task.task_identity
+      then "Review task " ++ pack (take 8 (unpack journal_task)) ++
+        " · needs verification\n" ++ field_value task 3
+      else ""
+
 counter_value : LongViewTask → Int32 → Int32
 counter_value task 0 = cast task.host_generation
 counter_value task 1 = cast task.activity_generation

@@ -97,6 +97,15 @@ check_semantics = do
   let initial = start_record "task-1" "tab-1" "navigation-1" "host-1"
         "https://admin.example/credentials?code=SYNTHETIC_ONLY#one-time"
   check "initial record exactly excludes path query fragment and one-time value" (initial ≟ expected_initial)
+  let lookup = start_record "task-2" "tab-2" "navigation-2" "host-1" "https://admin.example/lookup"
+  check "review binds the journal to the full task identity even at the same origin"
+    (pending_review_label "task-1" initial ≟ "Review task task-1 · needs verification\nhttps://admin.example/" &&
+     pending_review_label "task-1" lookup ≟ "" &&
+     pending_review_label "task-1" (initial ++ "extra") ≟ "")
+  let first = start_record "abcdefgh1" "tab-1" "navigation-1" "host-1" "https://admin.example/"
+  check "a matching display prefix cannot authorize a different journal"
+    (pending_review_label "abcdefgh2" first ≟ "" &&
+     pending_review_label "abcdefgh1" first ≟ "Review task abcdefgh · needs verification\nhttps://admin.example/")
   check "initial task has no renderer or authentication evidence"
     (same_task initial && field initial 5 ≟ "" && field initial 7 ≟ "not-proven" && counter initial 2 ≟ 0)
   check "exact ordinary origin remains distinguishable"

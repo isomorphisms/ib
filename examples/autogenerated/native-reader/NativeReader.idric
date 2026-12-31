@@ -132,6 +132,8 @@ detach_reader_host : ActivityReference → PrimIO ()
 open_protected_page : ActivityReference → Text → PrimIO Int32
 %foreign "dex:static:Lorg/isomorphisms/ib/LongViewBridge;:reopen:(Landroid/app/Activity;)I"
 reopen_protected_page : ActivityReference → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/LongViewBridge;:review:(Landroid/app/Activity;Landroid/view/View;)V"
+review_protected_change : ActivityReference → ViewReference → PrimIO ()
 %foreign "dex:static:Lorg/isomorphisms/ib/LongViewBridge;:resume:(Landroid/app/Activity;)I"
 resume_protected_page : ActivityReference → PrimIO Int32
 %foreign "dex:static:Lorg/isomorphisms/ib/LongViewBridge;:hide:(Landroid/app/Activity;)V"
@@ -216,6 +218,10 @@ protected_open_button : Int32
 protected_open_button = 2130903058
 protected_resume_button : Int32
 protected_resume_button = 2130903059
+protected_pending_button : Int32
+protected_pending_button = 2130903079
+protected_next_button : Int32
+protected_next_button = 2130903080
 origin_button : Int32
 origin_button = 2130903077
 
@@ -245,6 +251,10 @@ longview_observe encoded kind task tab navigation host renderer host_generation 
 %export "dex:longview_field"
 longview_field : Text → Int32 → Text
 longview_field encoded selected = IB.LongViewNative.field encoded selected
+
+%export "dex:longview_review_label"
+longview_review_label : Text → Text → Text
+longview_review_label task encoded = pending_review_label task encoded
 
 %export "dex:longview_counter"
 longview_counter : Text → Int32 → Int32
@@ -1192,6 +1202,8 @@ receive_reader_action activity clicked = do
     then primIO (chart_action activity identity)
     else if identity >= 15794176 && identity < 15794304
     then open_workbench_source activity clicked (identity - 15794176)
+    else if identity ≟ protected_pending_button || identity ≟ protected_next_button
+    then primIO (review_protected_change activity clicked)
     else if identity ≟ 2130903066 then search_visits activity 0
     else if identity ≟ 2130903067 then search_visits activity 1
     else if identity ≟ 2130903078 then search_visits activity 2

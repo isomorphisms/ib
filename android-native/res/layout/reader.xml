@@ -61,6 +61,16 @@
             android:layout_height="48dp" android:text="Resume protected page" android:onClick="onClick"
             android:textColor="#F4F4F4" />
     </LinearLayout>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:gravity="center_vertical">
+        <Button android:id="@id/protected_pending_button" android:layout_width="0dp"
+            android:layout_weight="1" android:layout_height="wrap_content" android:minHeight="48dp"
+            android:maxLines="3" android:ellipsize="end" android:textAllCaps="false"
+            android:onClick="onClick" android:saveEnabled="false" android:visibility="gone" />
+        <Button android:id="@id/protected_next_button" android:layout_width="wrap_content"
+            android:layout_height="48dp" android:text="Next" android:contentDescription="Next pending task"
+            android:onClick="onClick" android:saveEnabled="false" android:visibility="gone" />
+    </LinearLayout>
     <TextView android:id="@id/protected_status" android:layout_width="match_parent"
         android:layout_height="wrap_content" android:textSize="14sp" android:textColor="#B4B4B4"
         android:paddingHorizontal="16dp" android:paddingBottom="8dp" android:visibility="gone"

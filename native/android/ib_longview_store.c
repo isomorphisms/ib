@@ -146,6 +146,20 @@ static int parse_selector(unsigned char *bytes, char *task, char *tab) {
     return 0;
 }
 
+int ib_longview_store_read_task(ib_longview_store *store, const char *task,
+    unsigned char record[IB_LONGVIEW_RECORD_CAP + 1U], size_t *record_bytes) {
+    if (!store || store->tasks < 0 || !safe_identity(task) || !record || !record_bytes) {
+        errno ← EINVAL; return -1;
+    }
+    int fd ← child_directory(store->tasks, task, 0, NULL);
+    if (fd < 0) return -1;
+    int result ← read_file(fd, "task.txt", record, IB_LONGVIEW_RECORD_CAP + 1U, record_bytes);
+    if (close(fd) != 0) return -1;
+    return result;
+}
+
+static int read_tab(ib_longview_store *store, const char *task, const char *tab, char *navigation);
+
 int ib_longview_store_read(ib_longview_store *store,
     char task[IB_LONGVIEW_ID_CAP + 1U], char tab[IB_LONGVIEW_ID_CAP + 1U],
     char navigation[IB_LONGVIEW_ID_CAP + 1U],
@@ -163,13 +177,16 @@ int ib_longview_store_read(ib_longview_store *store,
         return -1;
     }
     if (parse_selector(selector, task, tab) != 0) { errno ← EINVAL; return -1; }
-    int task_fd ← child_directory(store->tasks, task, 0, NULL);
+    if (ib_longview_store_read_task(store, task, record, record_bytes) != 0) return -1;
+    return read_tab(store, task, tab, navigation);
+}
+
+static int read_tab(ib_longview_store *store, const char *task, const char *tab, char *navigation) {
     int tab_fd ← child_directory(store->tabs, tab, 0, NULL);
-    int ok ← task_fd >= 0 && tab_fd >= 0;
+    int ok ← tab_fd >= 0;
     unsigned char tab_record[256], history[128];
     size_t tab_length ← 0, history_length ← 0;
-    if (ok) ok ← read_file(task_fd, "task.txt", record, IB_LONGVIEW_RECORD_CAP + 1U, record_bytes) == 0 &&
-        read_file(tab_fd, "tab.txt", tab_record, sizeof(tab_record), &tab_length) == 0 &&
+    if (ok) ok ← read_file(tab_fd, "tab.txt", tab_record, sizeof(tab_record), &tab_length) == 0 &&
         read_file(tab_fd, "history.log", history, sizeof(history), &history_length) == 0;
     if (ok) {
         char expected[256];
@@ -186,7 +203,6 @@ int ib_longview_store_read(ib_longview_store *store,
             ok ← count > 0 && (size_t)count == history_length && memcmp(history, expected, history_length) == 0;
         }
     }
-    if (task_fd >= 0) close(task_fd);
     if (tab_fd >= 0) close(tab_fd);
     if (!ok) { errno ← EINVAL; return -1; }
     return 0;
@@ -235,6 +251,38 @@ static int replace_file(int directory, const char *name, const unsigned char *by
     return fsync(directory);
 }
 
+static int publish_selector(ib_longview_store *store, const char *task, const char *tab) {
+    char text[160];
+    int count ← snprintf(text, sizeof(text), "IBLV1\n%s\n%s\n", task, tab);
+    if (count < 1 || (size_t)count >= sizeof(text)) { errno ← EINVAL; return -1; }
+    return replace_file(store->state, "longview-current", (const unsigned char *)text, (size_t)count);
+}
+
+int ib_longview_store_matches(ib_longview_store *store, const char *task, const char *tab,
+    const char *navigation, const unsigned char *record, size_t record_bytes) {
+    char observed[IB_LONGVIEW_ID_CAP + 1U];
+    unsigned char bytes[IB_LONGVIEW_RECORD_CAP + 1U];
+    size_t length ← 0;
+    return safe_identity(task) && safe_identity(tab) && safe_identity(navigation) &&
+        record && record_bytes && record_bytes <= IB_LONGVIEW_RECORD_CAP &&
+        ib_longview_store_read_task(store, task, bytes, &length) == 0 &&
+        length == record_bytes && !memcmp(bytes, record, length) &&
+        read_tab(store, task, tab, observed) == 0 && !strcmp(navigation, observed);
+}
+
+int ib_longview_store_select(ib_longview_store *store, const char *task, const char *tab,
+    const char *navigation, const unsigned char *record, size_t record_bytes) {
+    char current[IB_LONGVIEW_ID_CAP + 1U], current_tab[IB_LONGVIEW_ID_CAP + 1U];
+    char observed[IB_LONGVIEW_ID_CAP + 1U];
+    unsigned char bytes[IB_LONGVIEW_RECORD_CAP + 1U];
+    size_t length ← 0;
+    if (ib_longview_store_read(store, current, current_tab, observed, bytes, &length) != 0 ||
+        !ib_longview_store_matches(store, task, tab, navigation, record, record_bytes)) {
+        errno ← EINVAL; return -1;
+    }
+    return publish_selector(store, task, tab);
+}
+
 int ib_longview_store_commit(ib_longview_store *store, const char *task, const char *tab,
     const char *navigation, const unsigned char *record, size_t record_bytes, int new_selection) {
     if (!store || store->tabs < 0 || !safe_identity(task) || !safe_identity(tab) ||
@@ -264,9 +312,7 @@ int ib_longview_store_commit(ib_longview_store *store, const char *task, const c
         count ← snprintf(text, sizeof(text), "IBLH1\nnavigation\t%s\n", navigation);
         if (ok) ok ← count > 0 && (size_t)count < sizeof(text) &&
             replace_file(tab_fd, "history.log", (const unsigned char *)text, (size_t)count) == 0;
-        count ← snprintf(text, sizeof(text), "IBLV1\n%s\n%s\n", task, tab);
-        if (ok) ok ← count > 0 && (size_t)count < sizeof(text) &&
-            replace_file(store->state, "longview-current", (const unsigned char *)text, (size_t)count) == 0;
+        if (ok) ok ← publish_selector(store, task, tab) == 0;
     }
     if (task_fd >= 0) close(task_fd);
     if (tab_fd >= 0) close(tab_fd);

@@ -22,6 +22,8 @@
 #define LV_PANEL 0x7f030014
 #define LV_STATUS 0x7f030015
 #define LV_WEBVIEW 0x7f030016
+#define LV_PENDING 0x7f030027
+#define LV_NEXT 0x7f030028
 #define LV_READER_SCROLL 2130903054
 #define LV_GOOGLE_PANEL 2130903052
 #define LV_SOURCES_PANEL 2130903042
@@ -39,12 +41,13 @@ static struct {
     jint document_epoch;
     int64_t requested_at, document_at;
     char host[49];
+    char pending_task[IB_ADMIN_TASK_CAP + 1];
     ib_longview_store store;
     jweak activity;
     jobject browser, refused;
-    jstring record, started_url;
+    jstring record, started_url, pending_record;
     jclass generated, client, timing, recovery;
-    jmethodID start, open, attach, observe, field, counter, read_method;
+    jmethodID start, open, attach, observe, field, counter, read_method, review_label;
 } protected_view ← { .store ← { -1, -1, -1 } };
 
 /* Interception runs on a WebView worker. Borrow the global WebView reference
@@ -57,13 +60,17 @@ static struct {
     int failed;
 } web_actions ← { .mutex ← PTHREAD_MUTEX_INITIALIZER, .action ← { .directory_fd ← -1 } };
 
-static int lv_open_actions(const char *task) {
+/* Swap only after the previous WebView was revoked and the new selector
+ * was published. Discovery must never replace the live interception state. */
+static void lv_install_actions(ib_admin_transaction *prepared) {
     pthread_mutex_lock(&web_actions.mutex);
     ib_admin_close(&web_actions.action);
-    int ok ← ib_admin_open_at(&web_actions.action, protected_view.store.state, task) == 0;
-    web_actions.failed ← !ok;
+    web_actions.failed ← !prepared;
+    if (prepared) {
+        web_actions.action ← *prepared;
+        prepared->directory_fd ← -1;
+    }
     pthread_mutex_unlock(&web_actions.mutex);
-    return ok;
 }
 
 static int lv_unresolved(void) {
@@ -154,18 +161,25 @@ static void lv_visibility(JNIEnv *env, jobject view, jint value) {
     if (view && set) (*env)->CallVoidMethod(env, view, set, value);
 }
 
+static jstring lv_field(JNIEnv *env, jstring record, jint field);
+
 static void lv_status(JNIEnv *env, const char *message) {
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     char warning[256];
     pthread_mutex_lock(&web_actions.mutex);
-    if (web_actions.failed) message ← "Protected change log unavailable. Automatic recovery stopped. Check the site before trying again.";
-    else if (web_actions.action.directory_fd >= 0 && ib_admin_unresolved(&web_actions.action)) {
+    int failed ← web_actions.failed;
+    unsigned revision ← web_actions.action.directory_fd >= 0 && ib_admin_unresolved(&web_actions.action) ?
+        web_actions.action.revision : 0;
+    pthread_mutex_unlock(&web_actions.mutex);
+    if (failed) message ← "Protected change log unavailable. Automatic recovery stopped. Check the site before trying again.";
+    else if (revision) {
+        char task[IB_ADMIN_TASK_CAP + 1] ← "";
+        (void)lv_ascii(env, lv_field(env, protected_view.record, 0), task, sizeof(task));
         snprintf(warning, sizeof(warning),
-            "Protected change #%u unresolved. Check the site before repeating it. IB will not resubmit.",
-            web_actions.action.revision);
+            "Protected change #%u unresolved. Task %.8s. Check the site before repeating it. IB will not resubmit.",
+            revision, task);
         message ← warning;
     }
-    pthread_mutex_unlock(&web_actions.mutex);
     jobject activity ← lv_activity(env);
     jobject view ← lv_view(env, activity, LV_STATUS);
     jmethodID set ← lv_method(env, "android/widget/TextView", "setText", "(Ljava/lang/CharSequence;)V");
@@ -233,6 +247,21 @@ static jstring lv_text(JNIEnv *env, const unsigned char *bytes, size_t length) {
     return text;
 }
 
+/* In particular, a failed rename and a failed sync after rename have
+ * different consequences. Only retain the old binding if it still matches. */
+static int lv_still_selected(JNIEnv *env) {
+    char task[IB_LONGVIEW_ID_CAP + 1U], tab[IB_LONGVIEW_ID_CAP + 1U], navigation[IB_LONGVIEW_ID_CAP + 1U];
+    unsigned char disk[IB_LONGVIEW_RECORD_CAP + 1U], memory[IB_LONGVIEW_RECORD_CAP + 1U];
+    size_t used ← 0, length ← 0;
+    char actual[IB_LONGVIEW_ID_CAP + 1U];
+    jstring record ← protected_view.record;
+    return record && ib_longview_store_read(&protected_view.store, task, tab, navigation, disk, &used) == 0 &&
+        lv_utf8(env, record, memory, &length) == 0 && length == used && !memcmp(disk, memory, length) &&
+        lv_ascii(env, lv_field(env, record, 0), actual, sizeof(actual)) && !strcmp(actual, task) &&
+        lv_ascii(env, lv_field(env, record, 1), actual, sizeof(actual)) && !strcmp(actual, tab) &&
+        lv_ascii(env, lv_field(env, record, 2), actual, sizeof(actual)) && !strcmp(actual, navigation);
+}
+
 static int lv_save(JNIEnv *env, jstring next, int initial) {
     if (!lv_nonempty(env, next) || lv_counter(env, next, 0) < 1) return -1;
     char task[IB_LONGVIEW_ID_CAP + 1U], tab[IB_LONGVIEW_ID_CAP + 1U], navigation[IB_LONGVIEW_ID_CAP + 1U];
@@ -252,7 +281,7 @@ static int lv_save(JNIEnv *env, jstring next, int initial) {
         protected_view.record ← retained;
     } else {
         if (retained) (*env)->DeleteGlobalRef(env, retained);
-        protected_view.broken ← 1;
+        protected_view.broken ← !initial || !lv_still_selected(env);
     }
     lv_event(env, 4, ok ? 0 : 1, lv_elapsed(started));
     return ok ? 0 : -1;
@@ -312,7 +341,9 @@ static int lv_setup(JNIEnv *env, jobject activity) {
         "(Ljava/lang/String;I)Ljava/lang/String;") : NULL;
     protected_view.counter ← protected_view.field ? (*env)->GetStaticMethodID(env, generated, "longview_counter",
         "(Ljava/lang/String;I)I") : NULL;
-    protected_view.read_method ← protected_view.counter ? (*env)->GetStaticMethodID(env, generated, "longview_read_method",
+    protected_view.review_label ← protected_view.counter ? (*env)->GetStaticMethodID(env, generated, "longview_review_label",
+        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") : NULL;
+    protected_view.read_method ← protected_view.review_label ? (*env)->GetStaticMethodID(env, generated, "longview_read_method",
         "(Ljava/lang/String;)I") : NULL;
     jclass client ← protected_view.read_method ? (*env)->FindClass(env, "org/isomorphisms/ib/LongViewClient") : NULL;
     jclass timing ← client ? (*env)->FindClass(env, "org/isomorphisms/ib/LongViewTimingCallback") : NULL;
@@ -351,7 +382,14 @@ static int lv_setup(JNIEnv *env, jobject activity) {
                 lv_ascii(env, lv_field(env, decoded, 1), actual, sizeof(actual)) && !strcmp(actual, tab) &&
                 lv_ascii(env, lv_field(env, decoded, 2), actual, sizeof(actual)) && !strcmp(actual, navigation);
             if (ok) protected_view.record ← (*env)->NewGlobalRef(env, decoded);
-            ok ← ok && protected_view.record && lv_open_actions(task);
+            ok ← ok && protected_view.record;
+            if (ok) {
+                /* A missing/damaged selected journal blocks its own renderer.
+                 * Other intact journals can still be inspected and selected. */
+                ib_admin_transaction current;
+                lv_install_actions(ib_admin_recover_at(&current, protected_view.store.state, task) == 0 ?
+                    &current : NULL);
+            }
         } else ok ← found == 1;
     }
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok ← 0; }
@@ -562,8 +600,13 @@ static int lv_legacy_webview_layer(JNIEnv *env, jclass web_type, jobject browser
 static int lv_start_renderer(JNIEnv *env, jobject activity, jstring url) {
     if (protected_view.broken || protected_view.browser || !lv_allowed(env, url)) return -1;
     char task[IB_ADMIN_TASK_CAP + 1];
+    ib_admin_transaction current;
     if (!lv_ascii(env, lv_field(env, protected_view.record, 0), task, sizeof(task)) ||
-        !lv_open_actions(task)) return -1;
+        ib_admin_recover_at(&current, protected_view.store.state, task) != 0) {
+        lv_install_actions(NULL);
+        return -1;
+    }
+    lv_install_actions(&current);
     char renderer[49];
     if (lv_random(renderer) != 0) return -1;
     jstring renderer_id ← (*env)->NewStringUTF(env, renderer);
@@ -640,6 +683,116 @@ static int lv_open_host(JNIEnv *env) {
     return 0;
 }
 
+/* The selector describes the foreground task only. Rebuild the other-task
+ * control from the existing journals, including pre-upgrade tasks. Retain
+ * only the one checked record displayed, never another attached renderer. */
+static void lv_pending(JNIEnv *env, jobject activity, int advance) {
+    char selected[IB_ADMIN_TASK_CAP + 1], task[IB_ADMIN_TASK_CAP + 1] ← "";
+    unsigned count ← 0;
+    int scan ← 0;
+    if (protected_view.record) {
+        scan ← lv_ascii(env, lv_field(env, protected_view.record, 0), selected, sizeof(selected)) ?
+            ib_admin_next_unresolved_at(protected_view.store.state, selected,
+                advance ? protected_view.pending_task : "", task, &count) : -1;
+    }
+    if (protected_view.pending_record) (*env)->DeleteGlobalRef(env, protected_view.pending_record);
+    protected_view.pending_record ← NULL;
+    strcpy(protected_view.pending_task, task);
+    jobject button ← lv_view(env, activity, LV_PENDING);
+    jobject next ← lv_view(env, activity, LV_NEXT);
+    lv_visibility(env, next, count > 1 ? 0 : 8);
+    if (!count && !scan) { lv_visibility(env, button, 8); return; }
+    jstring label ← NULL;
+    unsigned char bytes[IB_LONGVIEW_RECORD_CAP + 1U];
+    size_t length ← 0;
+    if (count && ib_longview_store_read_task(&protected_view.store, task, bytes, &length) == 0) {
+        jstring decoded ← lv_text(env, bytes, length);
+        jstring key ← decoded ? (*env)->NewStringUTF(env, task) : NULL;
+        label ← key ? (*env)->CallStaticObjectMethod(env, protected_view.generated,
+            protected_view.review_label, key, decoded) : NULL;
+        if (lv_nonempty(env, label)) protected_view.pending_record ← (*env)->NewGlobalRef(env, decoded);
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (!protected_view.pending_record) {
+        char warning[128];
+        if (count) snprintf(warning, sizeof(warning), "Task %.8s needs verification. Record unavailable.", task);
+        label ← (*env)->NewStringUTF(env, count ? warning : "Unable to check other protected tasks.");
+    } else if (scan) {
+        jmethodID concat ← lv_method(env, "java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;");
+        jstring suffix ← (*env)->NewStringUTF(env, " (some journals unavailable)");
+        if (concat && suffix) label ← (*env)->CallObjectMethod(env, label, concat, suffix);
+    }
+    jmethodID set ← lv_method(env, "android/widget/TextView", "setText", "(Ljava/lang/CharSequence;)V");
+    if (button && set && label) (*env)->CallVoidMethod(env, button, set, label);
+    jmethodID enable ← lv_method(env, "android/view/View", "setEnabled", "(Z)V");
+    if (button && enable) (*env)->CallVoidMethod(env, button, enable, (jboolean)(protected_view.pending_record != NULL));
+    lv_visibility(env, button, 0);
+}
+
+static void lv_leave_renderer(JNIEnv *env, jobject activity) {
+    lv_destroy_browser(env);
+    if (protected_view.visible) lv_surfaces(env, activity, 0);
+    protected_view.visible ← 0;
+}
+
+/* Explicit offline selection. Revalidate the displayed bytes, identities,
+ * tab, history and outstanding journal before handing over the binding.
+ * Resume is a separate user action and the only path here to the network. */
+static int lv_select_pending(JNIEnv *env, jobject activity) {
+    jstring record ← protected_view.pending_record;
+    char tab[IB_LONGVIEW_ID_CAP + 1U], navigation[IB_LONGVIEW_ID_CAP + 1U];
+    const char *task ← protected_view.pending_task;
+    unsigned char bytes[IB_LONGVIEW_RECORD_CAP + 1U];
+    size_t length ← 0;
+    ib_admin_transaction candidate;
+    if (!record || !lv_ascii(env, lv_field(env, record, 1), tab, sizeof(tab)) ||
+        !lv_ascii(env, lv_field(env, record, 2), navigation, sizeof(navigation)) ||
+        lv_utf8(env, record, bytes, &length) != 0 ||
+        !ib_longview_store_matches(&protected_view.store, task, tab, navigation, bytes, length) ||
+        ib_admin_recover_at(&candidate, protected_view.store.state, task) != 0) return -1;
+    if (!ib_admin_unresolved(&candidate) || lv_record_loss(env) != 0) {
+        ib_admin_close(&candidate);
+        return -1;
+    }
+    lv_leave_renderer(env, activity);
+    if (ib_longview_store_select(&protected_view.store, task, tab, navigation, bytes, length) != 0) {
+        ib_admin_close(&candidate);
+        protected_view.broken ← !lv_still_selected(env);
+        return -1;
+    }
+    (*env)->DeleteGlobalRef(env, protected_view.record);
+    protected_view.record ← record;
+    protected_view.pending_record ← NULL;
+    protected_view.opened ← 0;
+    protected_view.replacements ← 0;
+    lv_install_actions(&candidate);
+    lv_visibility(env, lv_view(env, activity, LV_SOURCES_PANEL), 8);
+    return 0;
+}
+
+JNIEXPORT void JNICALL
+Java_org_isomorphisms_ib_LongViewBridge_review(JNIEnv *env, jclass type, jobject activity, jobject clicked) {
+    (void)type;
+    if ((*env)->PushLocalFrame(env, 96) != 0) return;
+    if (clicked && lv_main_thread(env) && !protected_view.broken && protected_view.activity &&
+        (*env)->IsSameObject(env, activity, protected_view.activity)) {
+        if ((*env)->IsSameObject(env, clicked, lv_view(env, activity, LV_NEXT))) {
+            lv_pending(env, activity, 1);
+        } else if (protected_view.pending_record &&
+                   (*env)->IsSameObject(env, clicked, lv_view(env, activity, LV_PENDING))) {
+            int result ← lv_select_pending(env, activity);
+            if (protected_view.broken) lv_failure(env);
+            else {
+                lv_status(env, result == 0 ? "Protected change awaiting verification." :
+                    "Unable to select that protected task. Check the site before trying again.");
+                lv_pending(env, activity, 0);
+            }
+        }
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+}
+
 JNIEXPORT jint JNICALL
 Java_org_isomorphisms_ib_LongViewBridge_open(JNIEnv *env, jclass type, jobject activity, jstring url) {
     (void)type;
@@ -655,16 +808,27 @@ Java_org_isomorphisms_ib_LongViewBridge_open(JNIEnv *env, jclass type, jobject a
             protected_view.generated, protected_view.start, task_id, tab_id, navigation_id, host_id, url) : NULL;
         ok ← lv_nonempty(env, next);
     }
+    int admitted ← ok;
     if (ok) {
-        ok ← lv_record_loss(env) == 0;
-        lv_destroy_browser(env);
-        if (ok) ok ← lv_save(env, next, 1) == 0;
-        protected_view.opened ← ok;
-        protected_view.replacements ← 0;
-        if (ok) ok ← lv_start_renderer(env, activity, url) == 0;
+        ib_admin_transaction candidate ← { .directory_fd ← -1 };
+        ok ← ib_admin_open_at(&candidate, protected_view.store.state, task) == 0 &&
+            !candidate.revision && lv_record_loss(env) == 0;
+        if (ok) {
+            lv_leave_renderer(env, activity);
+            ok ← lv_save(env, next, 1) == 0;
+        }
+        if (ok) {
+            lv_install_actions(&candidate);
+            protected_view.opened ← 1;
+            protected_view.replacements ← 0;
+            lv_pending(env, activity, 0);
+            ok ← lv_start_renderer(env, activity, url) == 0;
+        }
+        ib_admin_close(&candidate);
     }
     if (!ok) {
         if (protected_view.broken) lv_failure(env);
+        else if (admitted) lv_status(env, "Could not open the protected page. Check the saved task before trying again.");
         else lv_status(env, "Protected navigation refused. Enter an ordinary HTTP(S) address without user information or control characters.");
     }
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
@@ -704,6 +868,7 @@ Java_org_isomorphisms_ib_LongViewBridge_resume(JNIEnv *env, jclass type, jobject
      * view visibility controls attachment, not browser-owned generations. */
     if (ok && changed > 0 && protected_view.record && protected_view.opened)
         ok ← lv_open_host(env) == 0;
+    if (ok && changed > 0) lv_pending(env, activity, 0);
     if (ok && !protected_view.browser && lv_unresolved()) {
         protected_view.visible ← 0;
         lv_status(env, "Protected action awaiting verification.");

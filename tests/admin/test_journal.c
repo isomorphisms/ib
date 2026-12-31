@@ -84,6 +84,13 @@ int main(int argc, char **argv) {
 
     int directory ← open(root, O_DIRECTORY | O_CLOEXEC | O_RDONLY);
     assert(directory >= 0);
+    char pending[IB_ADMIN_TASK_CAP + 1];
+    unsigned count ← 0;
+    assert(ib_admin_recover_at(&tx, directory, "missing") != 0);
+    struct stat absent;
+    assert(fstatat(directory, "admin-action-journal/missing", &absent, AT_SYMLINK_NOFOLLOW) != 0);
+    assert(ib_admin_next_unresolved_at(directory, "lookup", "", pending, &count) == 0);
+    assert(!count && !*pending); /* observed and draft actions are not outstanding */
     assert(ib_admin_open_at(&first, directory, "protected") == 0);
     assert(ib_admin_open_at(&second, directory, "protected") == 0);
     assert(!ib_admin_unresolved(&first));
@@ -100,7 +107,33 @@ int main(int argc, char **argv) {
     assert(ib_admin_before_web_write(&first, first_target) != 0);
     assert(ib_admin_observe_applied(&first, "page-claim") != 0);
     ib_admin_close(&first);
-    close(directory);
+
+    /* Two pending journals on different paths, including a non-WebView
+     * mutation. Paging must not reopen or seal the selected live journal. */
+    assert(ib_admin_open_at(&second, directory, "lookup") == 0);
+    assert(ib_admin_open_at(&tx, directory, "another") == 0);
+    assert(ib_admin_checkpoint_label(&tx, "example") == 0);
+    assert(ib_admin_prepare(&tx, "opTwo") == 0);
+    assert(ib_admin_mark_may_have_applied(&tx) == 0);
+    assert(ib_admin_next_unresolved_at(directory, "lookup", "", pending, &count) == 0);
+    assert(count == 2 && !strcmp(pending, "another"));
+    assert(ib_admin_next_unresolved_at(directory, "lookup", pending, pending, &count) == 0);
+    assert(count == 2 && !strcmp(pending, "protected"));
+    assert(ib_admin_next_unresolved_at(directory, "lookup", pending, pending, &count) == 0);
+    assert(count == 2 && !strcmp(pending, "another"));
+    assert(ib_admin_next_unresolved_at(directory, "protected", "", pending, &count) == 0);
+    assert(count == 1 && !strcmp(pending, "another"));
+    assert(ib_admin_observe_applied(&tx, "opTwo") == 0);
+    ib_admin_close(&tx);
+    assert(ib_admin_next_unresolved_at(directory, "protected", "", pending, &count) == 0);
+    assert(!count && !*pending);
+    assert(!ib_admin_unresolved(&second) && !second.revision);
+    assert(ib_admin_before_web_write(&second, first_target) == 0);
+    ib_admin_close(&second);
+    assert(ib_admin_recover_at(&second, directory, "protected") == 0);
+    assert(ib_admin_unresolved(&second) && ib_admin_before_web_write(&second, second_target) != 0);
+    ib_admin_close(&second);
+    assert(ib_admin_next_unresolved_at(directory, "lookup", "../", pending, &count) == -1);
 
     /* An event gap/corruption is fail-closed; no reconstruction from page text. */
     assert(ib_admin_open(&tx, root, "corrupt") == 0);
@@ -118,6 +151,10 @@ int main(int argc, char **argv) {
     snprintf(link_name, sizeof(link_name), "%s/admin-action-journal/fake", root);
     assert(symlink("taskOne", link_name) == 0);
     assert(ib_admin_open(&tx, root, "fake") != 0);
+    assert(ib_admin_next_unresolved_at(directory, "lookup", "", pending, &count) == 1);
+    assert(count == 1 && !strcmp(pending, "protected"));
+    close(directory);
+    printf("PASS outstanding journals: selection isolation, cold replay, paging and partial scan\n");
 
     /* Cleanup intentionally left to private disposable test directory; the
      * hosted runner deletes the whole temporary root after inspection. */

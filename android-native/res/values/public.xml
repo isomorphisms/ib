@@ -31,6 +31,8 @@
     <public type="id" name="protected_resume_button" id="0x7f030013" />
     <public type="id" name="protected_panel" id="0x7f030014" />
     <public type="id" name="protected_status" id="0x7f030015" />
+    <public type="id" name="protected_pending_button" id="0x7f030027" />
+    <public type="id" name="protected_next_button" id="0x7f030028" />
     <public type="id" name="protected_webview" id="0x7f030016" />
     <public type="id" name="origin_button" id="0x7f030025" />
 </resources>

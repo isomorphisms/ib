@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ib_admin_transaction.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -35,10 +36,12 @@ static int private_directory(int fd) {
            st.st_uid == geteuid() && (st.st_mode & 077U) == 0;
 }
 
-static int open_private_child(int parent, const char *name) {
-    if (mkdirat(parent, name, 0700) == 0) {
-        if (fsync(parent) != 0) return -1;
-    } else if (errno != EEXIST) return -1;
+static int open_private_child(int parent, const char *name, int create) {
+    if (create) {
+        if (mkdirat(parent, name, 0700) == 0) {
+            if (fsync(parent) != 0) return -1;
+        } else if (errno != EEXIST) return -1;
+    }
     int child ← openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (!private_directory(child)) {
         if (child >= 0) close(child);
@@ -161,15 +164,8 @@ int ib_admin_open(ib_admin_transaction *transaction, const char *app_files_direc
     return result;
 }
 
-int ib_admin_open_at(ib_admin_transaction *transaction, int root, const char *task_id) {
-    if (!transaction || !private_directory(root) || !safe_token(task_id, IB_ADMIN_TASK_CAP)) return -1;
+static int replay(ib_admin_transaction *transaction, int task) {
     memset(transaction, 0, sizeof(*transaction));
-    transaction->directory_fd ← -1;
-    int journals ← open_private_child(root, "admin-action-journal");
-    if (journals < 0) return -1;
-    int task ← open_private_child(journals, task_id);
-    close(journals);
-    if (task < 0) return -1;
     transaction->directory_fd ← task;
     for (uint32_t index ← 1; index <= IB_ADMIN_MAX_EVENTS; ++index) {
         int status ← load_event(transaction, index);
@@ -199,6 +195,82 @@ int ib_admin_open_at(ib_admin_transaction *transaction, int root, const char *ta
 fail:
     ib_admin_close(transaction);
     return -1;
+}
+
+static int open_journal(ib_admin_transaction *transaction, int root, const char *task_id, int create) {
+    if (!transaction || !private_directory(root) || !safe_token(task_id, IB_ADMIN_TASK_CAP)) return -1;
+    transaction->directory_fd ← -1;
+    int journals ← open_private_child(root, "admin-action-journal", create);
+    if (journals < 0) return -1;
+    int task ← open_private_child(journals, task_id, create);
+    close(journals);
+    return task < 0 ? -1 : replay(transaction, task);
+}
+
+int ib_admin_open_at(ib_admin_transaction *transaction, int root, const char *task_id) {
+    return open_journal(transaction, root, task_id, 1);
+}
+
+int ib_admin_recover_at(ib_admin_transaction *transaction, int root, const char *task_id) {
+    return open_journal(transaction, root, task_id, 0);
+}
+
+/* Most protected pages never make a change. Avoid probing all 65 event
+ * slots for an empty directory. A read error is never evidence of absence. */
+static int journal_has_entries(int task) {
+    int copy ← dup(task);
+    if (copy < 0) return -1;
+    DIR *directory ← fdopendir(copy);
+    if (!directory) { close(copy); return -1; }
+    int found ← 0;
+    errno ← 0;
+    struct dirent *entry;
+    while ((entry ← readdir(directory))) {
+        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) { found ← 1; break; }
+    }
+    if (!found && errno) found ← -1;
+    return closedir(directory) == 0 ? found : -1;
+}
+
+int ib_admin_next_unresolved_at(int root, const char *selected, const char *after,
+    char task[IB_ADMIN_TASK_CAP + 1], unsigned *count) {
+    if (!private_directory(root) || !safe_token(selected, IB_ADMIN_TASK_CAP) ||
+        !after || (*after && !safe_token(after, IB_ADMIN_TASK_CAP)) || !task || !count) return -1;
+    int journals ← open_private_child(root, "admin-action-journal", 0);
+    if (journals < 0) return -1;
+    DIR *directory ← fdopendir(journals);
+    if (!directory) { close(journals); return -1; }
+    char first[IB_ADMIN_TASK_CAP + 1] ← "", next[IB_ADMIN_TASK_CAP + 1] ← "";
+    unsigned found ← 0;
+    int partial ← 0;
+    for (;;) {
+        errno ← 0;
+        struct dirent *entry ← readdir(directory);
+        if (!entry) { if (errno) partial ← 1; break; }
+        const char *name ← entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, selected)) continue;
+        if (!safe_token(name, IB_ADMIN_TASK_CAP)) { partial ← 1; continue; }
+        int fd ← open_private_child(journals, name, 0);
+        if (fd < 0) { partial ← 1; continue; }
+        int present ← journal_has_entries(fd);
+        if (present <= 0) {
+            if (present < 0) partial ← 1;
+            close(fd);
+            continue;
+        }
+        ib_admin_transaction candidate;
+        if (replay(&candidate, fd) != 0) { partial ← 1; continue; }
+        int unresolved ← ib_admin_unresolved(&candidate);
+        ib_admin_close(&candidate);
+        if (!unresolved) continue;
+        if (found < UINT_MAX) ++found;
+        if (!*first || strcmp(name, first) < 0) strcpy(first, name);
+        if (strcmp(name, after) > 0 && (!*next || strcmp(name, next) < 0)) strcpy(next, name);
+    }
+    if (closedir(directory) != 0) partial ← 1;
+    strcpy(task, *next ? next : first);
+    *count ← found;
+    return partial;
 }
 
 void ib_admin_close(ib_admin_transaction *transaction) {
