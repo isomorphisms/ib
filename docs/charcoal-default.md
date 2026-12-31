@@ -22,7 +22,11 @@ The raw instrumentation output uses 1 for light and 2 for dark.
 `verified-mode/frames.tsv` identifies each image by installed APK digest, API,
 effective mode, retained source and generation. The four images show the
 settled portrait reader, History, selected document and recreated landscape
-reader. The selected document’s text must survive rotation unchanged. The committed
-history index must match the previous observer’s final index byte for byte.
+reader. Each TextView must show its own projection's exact display text. The
+observer maps the entire displayed UTF-16 range back through IB's checked
+selection routine. That result must match the projection's source text and
+survive rotation unchanged. Comparing the two displayed strings directly
+would reject legitimate line wraps at a different width. The committed
+history index must match the previous observer's final index byte for byte.
 First-draw evidence covers configuration only. Startup video and physical
 C67 results require separate evidence.

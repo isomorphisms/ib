@@ -142,6 +142,8 @@ reader_bridge_plan = do
         (cast (length args)) args result 0 [] NativeStaticMethod
   Right ({ methods := base.methods ++
     [ native "attach" [object "Landroid/app/Activity;"] (ExistingValue IntegerValue)
+    , native "pickSong" [object "Landroid/app/Activity;", ExistingValue TextValue] (ExistingValue IntegerValue)
+    , native "chartAction" [object "Landroid/app/Activity;", ExistingValue IntegerValue] VoidValue
     , native "style" [object "Landroid/app/Activity;"] VoidValue
     , native "workbenchBegin" [object "Landroid/app/Activity;", ExistingValue TextValue] VoidValue
     , native "workbenchItem" [object "Landroid/app/Activity;", ExistingValue IntegerValue, ExistingValue TextValue, ExistingValue TextValue] VoidValue
@@ -351,6 +353,17 @@ client_bytes = do
   visit_task ← visit_task_plan
   google_client ← google_client_plan
   google_dom ← google_dom_plan
+  chart_client ← framework_class_plan
+    (Subclass "Lorg/isomorphisms/ib/ChartPageClient;" "Landroid/webkit/WebViewClient;"
+      (Just "ib_reader")
+      [ Callback "onPageStarted" "V" ["Landroid/webkit/WebView;", "Ljava/lang/String;", "Landroid/graphics/Bitmap;"]
+      , Callback "shouldOverrideUrlLoading" "Z" ["Landroid/webkit/WebView;", "Landroid/webkit/WebResourceRequest;"]
+      , Callback "onRenderProcessGone" "Z" ["Landroid/webkit/WebView;", "Landroid/webkit/RenderProcessGoneDetail;"]
+      ]) []
+  chart_result ← framework_class_plan
+    (Subclass "Lorg/isomorphisms/ib/ChartSnapshot;" "Ljava/lang/Object;"
+      (Just "ib_reader") [Callback "onReceiveValue" "V" ["Ljava/lang/Object;"]])
+    ["Landroid/webkit/ValueCallback;"]
   google_poll ← reader_task_plan "Lorg/isomorphisms/ib/GooglePollTask;"
   longview_bridge ← longview_bridge_plan
   longview_client ← longview_client_plan
@@ -367,7 +380,7 @@ client_bytes = do
   encode_dex_classes [container, creator, provider, application, death, client, ingress, connection,
     worker, reader, acquire, complete, authority, visit_task, google_client, google_dom, google_poll,
     metrics, memory, layout, anchor, projection, text_view,
-    longview_bridge, longview_client, longview_timing, longview_recovery]
+    longview_bridge, longview_client, longview_timing, longview_recovery, chart_client, chart_result]
 
 parcelable_bytes : Either Text (List Int)
 parcelable_bytes = do

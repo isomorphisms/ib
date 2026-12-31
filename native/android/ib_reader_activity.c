@@ -58,6 +58,8 @@ typedef struct {
     uint64_t epoch;
     int retained, result;
     int verified_visit;
+    int verified_http, retry_download, saving_download, download_status;
+    ib_arena_source_owner acquisition_sources;
     char verified_sha256[65];
     ib_reader_checkpoint work;
     int outcome, recovering, replaced_restore;
@@ -102,6 +104,7 @@ static struct {
     jobject browser;
     reader_job *browser_job;
     reader_job *active;
+    reader_job *background;
     ib_ingress_capability *capability;
     uint64_t capability_epoch, activity_epoch;
     int restore_after_retirement;
@@ -122,6 +125,7 @@ static jstring source_text(JNIEnv *e, const unsigned char *bytes, size_t count, 
 static unsigned char *browser_utf8(JNIEnv *e, jstring text, size_t *byte_count);
 static int recover_read(JNIEnv *e, int restore);
 static void attachment_changed(JNIEnv *e);
+static void log_reader_exception(JNIEnv *e);
 static jmethodID method(JNIEnv *e, const char *type, const char *name, const char *signature);
 static void cursor_written(uint32_t navigation, uint64_t epoch, int durable, int64_t elapsed);
 
@@ -351,11 +355,12 @@ static void authority_revoked(void *owner, uint64_t through) {
 /* Called with application.mutex held. Provider authorization and Activity
  * ownership are separate generations; neither substitutes for the other. */
 static int current_work_locked(const reader_job *job) {
-    return job && !job->cancelled && application.active == job && application.navigation == job->navigation;
+    return job && !job->cancelled && (application.background == job ||
+        (application.active == job && application.navigation == job->navigation));
 }
 
 static int current_job_locked(const reader_job *job) {
-    return current_work_locked(job) && application.activity &&
+    return current_work_locked(job) && application.active == job && application.activity &&
         ib_reader_may_present(job->epoch, application.activity_epoch, job->navigation, application.navigation);
 }
 
@@ -451,6 +456,7 @@ static int layout_matches(JNIEnv *e, reader_job *job, jobject activity, jobject 
 }
 
 #include "ib_reader_layout_cache.h"
+#include "ib_reader_layout_worker.h"
 
 JNIEXPORT void JNICALL
 Java_org_isomorphisms_ib_ReaderMemoryListener_onLowMemory(JNIEnv *e, jobject listener) {
@@ -485,7 +491,8 @@ static int register_memory_listener(JNIEnv *e, jobject context) {
 
 static int start_job(JNIEnv *e, reader_job *job) {
     jobject runnable = task(e, job, application.acquire_task);
-    if (!runnable || (!job->browser_checking && !snapshot_layout(e, job, runnable))) return -1;
+    if (!runnable || (!job->browser_checking && !job->saving_download &&
+        !job->retry_download && !snapshot_layout(e, job, runnable))) return -1;
     jclass type = (*e)->FindClass(e, "java/lang/Thread");
     jmethodID constructor = type ? (*e)->GetMethodID(e, type, "<init>", "(Ljava/lang/Runnable;)V") : NULL;
     jobject thread = runnable && constructor ? (*e)->NewObject(e, type, constructor, runnable) : NULL;
@@ -620,6 +627,10 @@ Java_org_isomorphisms_ib_ReaderBridge_acknowledge(JNIEnv *e, jclass type, jstrin
         strcpy(application.presented.source_id, job->id);
         application.presented.generation = ok ? job->source_generation : 0;
         job->acknowledged ← ok;
+        if (ok)
+            __android_log_print(ANDROID_LOG_INFO, "IBReader",
+                "reader presented navigation=%u source_generation=%u surface=%" PRIu64,
+                job->navigation, job->source_generation, job->epoch);
         application.presented.block = 0;
         if (frame_trace.callback) (*e)->DeleteWeakGlobalRef(e, frame_trace.callback);
         frame_trace.callback = NULL;
@@ -660,7 +671,7 @@ Java_org_isomorphisms_ib_ReaderBridge_refused(JNIEnv *e, jclass type, jstring id
 
 static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, jint generation,
                         jstring journal, const ib_reader_checkpoint *saved, jstring verified_digest,
-                        const char *notice_after_restore) {
+                        const char *notice_after_restore, int explicit_reflow) {
     reader_job *job = calloc(1, sizeof(*job));
     if (!job) return -1;
     atomic_init(&job->references, 1);
@@ -676,6 +687,7 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
         random_identity(job->work.task) == 0;
     if (saved) {
         job->work = *saved;
+        job->retry_download = !strcmp(saved->phase, "saving");
         job->recovering = 1;
         strcpy(job->url, saved->url);
         strcpy(job->id, saved->result);
@@ -691,6 +703,11 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
     pthread_mutex_lock(&application.mutex);
     reader_job *previous = application.active;
     int fresh_read = !retained && !saved;
+    int move_to_background = previous && !previous->retained && retained == IB_READER_DESTINATION;
+    if (move_to_background && (application.background || application.browser_job || previous->cancelled))
+        ok = 0;
+    if (!retained && (application.background ||
+        ib_arena_source_owner_init(&job->acquisition_sources, application.root))) ok = 0;
     /* The saved task has no new user selection. It cannot displace an
      * automatic open or a selected destination. Offline history moves do
      * have an explicit selection and leave a waiting checkpoint untouched. */
@@ -716,12 +733,23 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
         /* Keep the old selection alive on any refusal above. A successful
          * claim fences both the old PFD and an already posted UI callback.
          * Its worker and Binder anchors retain their own references. */
-        if (previous) {
+        if (move_to_background) {
+            /* Transfer the application reference, leaving ingress live.
+             * The old navigation immediately loses presentation authority. */
+            application.background = previous;
+            application.restore_after_retirement = 0;
+        } else if (previous) {
             previous->cancelled = 1;
             ib_reader_source_want(&previous->source, 0);
             job->replaced_restore = 1;
             application.restore_after_retirement = 0;
         }
+        /* Snapshot the displayed chart before dispatch. The worker only
+         * learns its retained source later, when last_source reads the cursor. */
+        if (explicit_reflow)
+            __android_log_print(ANDROID_LOG_INFO, "IBReader",
+                "reflow requested navigation=%u source_generation=%u surface=%" PRIu64,
+                job->navigation, application.presented.generation, application.presented_epoch);
         application.navigation = job->navigation;
         application.active = job;
         if (!saved && application.presented.block &&
@@ -731,10 +759,11 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
             application.presented.block = 0;
         }
         ib_arena_source_owner_want(&application.sources, job->navigation);
+        if (!retained) ib_arena_source_owner_want(&job->acquisition_sources, job->navigation);
         ib_reader_source_want(&job->source, job->navigation);
     }
     pthread_mutex_unlock(&application.mutex);
-    if (ok && previous) job_release(previous);
+    if (ok && previous && !move_to_background) job_release(previous);
     if (ok && start_job(e, job) == 0) {
         if (!retained) work_status(e, queued ? 6 : saved ? 4 : 0);
         return 0;
@@ -748,7 +777,7 @@ static int enqueue_read(JNIEnv *e, jstring url_text, int retained, jstring id, j
 }
 
 static int enqueue(JNIEnv *e, jstring url_text, int retained, jstring id, jint generation, jstring journal) {
-    return enqueue_read(e, url_text, retained, id, generation, journal, NULL, NULL, NULL);
+    return enqueue_read(e, url_text, retained, id, generation, journal, NULL, NULL, NULL, 0);
 }
 
 /* Only the UI thread selects work. The reader may browse its verified local
@@ -756,13 +785,25 @@ static int enqueue(JNIEnv *e, jstring url_text, int retained, jstring id, jint g
 static int recover_read(JNIEnv *e, int restore) {
     ib_reader_checkpoint work;
     pthread_mutex_lock(&application.mutex);
-    if (application.active || !application.activity) {
-        int busy = application.active && !application.active->retained;
+    if (restore && application.activity && application.background && !application.active) {
+        /* A new Activity may restore the selection while the hidden GET
+         * is still live. Do not reinterpret its checkpoint as a new GET. */
+        pthread_mutex_unlock(&application.mutex);
+        return !enqueue(e, NULL, IB_READER_RESTORE, NULL, 0, NULL) ? 1 : 2;
+    }
+    if (application.active || application.background || !application.activity) {
+        int busy = application.background || (application.active && !application.active->retained);
         pthread_mutex_unlock(&application.mutex);
         return busy ? 4 : 0;
     }
     int root = root_fd();
     int loaded = ib_reader_checkpoint_read(root, &work);
+    if (!loaded && !strcmp(work.phase, "saving")) {
+        /* Crash between durable download publication and slot release. */
+        int saved = ib_download_saved(root, &work);
+        if (saved < 0) loaded = -1;
+        else if (saved) loaded = ib_reader_set_phase(root, &work, "available");
+    }
     if (!loaded && ib_reader_pending(&work)) {
         /* Crash between publishing IBH and updating IBWORK1. The selected
          * occurrence must not be appended again. */
@@ -787,7 +828,7 @@ static int recover_read(JNIEnv *e, int restore) {
             if (!strcmp(work.phase, "waiting") &&
                 (ib_shizuku_client_display(&uid) != IB_SHIZUKU_AUTHORIZED || uid != 2000))
                 status = 3;
-            else return !enqueue_read(e, NULL, 0, NULL, 0, NULL, &work, NULL, NULL) ? 4 : 7;
+            else return !enqueue_read(e, NULL, 0, NULL, 0, NULL, &work, NULL, NULL, 0) ? 4 : 7;
         }
     }
     if (restore) {
@@ -804,6 +845,8 @@ static void retire_job(JNIEnv *e, reader_job *job, int ui_thread) {
     if (ui_thread) browser_cleanup(e, job);
     pthread_mutex_lock(&application.mutex);
     int owned = job && application.active == job;
+    int background = job && application.background == job;
+    if (background) application.background = NULL;
     int restore = owned && application.restore_after_retirement && application.activity;
     int refresh = owned && application.refresh_after_retirement && application.activity;
     if (owned) {
@@ -812,7 +855,7 @@ static void retire_job(JNIEnv *e, reader_job *job, int ui_thread) {
         application.refresh_after_retirement = 0;
     }
     pthread_mutex_unlock(&application.mutex);
-    if (owned) job_release(job);
+    if (owned || background) job_release(job);
     if ((restore || refresh) && ui_thread && !(*e)->ExceptionCheck(e) && recover_read(e, restore) == 2) {
         __android_log_print(ANDROID_LOG_INFO, "IBReader", "Activity return has no committed source to restore");
         if (ui_thread) {
@@ -833,7 +876,8 @@ Java_org_isomorphisms_ib_ReaderBridge_navigate(JNIEnv *e, jclass type, jstring u
 }
 JNIEXPORT jint JNICALL
 Java_org_isomorphisms_ib_ReaderBridge_restore(JNIEnv *e, jclass type) {
-    (void)type; return enqueue(e, NULL, 1, NULL, 0, NULL);
+    /* Only the checked Reflow button calls this entry. Automatic restores use enqueue. */
+    (void)type; return enqueue_read(e, NULL, IB_READER_RESTORE, NULL, 0, NULL, NULL, NULL, NULL, 1);
 }
 
 JNIEXPORT jint JNICALL
@@ -847,7 +891,7 @@ Java_org_isomorphisms_ib_ReaderBridge_openVerified(JNIEnv *e, jclass type, jstri
                                                  jint generation, jstring journal,
                                                  jstring digest, jstring resolved) {
     (void)type;
-    return digest && resolved ? enqueue_read(e, resolved, 2, id, generation, journal, NULL, digest, NULL) : -1;
+    return digest && resolved ? enqueue_read(e, resolved, 2, id, generation, journal, NULL, digest, NULL, 0) : -1;
 }
 
 JNIEXPORT jint JNICALL
@@ -976,6 +1020,7 @@ JNIEXPORT void JNICALL
 Java_org_isomorphisms_ib_ReaderBridge_detach(JNIEnv *e, jclass type, jobject activity) {
     (void)type;
     if (!activity || (*e)->ExceptionCheck(e)) return;
+    ib_chart_detach(e, activity);
     if (application.browser_job && application.activity && (*e)->IsSameObject(e, activity, application.activity))
         browser_cancel_owner(e, application.browser_job);
     pthread_mutex_lock(&application.mutex);
@@ -1018,7 +1063,7 @@ static int authorization_current(JNIEnv *e, uint64_t expected) {
 static int publish_read(void *owner, const char *id, uint64_t generation,
                         const char *url, const unsigned char *frame, size_t length,
                         const char digest[65]) {
-    reader_job *job = application.active;
+    reader_job *job = application.background ? application.background : application.active;
     if (!current_work_locked(job) || generation != job->source_generation) return -1;
     int result;
     if (job->stage) {
@@ -1202,7 +1247,7 @@ static int open_job_source(JNIEnv *e, reader_job *job) {
         ib_arena_source_owner_open_verified(&application.sources, job->id,
             job->source_generation, job->navigation, job->verified_sha256, job->url,
             &job->ticket, &job->observations, &fd) :
-        ib_arena_source_owner_open_decode_input(&application.sources, job->id,
+        ib_arena_source_owner_open_decode_input(job->retained ? &application.sources : &job->acquisition_sources, job->id,
             job->source_generation, job->navigation, &job->ticket, &job->observations, &fd);
     if (opened != 0 && !job->verified_visit) {
         opened = ib_browser_dom_open(&application.sources, job->id, job->source_generation,
@@ -1285,8 +1330,8 @@ Java_org_isomorphisms_ib_ReaderAuthorityTask_run(JNIEnv *e, jobject self) {
     ib_shizuku_capability_state state = ib_shizuku_client_display(&uid);
     int retry = state == IB_SHIZUKU_AUTHORIZED && uid == 2000;
     pthread_mutex_lock(&application.mutex);
-    int busy = application.active != NULL;
-    if (retry && busy && application.active->retained) application.refresh_after_retirement = 1;
+    int busy = application.active != NULL || application.background != NULL;
+    if (retry && application.active && application.active->retained) application.refresh_after_retirement = 1;
     jobject activity = application.activity ? (*e)->NewLocalRef(e, application.activity) : NULL;
     int failed = application.failed_write && application.failed_write == application.navigation &&
         application.failed_epoch == application.activity_epoch;
@@ -1311,7 +1356,12 @@ static void post_layout_completion(JNIEnv *e, reader_job *job, jobject metrics, 
         if (layout_field && !(*e)->ExceptionCheck(e)) {
             (*e)->SetObjectField(e, completion, metric_field, metrics);
             (*e)->SetObjectField(e, completion, layout_field, layout);
-        } else job->result = -1;
+        } else {
+            __android_log_print(ANDROID_LOG_ERROR, "IBReader",
+                "layout handoff failed navigation=%u", job->navigation);
+            if ((*e)->ExceptionCheck(e)) log_reader_exception(e);
+            job->result ← -1;
+        }
     }
     int posted = post_main(e, completion);
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "source completion posted=%d exception=%d", posted, (*e)->ExceptionCheck(e));
@@ -1394,15 +1444,27 @@ static void prepare_http_layout(JNIEnv *e, reader_job *job, jobject self, jstrin
     if (!layout && journal && !(*e)->ExceptionCheck(e)) {
         if (!body) body = http_source_body(e, &job->observations, &job->source);
         if (body && !(*e)->ExceptionCheck(e)) {
+            if (!begin_reader_layout(job)) {
+                /* Superseded while waiting. Retire through the usual
+                 * completion path without touching the committed source. */
+                __android_log_print(ANDROID_LOG_INFO, "IBReader",
+                    "skipped obsolete layout navigation=%u", job->navigation);
+                post_job_completion(e, job);
+                return;
+            }
             pthread_once(&paint_once, create_paint_key);
             if (paint_key_ready) pthread_setspecific(paint_key, &pass);
             layout = (*e)->CallStaticObjectMethod(e, application.generated, application.prepare_layout,
                 metrics, (jint)job->layout_mode, evidence, body, id, journal, (jint)job->retained);
             if (paint_key_ready) pthread_setspecific(paint_key, NULL);
+            end_reader_layout();
         }
     }
     if (!layout || (*e)->ExceptionCheck(e)) {
-        if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+        __android_log_print(ANDROID_LOG_ERROR, "IBReader",
+            "layout preparation failed navigation=%u pass=%u retained=%d exception=%d",
+            job->navigation, job->layout_passes, job->retained, (*e)->ExceptionCheck(e));
+        if ((*e)->ExceptionCheck(e)) log_reader_exception(e);
         job->result = -1;
         layout = NULL;
     } else if (eligible) {
@@ -1419,6 +1481,8 @@ static void prepare_http_layout(JNIEnv *e, reader_job *job, jobject self, jstrin
     post_layout_completion(e, job, metrics, layout);
 }
 
+static int save_hidden_read(JNIEnv *e, reader_job *job);
+
 JNIEXPORT void JNICALL
 Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
     if ((*e)->PushLocalFrame(e, 128) != 0) return;
@@ -1427,7 +1491,15 @@ Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
     if (!job) { if (anchor) AIBinder_decStrong(anchor); (*e)->PopLocalFrame(e, NULL); return; }
     pthread_mutex_lock(&application.mutex);
     int checking_browser = job->browser_checking;
+    int saving_download = job->saving_download;
     pthread_mutex_unlock(&application.mutex);
+    if (saving_download) {
+        job->download_status = save_hidden_read(e, job);
+        post_job_completion(e, job);
+        AIBinder_decStrong(anchor);
+        (*e)->PopLocalFrame(e, NULL);
+        return;
+    }
     if (checking_browser) {
         browser_snapshot_worker(e, job);
         AIBinder_decStrong(anchor);
@@ -1504,7 +1576,12 @@ Java_org_isomorphisms_ib_ReaderAcquireTask_run(JNIEnv *e, jobject self) {
     pthread_mutex_lock(&application.mutex);
     int attached = current_job_locked(job);
     pthread_mutex_unlock(&application.mutex);
-    if (attached && ib_reader_worker_layout(job->result, job->is_dom, job->needs_browser, job->browser_started))
+    /* A later Paint or layout failure cannot undo a successful readback. */
+    job->verified_http = !job->retained && !job->result && !job->is_dom &&
+        !strcmp(job->observations.http_status, "200") &&
+        (strcmp(job->observations.charset, "utf-8") || job->observations.navigation_admitted);
+    if (attached && !job->retry_download &&
+        ib_reader_worker_layout(job->result, job->is_dom, job->needs_browser, job->browser_started))
         prepare_http_layout(e, job, self, fields, body);
     else post_job_completion(e, job);
     AIBinder_decStrong(anchor);
@@ -1591,6 +1668,39 @@ static void log_reader_exception(JNIEnv *e) {
     (*e)->DeleteLocalRef(e, failure);
 }
 
+/* A protected form and an explicit selection both retain the screen.
+ * The private download record is independent of the displayed cursor. */
+static int save_hidden_read(JNIEnv *e, reader_job *job) {
+    if (job->outcome == IB_WORK_WAIT) return 3;
+    if (job->storage_full) return 9;
+    if (job->outcome == IB_WORK_MANUAL) return 5;
+    if (job->outcome != IB_WORK_READY) return 7;
+    jmethodID decide = (*e)->GetStaticMethodID(e, application.generated, "reader_download_phase",
+        "(Ljava/lang/String;II)Ljava/lang/String;");
+    jstring prior = decide ? (*e)->NewStringUTF(e, job->work.phase) : NULL;
+    jstring phase = prior ? (*e)->CallStaticObjectMethod(e, application.generated, decide, prior,
+        (jint)job->verified_http, (jint)(job->needs_browser || job->browser_started)) : NULL;
+    char result[16];
+    int known = phase && ascii(e, phase, result, sizeof(result));
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); return 7; }
+    if (!known || strcmp(result, "available")) return 7;
+    pthread_mutex_lock(&application.mutex);
+    int root = current_work_locked(job) ? root_fd() : -1;
+    int saved = root >= 0 && !ib_reader_save_download(root, &job->work, job->ticket.sha256_hex,
+        job->observations.resolved_url, result);
+    if (root >= 0) close(root);
+    pthread_mutex_unlock(&application.mutex);
+    return saved ? 8 : 9;
+}
+
+static int history_visible(JNIEnv *e, jobject activity) {
+    if (!activity) return 0;
+    jmethodID find = method(e, "android/app/Activity", "findViewById", "(I)Landroid/view/View;");
+    jobject panel = find ? (*e)->CallObjectMethod(e, activity, find, 0x7f030010) : NULL;
+    jmethodID shown = panel ? method(e, "android/view/View", "isShown", "()Z") : NULL;
+    return shown && (*e)->CallBooleanMethod(e, panel, shown);
+}
+
 JNIEXPORT void JNICALL
 Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
     if ((*e)->PushLocalFrame(e, 64) != 0) return;
@@ -1603,9 +1713,31 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
     reader_job *job = anchor ? AIBinder_getUserData(anchor) : NULL;
     pthread_mutex_lock(&application.mutex);
     int current = current_job_locked(job);
+    int background = job && application.background == job && !job->cancelled;
     jobject activity = current && application.activity ? (*e)->NewLocalRef(e, application.activity) : NULL;
     pthread_mutex_unlock(&application.mutex);
-    if (current && ib_longview_surface_visible(e, activity)) current = 0;
+    int covered = current && (ib_longview_surface_visible(e, activity) ||
+        (!job->retained && history_visible(e, activity)));
+    int reopen_after_save = 0;
+    if (covered || background || (current && (job->retry_download || job->saving_download))) {
+        reopen_after_save = current && job->retry_download && !covered;
+        current = 0;
+        if (!job->retained) {
+            if (!job->saving_download) {
+                pthread_mutex_lock(&application.mutex);
+                job->saving_download = 1;
+                pthread_mutex_unlock(&application.mutex);
+                if (!start_job(e, job)) {
+                    AIBinder_decStrong(anchor);
+                    (*e)->PopLocalFrame(e, NULL);
+                    return;
+                }
+                if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
+                job->download_status = 9;
+            }
+            if (!background || job->download_status != 8) work_status(e, job->download_status);
+        }
+    }
     const char *deferred_notice ← NULL;
     __android_log_print(ANDROID_LOG_INFO, "IBReader", "source completion current=%d activity=%d result=%d bytes=%zu",
         current, activity != NULL, job ? job->result : -1, job ? job->source.byte_count : 0U);
@@ -1712,8 +1844,10 @@ Java_org_isomorphisms_ib_ReaderCompletionTask_run(JNIEnv *e, jobject self) {
     int fallback = current && job && (job->recovering || job->replaced_restore) &&
         !strcmp(job->work.phase, "refused");
     retire_job(e, job, 1);
+    if (reopen_after_save && !(*e)->ExceptionCheck(e))
+        (void)enqueue(e, NULL, IB_READER_RESTORE, NULL, 0, NULL);
     if (deferred_notice) {
-        if (enqueue_read(e, NULL, IB_READER_RESTORE, NULL, 0, NULL, NULL, NULL, deferred_notice) &&
+        if (enqueue_read(e, NULL, IB_READER_RESTORE, NULL, 0, NULL, NULL, NULL, deferred_notice, 0) &&
                 ib_reader_activity_current(e, activity)) {
             jstring reason ← (*e)->NewStringUTF(e, deferred_notice);
             if (reason) (*e)->CallStaticVoidMethod(e, application.generated, application.error_callback, activity, reason);
@@ -1860,12 +1994,15 @@ static void browser_cancel_owner(JNIEnv *e, reader_job *job) {
     if (!job) return;
     job_retain(job);
     pthread_mutex_lock(&application.mutex);
-    int owned = application.active == job;
+    int owned = application.active == job || application.background == job;
     if (owned) {
         job->cancelled = 1;
         job->browser_pending = 0;
-        application.restore_after_retirement = 0;
-        ib_arena_source_owner_want(&application.sources, 0);
+        if (application.active == job) {
+            application.restore_after_retirement = 0;
+            ib_arena_source_owner_want(&application.sources, 0);
+        }
+        if (!job->retained) ib_arena_source_owner_want(&job->acquisition_sources, 0);
         ib_reader_source_want(&job->source, 0);
         if (application.capability) ib_ingress_revoke(ib_ingress_capability_session(application.capability));
     }
@@ -2335,7 +2472,7 @@ JNIEXPORT jint JNICALL
 Java_org_isomorphisms_ib_ReaderBridge_cancel(JNIEnv *e, jclass type, jobject activity) {
     (void)type;
     pthread_mutex_lock(&application.mutex);
-    reader_job *job = application.active;
+    reader_job *job = application.background ? application.background : application.active;
     int attached = application.activity && (*e)->IsSameObject(e, activity, application.activity);
     int owned = attached && job && !job->retained;
     int cancelled = 0;
@@ -2417,8 +2554,8 @@ Java_org_isomorphisms_ib_ReaderBridge_googleTargetBody(JNIEnv *e, jclass type,
     return result;
 }
 
-/* Offline History has its own short-lived worker. It can only scan the
- * private visit file. The task stored on the Older button binds a page to
+/* Offline History has its own short-lived worker for visits and downloads.
+ * The task stored on the Older button binds a page to
  * its Activity, query and immutable cursor, independently of reader jobs. */
 #define VISIT_FIND_VIEW 0x7f03001a
 #define VISIT_OLDER_VIEW 0x7f03001b
@@ -2452,8 +2589,8 @@ Java_org_isomorphisms_ib_ReaderBridge_findVisits(JNIEnv *e, jclass ignored, jobj
     jobject more ← (*e)->CallObjectMethod(e, activity, access.view, VISIT_OLDER_VIEW);
     jobject find ← (*e)->CallObjectMethod(e, activity, access.view, VISIT_FIND_VIEW);
     if (!more || !find || (*e)->ExceptionCheck(e)) return -1;
-    jstring cursor ← (*e)->NewStringUTF(e, "0");
-    if (older) {
+    jstring cursor ← (*e)->NewStringUTF(e, older == 2 ? "D0" : "0");
+    if (older == 1) {
         jobject previous ← (*e)->CallObjectMethod(e, more, access.tag);
         if (!previous || !(*e)->IsInstanceOf(e, previous, type)) return -1;
         jmethodID equal ← method(e, "java/lang/String", "equals", "(Ljava/lang/Object;)Z");
@@ -2499,7 +2636,10 @@ static void scan_visits(JNIEnv *e, jobject job, const visit_access *access) {
     }
     int root ← ok ? root_fd() : -1;
     ib_visit_page page;
-    ok ← root >= 0 && !ib_visit_find(root, query, (uint32_t)strtoul(number, NULL, 10), &page);
+    int downloads ← ok && number[0] == 'D';
+    uint32_t offset ← ok ? (uint32_t)strtoul(number + downloads, NULL, 10) : 0;
+    ok ← root >= 0 && !(downloads ? ib_download_find(root, query, offset, &page) :
+                                    ib_visit_find(root, query, offset, &page));
     if (root >= 0) close(root);
     jstring rows ← ok ? source_text(e, (const unsigned char *)page.rows, strlen(page.rows), 1) : NULL;
     if (!rows || (*e)->ExceptionCheck(e)) {
@@ -2507,7 +2647,7 @@ static void scan_visits(JNIEnv *e, jobject job, const visit_access *access) {
         rows ← (*e)->NewStringUTF(e, "!");
         page.next ← 0;
     }
-    snprintf(number, sizeof(number), "%u", page.next);
+    snprintf(number, sizeof(number), "%s%u", downloads ? "D" : "", page.next);
     (*e)->SetObjectField(e, job, access->cursor, (*e)->NewStringUTF(e, number));
     (*e)->SetObjectField(e, job, access->rows, rows);
     if (rows) (void)post_main(e, job);
@@ -2526,10 +2666,13 @@ Java_org_isomorphisms_ib_ReaderVisitTask_run(JNIEnv *e, jobject job) {
     if (!more || !find || !(*e)->IsSameObject(e, job, (*e)->CallObjectMethod(e, more, access.tag))) return;
     jstring revision ← (*e)->GetObjectField(e, job, access.revision);
     char cursor[16];
-    int next ← ascii(e, (*e)->GetObjectField(e, job, access.cursor), cursor, sizeof(cursor)) && strcmp(cursor, "0");
+    int valid ← ascii(e, (*e)->GetObjectField(e, job, access.cursor), cursor, sizeof(cursor));
+    int downloads ← valid && cursor[0] == 'D';
+    int next ← valid && strcmp(cursor + downloads, "0");
     (*e)->CallVoidMethod(e, more, access.enabled, next ? JNI_TRUE : JNI_FALSE);
     (*e)->CallVoidMethod(e, find, access.enabled, JNI_TRUE);
-    jmethodID show ← (*e)->GetStaticMethodID(e, application.generated, "reader_visit_results",
+    jmethodID show ← (*e)->GetStaticMethodID(e, application.generated,
+        downloads ? "reader_download_results" : "reader_visit_results",
         "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V");
     if (show) (*e)->CallStaticVoidMethod(e, application.generated, show, activity, revision, rows);
 }

@@ -29,7 +29,7 @@ if (stage.endsWith('/ick-host-stage/bin/gcc')) {
 }
 grep -Fx 'Pkg.Revision = 27.2.12479018' "$ndk/source.properties"
 mkdir "$out"
-for name in reader_layout_cache reader_authority shizuku_worker_lease {
+for name in reader_layout_worker reader_layout_cache reader_authority shizuku_worker_lease {
   "$compiler" -fno-link-libatomic -O2 -std=c11 -Wall -Wextra -Wpedantic -Werror \
     -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections -idirafter "$headers" \
     "$repository/tests/test_$name.c" "$repository/native/android/ib_shizuku_arena_ingress.c" \

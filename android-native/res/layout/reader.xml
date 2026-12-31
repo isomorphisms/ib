@@ -81,6 +81,8 @@
             android:orientation="horizontal">
             <Button android:id="@id/visits_find" android:layout_width="0dp" android:layout_weight="1"
                 android:layout_height="48dp" android:text="Find in all visits" android:onClick="onClick" />
+            <Button android:id="@id/downloads_button" android:layout_width="wrap_content"
+                android:layout_height="48dp" android:text="Downloads" android:onClick="onClick" />
             <Button android:id="@id/visits_older" android:layout_width="wrap_content"
                 android:layout_height="48dp" android:text="Older" android:enabled="false" android:onClick="onClick" />
         </LinearLayout>

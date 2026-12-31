@@ -8,7 +8,7 @@
 .field private volatile current:Landroid/app/Activity;
 .field private volatile drawn:Landroid/app/Activity;
 .field private volatile invalid:Z
-.field private volatile text:Ljava/lang/String;
+.field private volatile source:Ljava/lang/String;
 
 .method public constructor <init>()V
     .locals 0
@@ -194,18 +194,71 @@
     return-void
 .end method
 
-.method public run()V
+# Read only IB's own projection fields, in the observer process on the UI
+# thread. Reflow can change the displayed spelling and the number of rows.
+.method private static field(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;
     .locals 2
+    invoke-virtual {p0}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
+    move-result-object v0
+    invoke-virtual {v0, p1}, Ljava/lang/Class;->getDeclaredField(Ljava/lang/String;)Ljava/lang/reflect/Field;
+    move-result-object v0
+    const/4 v1, 1
+    invoke-virtual {v0, v1}, Ljava/lang/reflect/Field;->setAccessible(Z)V
+    invoke-virtual {v0, p0}, Ljava/lang/reflect/Field;->get(Ljava/lang/Object;)Ljava/lang/Object;
+    move-result-object v0
+    return-object v0
+.end method
+
+.method public run()V
+    .locals 7
+    # Never carry the previous Activity's observation across an unready draw.
+    const/4 v0, 0
+    iput-object v0, p0, Lacceptance/presentation/IbMode;->source:Ljava/lang/String;
     iget-object v0, p0, Lacceptance/presentation/IbMode;->current:Landroid/app/Activity;
     const v1, 0x7f030000
     invoke-virtual {v0, v1}, Landroid/app/Activity;->findViewById(I)Landroid/view/View;
     move-result-object v0
+    if-eqz v0, :pending
     check-cast v0, Landroid/widget/TextView;
+    invoke-virtual {v0}, Landroid/view/View;->isShown()Z
+    move-result v1
+    if-eqz v1, :pending
+    const-string v1, "projection"
+    invoke-static {v0, v1}, Lacceptance/presentation/IbMode;->field(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;
+    move-result-object v5
+    if-eqz v5, :pending
+    const-string v1, "displayText"
+    invoke-static {v5, v1}, Lacceptance/presentation/IbMode;->field(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;
+    move-result-object v6
     invoke-virtual {v0}, Landroid/widget/TextView;->getText()Ljava/lang/CharSequence;
+    move-result-object v1
+    invoke-interface {v1}, Ljava/lang/CharSequence;->toString()Ljava/lang/String;
+    move-result-object v1
+    invoke-virtual {v1, v6}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v6
+    if-eqz v6, :pending
+    const-string v0, "sourceText"
+    invoke-static {v5, v0}, Lacceptance/presentation/IbMode;->field(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;
     move-result-object v0
-    invoke-interface {v0}, Ljava/lang/CharSequence;->toString()Ljava/lang/String;
-    move-result-object v0
-    iput-object v0, p0, Lacceptance/presentation/IbMode;->text:Ljava/lang/String;
+    check-cast v0, Ljava/lang/String;
+    const-string v2, "coordinatesText"
+    invoke-static {v5, v2}, Lacceptance/presentation/IbMode;->field(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;
+    move-result-object v2
+    check-cast v2, Ljava/lang/String;
+    if-eqz v0, :pending
+    if-eqz v2, :pending
+    const/4 v3, 0
+    invoke-virtual {v1}, Ljava/lang/String;->length()I
+    move-result v4
+    # The full UTF-16 selection must reconstruct the entire source through
+    # IB's checked coordinate map, including hidden and mandatory characters.
+    invoke-static {v0, v1, v2, v3, v4}, LIdric/Generated;->copy_reader_selection(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;II)Ljava/lang/String;
+    move-result-object v5
+    invoke-virtual {v0, v5}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v6
+    if-eqz v6, :pending
+    iput-object v5, p0, Lacceptance/presentation/IbMode;->source:Ljava/lang/String;
+  :pending
     return-void
 .end method
 
@@ -253,37 +306,53 @@
     const-string v2, "ib-selected.png"
     invoke-direct {p0, v0, v1, v2}, Lacceptance/presentation/IbMode;->frame(Landroid/app/Activity;ILjava/lang/String;)V
     invoke-virtual {p0, p0}, Landroid/app/Instrumentation;->runOnMainSync(Ljava/lang/Runnable;)V
-    iget-object v6, p0, Lacceptance/presentation/IbMode;->text:Ljava/lang/String;
+    iget-object v6, p0, Lacceptance/presentation/IbMode;->source:Ljava/lang/String;
+    if-eqz v6, :bad_projection
     invoke-virtual {v6}, Ljava/lang/String;->isEmpty()Z
     move-result v5
-    if-nez v5, :bad
+    if-nez v5, :bad_projection
     invoke-virtual {p0}, Landroid/app/Instrumentation;->getUiAutomation()Landroid/app/UiAutomation;
     move-result-object v3
     invoke-virtual {v3, v1}, Landroid/app/UiAutomation;->setRotation(I)Z
     move-result v4
-    if-eqz v4, :bad
+    if-eqz v4, :bad_rotation
+    const/4 v5, 0
     const/16 v7, 8
   :wait
     invoke-direct {p0}, Lacceptance/presentation/IbMode;->settle()V
     iget-object v4, p0, Lacceptance/presentation/IbMode;->drawn:Landroid/app/Activity;
     if-eq v4, v0, :again
     invoke-virtual {p0, p0}, Landroid/app/Instrumentation;->runOnMainSync(Ljava/lang/Runnable;)V
-    iget-object v5, p0, Lacceptance/presentation/IbMode;->text:Ljava/lang/String;
+    iget-object v5, p0, Lacceptance/presentation/IbMode;->source:Ljava/lang/String;
+    if-eqz v5, :again
     invoke-virtual {v6, v5}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
-    move-result v5
-    if-nez v5, :rotated
+    move-result v8
+    if-nez v8, :rotated
   :again
     add-int/lit8 v7, v7, -1
     if-gtz v7, :wait
+    if-eq v4, v0, :bad_rotation
+    if-eqz v5, :bad_projection
+    const-string v2, "IB recreated a reader with different source text"
+    goto :bad
+  :bad_projection
+    const-string v2, "IB displayed reader has no matching checked source selection"
+    goto :bad
+  :bad_rotation
+    const-string v2, "IB did not redraw a new Activity after rotation"
   :bad
     new-instance v1, Ljava/lang/AssertionError;
-    const-string v2, "IB did not recreate the retained reader after rotation"
     invoke-direct {v1, v2}, Ljava/lang/AssertionError;-><init>(Ljava/lang/Object;)V
     throw v1
   :rotated
     const/4 v1, 2
     const-string v2, "ib-landscape.png"
     invoke-direct {p0, v4, v1, v2}, Lacceptance/presentation/IbMode;->frame(Landroid/app/Activity;ILjava/lang/String;)V
+    invoke-virtual {p0, p0}, Landroid/app/Instrumentation;->runOnMainSync(Ljava/lang/Runnable;)V
+    iget-object v5, p0, Lacceptance/presentation/IbMode;->source:Ljava/lang/String;
+    invoke-virtual {v6, v5}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v8
+    if-eqz v8, :bad_projection
     const-string v2, "PASS IB service, system and Activity resources through first draw, History, selection and recreation"
     const/4 v3, -1
     goto :report

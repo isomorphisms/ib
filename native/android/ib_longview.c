@@ -4,6 +4,7 @@
 #include "ib_longview.h"
 #include "ib_longview_store.h"
 #include "ib_admin_transaction.h"
+#include "ib_reader_activity.h"
 #include "ib_reader_pfd.h"
 
 #include <android/log.h>
@@ -21,8 +22,6 @@
 #define LV_PANEL 0x7f030014
 #define LV_STATUS 0x7f030015
 #define LV_WEBVIEW 0x7f030016
-#define LV_WORKBENCH_SCROLL 0x7f030010
-#define LV_WORKBENCH_BUTTON 0x7f03000f
 #define LV_READER_SCROLL 2130903054
 #define LV_GOOGLE_PANEL 2130903052
 #define LV_SOURCES_PANEL 2130903042
@@ -503,6 +502,9 @@ static int lv_record_loss(JNIEnv *env) {
 }
 
 static void lv_surfaces(JNIEnv *env, jobject activity, int visible) {
+    /* Revoke outstanding visit searches before switching the reader surface.
+     * Closing History normally reveals the reader, so do that first. */
+    if (visible) ib_reader_workbench_visible(env, activity, 0);
     lv_visibility(env, lv_view(env, activity, LV_PANEL), visible ? 0 : 8);
     lv_visibility(env, lv_view(env, activity, LV_STATUS), visible || lv_unresolved() ? 0 : 8);
     lv_visibility(env, lv_view(env, activity, LV_READER_SCROLL), visible ? 8 : 0);
@@ -510,12 +512,7 @@ static void lv_surfaces(JNIEnv *env, jobject activity, int visible) {
     lv_visibility(env, lv_view(env, activity, LV_BACK_BUTTON), visible ? 8 : 0);
     lv_visibility(env, lv_view(env, activity, LV_FORWARD_BUTTON), visible ? 8 : 0);
     if (visible) {
-        lv_visibility(env, lv_view(env, activity, LV_WORKBENCH_SCROLL), 8);
         lv_visibility(env, lv_view(env, activity, 0x7f030025), 8);
-        jobject button ← lv_view(env, activity, LV_WORKBENCH_BUTTON);
-        jmethodID set ← lv_method(env, "android/widget/TextView", "setText", "(Ljava/lang/CharSequence;)V");
-        jstring label ← button && set ? (*env)->NewStringUTF(env, "History") : NULL;
-        if (label) (*env)->CallVoidMethod(env, button, set, label);
         lv_visibility(env, lv_view(env, activity, LV_GOOGLE_PANEL), 8);
         lv_visibility(env, lv_view(env, activity, LV_SOURCES_PANEL), 8);
     }

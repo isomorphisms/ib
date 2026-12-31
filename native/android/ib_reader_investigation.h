@@ -38,6 +38,8 @@ int ib_reader_may_present(uint64_t original_epoch, uint64_t attached_epoch,
 int ib_reader_matches(const ib_reader_checkpoint *a, const ib_reader_checkpoint *b);
 int ib_reader_set_phase(int root, ib_reader_checkpoint *work, const char *phase);
 int ib_reader_plan(int root, const ib_reader_checkpoint *work);
+int ib_reader_save_download(int root, ib_reader_checkpoint *work, const char *digest,
+                            const char *url, const char *phase);
 
 /* Called on the acquisition thread with no lock held. */
 int ib_reader_run(const ib_reader_driver *driver, ib_reader_checkpoint *work);

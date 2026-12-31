@@ -23,8 +23,9 @@ int ib_reader_index_publish(int root_fd, const ib_reader_index *index);
 #define IB_VISIT_FIELDS 1760U
 #define IB_VISIT_FRAME 2048U
 #define IB_VISIT_ROWS 8U
+#define IB_DOWNLOAD_FRAME 2560U
 typedef struct {
-    char rows[IB_VISIT_FRAME * IB_VISIT_ROWS + 1U];
+    char rows[IB_DOWNLOAD_FRAME * IB_VISIT_ROWS + 1U];
     uint32_t next, count;
 } ib_visit_page;
 int ib_visit_append(int root, const ib_reader_index *index, const char *fields);
@@ -48,4 +49,10 @@ typedef struct {
 } ib_reader_checkpoint;
 int ib_reader_checkpoint_read(int root_fd, ib_reader_checkpoint *out);
 int ib_reader_checkpoint_write(int root_fd, const ib_reader_checkpoint *value);
+/* Independent of the cursor and of presentation events. The serialized
+ * acquisition owner may retry the last append after a failed sync. */
+int ib_download_append(int root, const ib_reader_checkpoint *work,
+                       const char *digest, const char *resolved_url);
+int ib_download_find(int root, const char *query, uint32_t cursor, ib_visit_page *page);
+int ib_download_saved(int root, const ib_reader_checkpoint *work);
 #endif

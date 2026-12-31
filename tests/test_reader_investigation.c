@@ -2,10 +2,12 @@
  * The HTTP fixture and authority changes are synthetic. There is no Android
  * framework, Binder service or Shizuku process in this test. */
 #define _GNU_SOURCE
-#include "../native/android/ib_reader_investigation.h"
-#include "../native/android/ib_shizuku_arena_ingress.h"
-#include "../native/android/ib_shizuku_arena_publish.h"
-#include "../native/android/ib_arena_source_owner.h"
+/* The waiting-update test builds this fixture twice. Use the headers
+ * belonging to the native implementation being compiled on each side. */
+#include "ib_reader_investigation.h"
+#include "ib_shizuku_arena_ingress.h"
+#include "ib_shizuku_arena_publish.h"
+#include "ib_arena_source_owner.h"
 #include "appendfat_arena.h"
 
 #include <assert.h>
@@ -174,7 +176,7 @@ static void *run(void *context) {
     return NULL;
 }
 
-static flight plan(unsigned generation) {
+static flight fixture_request(unsigned generation) {
     flight f = {.allowed = 1};
     mint(f.work.task);
     mint(f.work.result);
@@ -182,6 +184,11 @@ static flight plan(unsigned generation) {
     strcpy(f.work.attempt, "-");
     f.work.generation = generation;
     snprintf(f.work.url, sizeof(f.work.url), "https://example.com/doc/%u", generation);
+    return f;
+}
+
+static flight plan(unsigned generation) {
+    flight f = fixture_request(generation);
     pthread_mutex_lock(&lock);
     assert(ib_reader_plan(root, &f.work) == 0);
     pthread_mutex_unlock(&lock);
@@ -232,6 +239,20 @@ static void offline(void) {
     check_size();
 }
 
+/* Build the expected fixture history independently of the stored cursor.
+ * On update the new process can reconstruct this expectation without
+ * creating, publishing or repairing any of the old files. */
+static void expect_visit(const ib_reader_checkpoint *work) {
+    static unsigned cursor;
+    static char rows[4096];
+    size_t previous = strlen(rows);
+    int n = snprintf(rows + previous, sizeof(rows) - previous, "%s\t%u\n", work->result, work->generation);
+    assert(n > 0 && previous + (size_t)n < sizeof(rows));
+    snprintf(history.journal, sizeof(history.journal), "IBH1\n%u\n%s", cursor++, rows);
+    strcpy(history.source_id, work->result);
+    history.source_generation = work->generation;
+}
+
 static void acknowledge(flight *f, unsigned requests, unsigned attempts) {
     assert(f->outcome == IB_WORK_READY && f->requests == (int)requests);
     ib_reader_checkpoint work = checkpoint();
@@ -248,14 +269,7 @@ static void acknowledge(flight *f, unsigned requests, unsigned attempts) {
     check_size();
     /* The history fixture is opaque to this adapter. Android separately
      * exercises the checked layout and journal producer. */
-    static unsigned cursor;
-    static char rows[4096];
-    size_t previous = strlen(rows);
-    int n = snprintf(rows + previous, sizeof(rows) - previous, "%s\t%u\n", work.result, work.generation);
-    assert(n > 0 && previous + (size_t)n < sizeof(rows));
-    snprintf(history.journal, sizeof(history.journal), "IBH1\n%u\n%s", cursor++, rows);
-    strcpy(history.source_id, work.result);
-    history.source_generation = work.generation;
+    expect_visit(&work);
     assert(ib_reader_index_publish(root, &history) == 0);
     assert(ib_reader_set_phase(root, &work, "presented") == 0);
     last_good = work;
@@ -374,6 +388,114 @@ static void unavailable_before_first_get(void) {
     puts("PASS unavailable before first GET: zero requests, second plan blocked, one GET on recovery");
 }
 
+/* Drive the compiled Sources handler with host view bindings. Its navigate
+ * call, if any, receives the real planner's reply before it updates the UI.
+ * No Android scheduler, Binder service or HTTP connection is involved. */
+enum submission { HELD, ACCEPTED, BUSY };
+static enum submission tap_read(const char *address, int capability, flight *f) {
+    int input[2], output[2];
+    assert(!pipe2(input, O_CLOEXEC) && !pipe2(output, O_CLOEXEC));
+    pid_t child ← fork();
+    assert(child >= 0);
+    if (!child) {
+        if (dup2(input[0], STDIN_FILENO) < 0 || dup2(output[1], STDOUT_FILENO) < 0) _exit(126);
+        execl(policy, policy, "read", (char *)NULL);
+        _exit(127);
+    }
+    assert(!close(input[0]) && !close(output[1]));
+    FILE *events ← fdopen(output[0], "r");
+    assert(events && dprintf(input[1], "%s\n", address) > 0);
+    enum submission result ← HELD;
+    char line[2304];
+    assert(fgets(line, sizeof(line), events) && !strcmp(line, "read 2130903041\n"));
+    while (fgets(line, sizeof(line), events)) {
+        assert(strchr(line, '\n'));
+        fputs(line, stdout);
+        if (!strcmp(line, "capability\n")) {
+            assert(result == HELD && dprintf(input[1], "%d\n", capability) > 0);
+        } else if (!strncmp(line, "navigate ", 9)) {
+            line[strcspn(line, "\n")] ← 0;
+            assert(result == HELD && !strcmp(line + 9, address));
+            ib_reader_checkpoint *work ← &f->work;
+            mint(work->task);
+            mint(work->result);
+            strcpy(work->phase, "planned");
+            strcpy(work->attempt, "-");
+            assert(strlen(address) < sizeof(work->url));
+            strcpy(work->url, address);
+            work->generation ← serial;
+            int answer ← ib_reader_plan(root, work);
+            result ← answer ? BUSY : ACCEPTED;
+            assert(dprintf(input[1], "%d\n", answer) > 0);
+        } else {
+            assert(!strncmp(line, "text 2130903045 ", 16) ||
+                   !strcmp(line, "visibility 2130903042 8\n") || !strcmp(line, "history 0\n"));
+            if (result != ACCEPTED) assert(!strncmp(line, "text ", 5));
+        }
+    }
+    int status;
+    assert(feof(events) && !fclose(events) && !close(input[1]));
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    return result;
+}
+
+static void save_waiting(const char *address) {
+    serial ← 1000;
+    flight pending ← {0}, retry ← {0};
+    puts("before");
+    assert(tap_read(address, 0, &pending) == ACCEPTED);
+    run(&pending);
+    assert(pending.outcome == IB_WORK_WAIT && pending.requests == 0);
+    ib_reader_checkpoint saved ← checkpoint();
+    assert(!strcmp(saved.phase, "waiting") && !saved.attempts && !strcmp(saved.attempt, "-"));
+    assert(ib_reader_matches(&pending.work, &saved));
+    assert(tap_read(address, 0, &retry) == BUSY);
+    ib_reader_checkpoint current ← checkpoint();
+    assert(ib_reader_matches(&saved, &current));
+    offline();
+    printf("saved\t%s\t%s\t%u\t%s\n", saved.task, saved.result, saved.generation, saved.url);
+}
+
+static void reopen_waiting(const char *address) {
+    /* This process did not run the original plan or its first GET. */
+    last_good ← fixture_request(1).work;
+    char body[128];
+    expected_bytes ← original(body, &last_good);
+    expect_visit(&last_good);
+    offline();
+    serial ← 2000;
+    ib_reader_checkpoint saved ← checkpoint();
+    assert(!strcmp(saved.phase, "waiting") && !saved.attempts && !strcmp(saved.attempt, "-"));
+    assert(!strcmp(saved.url, address));
+    printf("reopened\t%s\t%s\t%u\t%s\n", saved.task, saved.result, saved.generation, saved.url);
+    puts("after");
+    flight draft ← {0}, busy ← {0}, recovered ← {.work = saved};
+    assert(tap_read(address, 0, &draft) == HELD);
+    /* A different address must not replace a real unfinished task, even
+     * when the display reports permission before recovery runs. */
+    assert(tap_read("https://example.org/different", 3, &busy) == BUSY);
+    run(&recovered);
+    assert(recovered.outcome == IB_WORK_WAIT && !recovered.requests);
+    ib_reader_checkpoint current ← checkpoint();
+    assert(ib_reader_matches(&saved, &current));
+    offline();
+    recovered.allowed ← 1;
+    run(&recovered);
+    assert(!strcmp(recovered.work.task, saved.task) && !strcmp(recovered.work.result, saved.result));
+    assert(!strcmp(recovered.work.url, saved.url) && recovered.work.generation == saved.generation);
+    acknowledge(&recovered, 1, 1);
+    puts("fresh");
+    flight first ← {0}, second ← {0}, approved ← {.allowed = 1};
+    assert(tap_read(address, 0, &first) == HELD && tap_read(address, 0, &second) == HELD);
+    current ← checkpoint();
+    assert(ib_reader_matches(&current, &last_good));
+    offline();
+    assert(tap_read(address, 3, &approved) == ACCEPTED);
+    run(&approved);
+    acknowledge(&approved, 1, 1);
+    puts("PASS old request blocked before dispatch, recovered once after reopen, fresh retry dispatched once");
+}
+
 static void host_death(unsigned generation, int after_commit) {
     flight f = plan(generation);
     pid_t pid = fork();
@@ -410,30 +532,43 @@ static void host_death(unsigned generation, int after_commit) {
 }
 
 int main(int argc, char **argv) {
-    assert((argc == 2 || argc == 3) && argv[1][0] == '/' && access(argv[1], X_OK) == 0);
+    assert((argc == 2 || argc == 3 || argc == 5) && argv[1][0] == '/' && access(argv[1], X_OK) == 0);
     policy = argv[1];
     setvbuf(stdout, NULL, _IONBF, 0);
     alarm(90); /* Deadlock guard only. The barrier orders all interventions. */
     assert(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
     char temporary[] = "/tmp/ib-investigation.XXXXXX";
-    if (argc == 3) {
+    int reopening = argc == 5 && !strcmp(argv[3], "reopen");
+    assert(argc != 5 || reopening || !strcmp(argv[3], "save"));
+    if (argc >= 3) {
         path = argv[2];
-        assert(path[0] == '/' && mkdir(path, 0700) == 0);
+        assert(path[0] == '/' && (reopening || mkdir(path, 0700) == 0));
     } else {
         path = mkdtemp(temporary);
         assert(path);
     }
     root = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    assert(root >= 0 && mkdirat(root, "locks", 0700) == 0 && mkdirat(root, "receipts", 0700) == 0);
+    assert(root >= 0);
     int n = snprintf(arena_path, sizeof(arena_path), "%s/responses.arena", path);
     assert(n > 0 && (size_t)n < sizeof(arena_path));
-    assert(appendfat_arena_create(arena_path, 4194304U) == 0);
+    if (!reopening) {
+        assert(mkdirat(root, "locks", 0700) == 0 && mkdirat(root, "receipts", 0700) == 0);
+        assert(appendfat_arena_create(arena_path, 4194304U) == 0);
+    }
     assert(ib_ingress_arena_init(&publisher, path) == 0);
     assert(pthread_barrier_init(&gate, NULL, 2) == 0);
     assert(pthread_barrier_init(&queued, NULL, 2) == 0);
-    flight first = plan(1);
-    run(&first);
-    acknowledge(&first, 1, 1);
+    if (!reopening) {
+        flight first = plan(1);
+        run(&first);
+        acknowledge(&first, 1, 1);
+    }
+    if (argc == 5) {
+        if (reopening) reopen_waiting(argv[4]);
+        else save_waiting(argv[4]);
+        assert(!pthread_barrier_destroy(&queued) && !pthread_barrier_destroy(&gate) && !close(root));
+        return 0;
+    }
     replace_caller();
     cancel_and_retry();
     revoke_and_restore();

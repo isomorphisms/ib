@@ -12,6 +12,8 @@ static jobject workbench_view(JNIEnv *e, jobject activity, jint identity) {
         m3_method(e, activity, "findViewById", "(I)Landroid/view/View;"), identity);
 }
 
+#include "ib_chart_picker.h"
+
 static void style_branch(JNIEnv *e, jobject view, M3Theme theme, int depth, unsigned *remaining) {
     if (!view || depth > 16 || !*remaining || (*e)->ExceptionCheck(e)) return;
     *remaining ← *remaining - 1;
@@ -72,7 +74,7 @@ Java_org_isomorphisms_ib_ReaderBridge_workbenchBegin(JNIEnv *e, jclass ignored,
     (*e)->CallVoidMethod(e, entries, m3_method(e, entries, "setTag", "(Ljava/lang/Object;)V"), revision);
     M3Theme theme ← m3_theme(e, activity);
     jobject label ← m3_new(e, activity, "android/widget/TextView");
-    jstring title ← (*e)->NewStringUTF(e, "Retained visits\nRead a verified source, then return to this history. This view does not restore a live site session.");
+    jstring title ← (*e)->NewStringUTF(e, "Saved sources\nOpen an offline copy. Live site sessions stay separate.");
     m3_text(e, label, title, theme, 16.0f);
     m3_add(e, entries, label, -1, -2, 0.0f);
     (*e)->PopLocalFrame(e, NULL);
@@ -121,6 +123,10 @@ Java_org_isomorphisms_ib_ReaderBridge_workbenchRevision(JNIEnv *e, jclass ignore
 JNIEXPORT void JNICALL
 Java_org_isomorphisms_ib_ReaderBridge_workbenchVisible(JNIEnv *e, jclass ignored, jobject activity, jint visible) {
     (void)ignored;
+    ib_reader_workbench_visible(e, activity, visible);
+}
+
+void ib_reader_workbench_visible(JNIEnv *e, jobject activity, jint visible) {
     jobject workbench ← workbench_view(e, activity, WB_SCROLL);
     jobject reader ← workbench_view(e, activity, READER_SCROLL);
     jobject visits ← workbench_view(e, activity, WB_VISITS);

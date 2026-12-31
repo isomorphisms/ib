@@ -24,6 +24,7 @@ if cmp -s "$bodies/chart.html" "$bodies/changed.html" { exit 1 }
 var server = "$evidence/fixture-server"
 var running = {}
 var rooted = false
+var live_bound = false
 proc stop_fixture(label) {
   var pid = running[label]
   kill -KILL "$pid"
@@ -32,6 +33,7 @@ proc stop_fixture(label) {
   setglobal running[label] = ''
 }
 trap --add EXIT {
+  if (live_bound) { try { device reverse --remove tcp:18495 } }
   for label in (running) {
     var child = running[label]
     if (len(child) > 0) { try { kill -KILL "$child" } }
@@ -82,6 +84,44 @@ proc finish(label, count) {
   test "$(rg -c -x HELD_RELEASED "$log")" = "$count"
   if rg -q -x HELD_TIMEOUT "$log" { exit 1 }
 }
+proc check_note(ui) {
+  awk '
+    /class="android.widget.EditText"/ && /text="maple4729"/ &&
+      /enabled="true"/ && !/visible-to-user="false"/ &&
+      match($0,/bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"/) {
+        box=substr($0,RSTART+9,RLENGTH-11)
+        gsub(/\]\[/,",",box)
+        if (split(box,xy,",")==4 && xy[3]+0>xy[1]+0 && xy[4]+0>xy[2]+0) notes++
+      }
+    /:id\/(reader_body|sources_panel|visits_panel|workbench_scroll)"/ { covered++ }
+    END { exit !(notes==1 && !covered) }
+  ' "$ui"
+}
+proc empty_source(ui) {
+  # Android may expose the hint as the accessibility text of an empty field.
+  awk '
+    /resource-id="org[.]isomorphisms[.]ib[.]prepaint:id\/reader_input"/ {
+      fields++
+      if (/ text="(URL or search terms)?"/ && /enabled="true"/ && !/visible-to-user="false"/) empty++
+    }
+    END {exit !(fields==1 && empty==1)}
+  ' "$ui"
+}
+proc check_download(file, task, digest) {
+  # The download must identify this task and receipt, not just its URL.
+  var result = $(sed -n '3p' "$task")
+  var generation = $(sed -n '5p' "$task")
+  var task_id = $(sed -n '2p' "$task")
+  var url = $(sed -n '8p' "$task")
+  var checksum = $(tail -c 2560 "$file" | head -c 2496 | sha256sum | cut -d ' ' -f 1)
+  test "$checksum" = "$(tail -c 64 "$file")"
+  tail -c 2560 "$file" | head -c 2496 | tr -d '\000' |
+    awk -F '\t' -v id="$result" -v n="$generation" -v task="$task_id" -v digest="$digest" -v url="$url" '
+      $1=="IBD1" && $2~/^[1-9][0-9]*$/ && "x"$3=="x"id && $4==n &&
+        "x"$5=="x"task && "x"$6=="x"digest && $7==url && NF==7 { ok=1 }
+      END { exit !(NR==1 && ok) }
+    '
+}
 proc validate(record, phase, attempts, address) {
   test "$(wc -l < "$record")" = 9
   test "$(head -n 8 "$record" | sha256sum | cut -d ' ' -f 1)" = "$(sed -n '9p' "$record")"
@@ -114,15 +154,82 @@ proc shell_identity(status) {
   awk '$1=="Uid:" && $2==2000 && $3==2000 && $4==2000 && $5==2000 { seen++ }
        END { exit (seen!=1) }' "$status"
 }
-proc checked_reflow(before, after) {
-  awk '
-      { split($3,nav,"="); n=nav[2]+0 }
-      NR==FNR { if (n>prior) prior=n; next }
-      n>prior && /^retained layout navigation=[1-9][0-9]* pass=[1-9][0-9]* worker_us=[0-9]+ layout_reused=0 paint_calls=[1-9][0-9]* advance_hits=[0-9]+ paint_us=[0-9]+$/ { prepared[n]=1 }
-      n>prior && /^reader timing navigation=[1-9][0-9]* retained=1 callback_us=[0-9]+ request_to_return_us=[0-9]+$/ { shown[n]=1 }
-      n>prior && /^retained storage navigation=[1-9][0-9]* durable=1 storage_us=[0-9]+$/ { saved[n]=1 }
-      END { for (i in prepared) if (shown[i] && saved[i]) exit 0; exit 1 }
-    ' "$before" "$after"
+proc checked_reflow(before, after, generation) {
+  awk -v source="$generation" '
+    function fail(message) { print "FAIL " message; invalid=1; exit 1 }
+    function value(field) { split(field, pieces, "="); return pieces[2] }
+    BEGIN { chart="navigation=" source; original="source_generation=" source }
+    NR==FNR {
+      if ($1=="reader" && $2=="presented" && $3==chart && $4==original &&
+          NF==5 && $5~/^surface=[1-9][0-9]*$/) { surface=$5; charts++ }
+      if ($1=="reader" && $2=="timing" && $3==chart && $4=="retained=0") fresh++
+      if ($3~/^navigation=[1-9][0-9]*$/ && value($3)+0>prior) prior=value($3)+0
+      next
+    }
+    # Both samples come from the same PID. The retained read must originate
+    # at the button on the chart that the pre-tap checkpoint selected.
+    $1=="reflow" && $2=="requested" {
+      if (value($3)+0<=prior) next
+      if (target || charts!=1 || fresh!=1 || NF!=5 || $3!~/^navigation=[1-9][0-9]*$/ ||
+          $4!=original || $5!=surface) fail("ambiguous reflow request or wrong chart surface")
+      if ($3 in earlier) fail("reflow evidence precedes request")
+      target=$3
+      next
+    }
+    # The target is unknown until the request. Remember only the navigation
+    # of earlier observations so unrelated reads can still finish here.
+    !target {
+      if ($3~/^navigation=/) earlier[$3]=1
+      if ($3=="callback" && $4=="begin") earlier[$5]=1
+      next
+    }
+    $1=="checked" && $2=="renderer" && $3=="callback" && $4=="begin" {
+      if (began && !shown) fail("overlapping reflow callbacks")
+      if ($5!=target) next
+      if (began || !measured || NF!=6 || $6!=original) fail("wrong reflow callback")
+      began=1
+      next
+    }
+    began && !shown && $1=="checked" && $2=="renderer" && $3=="callback" && $4=="returned" {
+      if (!presented || returned || $0!="checked renderer callback returned exception=0")
+        fail("unsuccessful reflow callback")
+      returned=1
+      next
+    }
+    $3!=target { next }
+    ($1=="fresh" || $1=="retained") && $2=="layout" {
+      if (began || saved || $4!="pass=" (passes+1) ||
+          $0!~/^retained layout navigation=[1-9][0-9]* pass=[123] worker_us=[0-9]+ layout_reused=[01] paint_calls=[0-9]+ advance_hits=[0-9]+ paint_us=[0-9]+$/)
+        fail("invalid reflow layout")
+      passes++
+      measured=($6=="layout_reused=0" && $7~/^paint_calls=[1-9][0-9]*$/)
+    }
+    $1=="reader" && $2=="presented" {
+      if (!began || presented || NF!=5 || $4!=original || $5!=surface) fail("wrong reflow presentation")
+      presented=1
+    }
+    $1=="reader" && $2=="timing" {
+      if (!returned || shown || $0!~/^reader timing navigation=[1-9][0-9]* retained=1 callback_us=[0-9]+ request_to_return_us=[0-9]+$/)
+        fail("invalid reflow timing")
+      elapsed=value($6)+0
+      if (value($5)+0>elapsed) fail("reflow callback longer than request")
+      shown=1
+    }
+    $1=="retained" && $2=="storage" {
+      if (!began || saved || $0!~/^retained storage navigation=[1-9][0-9]* durable=1 storage_us=[0-9]+$/)
+        fail("invalid reflow storage")
+      saved=1
+    }
+    $1=="frame" && $2=="committed" {
+      if (!shown || frame || $0!~/^frame committed navigation=[1-9][0-9]* request_to_commit_us=[1-9][0-9]* tap_up_to_commit_us=(-1|[0-9]+)$/ ||
+          value($4)+0<elapsed) fail("invalid reflow frame")
+      frame=$4
+    }
+    END {
+      if (invalid || !frame || !saved) exit 1
+      print target "\t" original "\t" surface "\t" frame
+    }
+  ' "$before" "$after"
 }
 var held = 'http://10.0.2.2:18491/held-uncommitted'
 var stale = 'http://10.0.2.2:18492/held-uncommitted'
@@ -149,19 +256,72 @@ proc readable_body(ui) {
 # in the verified task may contribute. Callback return is too early.
 proc first_frame(log, generation, size) {
   awk -v n="$generation" -v size="$size" '
-    $0=="committed source acquired=1 result=0 bytes=" size " navigation=" n " source_generation=" n " rendered_dom=0" {acquired++}
-    $1=="fresh" && $2=="layout" && $3=="navigation=" n && acquired {prepared=1}
-    $1=="reader" && $2=="timing" && $3=="navigation=" n && $4=="retained=0" && prepared {returned++}
-    $1=="frame" && $2=="committed" && $3=="navigation=" n && returned &&
-       $4~/^request_to_commit_us=[1-9][0-9]*$/ {split($4,a,"="); us=a[2]; frames++}
+    function reject(reason) { failed=1; print "FAIL " reason; exit 1 }
+    BEGIN { nav="navigation=" n; target="(^|[[:space:]])" nav "([[:space:]]|$)" }
+    # The main Looper emits begin, an unnumbered return, then timing.
+    # Worker output may interleave. A different callback cannot supply a return.
+    $1=="checked" && $2=="renderer" && $3=="callback" && $4=="begin" {
+      if (began && !returned) reject("mixed renderer callbacks")
+      if ($0!~target) next
+      if (!passes || began || $0!="checked renderer callback begin " nav " source_generation=" n)
+        reject("invalid renderer begin")
+      began=1
+      next
+    }
+    began && !returned && $1=="checked" && $2=="renderer" && $3=="callback" && $4=="returned" {
+      if (rendered || $0!="checked renderer callback returned exception=0")
+        reject("invalid renderer return")
+      rendered=1
+      next
+    }
+    began && !returned && $1=="reader" && $2=="timing" && $3!=nav { reject("mixed renderer callbacks") }
+    # Select the navigation before testing success. A later good record
+    # cannot cancel an earlier failed acquisition or an out-of-order frame.
+    $0 !~ target { next }
+    $1=="committed" && $2=="source" {
+      if (acquired || $0!="committed source acquired=1 result=0 bytes=" size " " nav " source_generation=" n " rendered_dom=0")
+        reject("acquisition or verified readback")
+      acquired=1
+    }
+    $1=="retained" && ($2=="layout" || $2=="storage") { reject("retained event on fresh read") }
+    $1=="fresh" && $2=="layout" {
+      # A viewport change can cause up to two more passes over the same source.
+      if (!acquired || began || passes>=3 || $3!=nav || $4!="pass=" (passes+1) ||
+          $0!~/^fresh layout navigation=[0-9]+ pass=[123] worker_us=[0-9]+ layout_reused=0 paint_calls=[0-9]+ advance_hits=[0-9]+ paint_us=[0-9]+$/)
+        reject("invalid fresh layout sequence")
+      passes++
+    }
+    $1=="reader" && $2=="timing" {
+      if (!rendered || returned || $3!=nav ||
+          $0!~/^reader timing navigation=[0-9]+ retained=0 callback_us=[0-9]+ request_to_return_us=[0-9]+$/)
+        reject("invalid fresh presentation")
+      split($5,callback,"="); split($6,elapsed,"=")
+      if (callback[2]+0>elapsed[2]+0) reject("callback longer than request")
+      returned=1
+    }
+    $1=="frame" && $2=="committed" {
+      if (!returned || frames || $3!=nav ||
+          $0!~/^frame committed navigation=[0-9]+ request_to_commit_us=[1-9][0-9]* tap_up_to_commit_us=(-1|[0-9]+)$/)
+        reject("invalid committed frame sequence")
+      split($4,a,"="); us=a[2]
+      if (elapsed[2]+0>us+0) reject("frame precedes callback return")
+      frames++
+    }
     END {
-      if (acquired!=1) {print "FAIL acquisition or verified readback"; exit 1}
-      if (!prepared || returned!=1) {print "FAIL layout or presentation"; exit 1}
-      if (frames!=1) {print "FAIL missing or ambiguous committed frame"; exit 1}
+      if (failed) exit 1
+      if (!acquired) reject("acquisition or verified readback")
+      if (!returned) reject("layout or presentation")
+      if (!frames) reject("missing committed frame")
+      if (us+0>=2000000) reject("two-second local page budget")
       print "request_to_readable_frame_us\t" us
-      if (us+0>=2000000) {print "FAIL two-second local page budget"; exit 1}
     }
   ' "$log"
+}
+proc reject_frame(trace, fault, reason) {
+  sed "$fault" "$trace" > "$evidence/bad.log"
+  try { first_frame "$evidence/bad.log" 7 88 > "$evidence/rejection" }
+  test "$[_error.code]" = 1
+  rg -qxF "FAIL $reason" "$evidence/rejection"
 }
 proc verify_ordinary(address, size) {
   var generation = $(sed -n '5p' "$evidence/ordinary.task")
@@ -200,15 +360,55 @@ if (host) {
   test "$[_error.code]" = 1
   var trace = "$evidence/fresh.log"
   printf '%s\n' 'committed source acquired=1 result=0 bytes=88 navigation=7 source_generation=7 rendered_dom=0' \
-    'fresh layout navigation=7 pass=1' 'reader timing navigation=7 retained=0 callback_us=500' \
+    'fresh layout navigation=7 pass=1 worker_us=1000 layout_reused=0 paint_calls=15 advance_hits=6 paint_us=200' \
+    'checked renderer callback begin navigation=7 source_generation=7' \
+    'checked renderer callback returned exception=0' \
+    'reader timing navigation=7 retained=0 callback_us=500 request_to_return_us=230000' \
     'frame committed navigation=7 request_to_commit_us=250000 tap_up_to_commit_us=-1' > "$trace"
   first_frame "$trace" 7 88 > "$evidence/control.tsv"
-  for fault in '1d' '2d' '3s/retained=0/retained=1/' '4d' '4s/navigation=7/navigation=6/' '4s/250000/2000000/' {
-    sed "$fault" "$trace" > "$evidence/bad.log"
-    try { first_frame "$evidence/bad.log" 7 88 > "$evidence/rejection" }
-    test "$[_error.code]" = 1
-    rg -q '^FAIL ' "$evidence/rejection"
-  }
+  printf 'request_to_readable_frame_us\t250000\n' | cmp - "$evidence/control.tsv"
+  # Viewport retries and a slow frame on navigation 70 are legal.
+  sed '2{p; s/pass=1/pass=2/; p; s/pass=2/pass=3/;}; 6{h; s/navigation=7/navigation=70/; s/250000/2200000/; p; g;}' \
+    "$trace" > "$evidence/relayout.log"
+  first_frame "$evidence/relayout.log" 7 88 > "$evidence/relayout.tsv"
+  cmp "$evidence/relayout.tsv" "$evidence/control.tsv"
+  # An earlier navigation failed. Equal timestamps on the new one are legal.
+  sed 's/navigation=7/navigation=6/; s/source_generation=7/source_generation=6/; s/exception=0/exception=1/; 6d' \
+    "$trace" > "$evidence/earlier.log"
+  sed '5s/callback_us=500 request_to_return_us=230000/callback_us=250000 request_to_return_us=250000/' \
+    "$trace" >> "$evidence/earlier.log"
+  first_frame "$evidence/earlier.log" 7 88 > "$evidence/earlier.tsv"
+  cmp "$evidence/earlier.tsv" "$evidence/control.tsv"
+  reject_frame "$trace" '1d' 'invalid fresh layout sequence'
+  reject_frame "$trace" '2d' 'invalid renderer begin'
+  reject_frame "$trace" '3d' 'invalid fresh presentation'
+  reject_frame "$trace" '3s/source_generation=7/source_generation=6/' 'invalid renderer begin'
+  reject_frame "$trace" '4d' 'invalid fresh presentation'
+  reject_frame "$trace" '4s/exception=0/exception=1/' 'invalid renderer return'
+  reject_frame "$trace" '5s/retained=0/retained=1/' 'invalid fresh presentation'
+  reject_frame "$trace" '5s/callback_us=500/callback_us=230001/' 'callback longer than request'
+  reject_frame "$trace" '5s/230000/2500000/' 'frame precedes callback return'
+  reject_frame "$trace" '6d' 'missing committed frame'
+  reject_frame "$trace" '6s/navigation=7/navigation=6/' 'missing committed frame'
+  reject_frame "$trace" '6s/250000/2000000/' 'two-second local page budget'
+  # Leave the successful observations intact while injecting contrary evidence.
+  reject_frame "$trace" '1{p; s/acquired=1 result=0 bytes=88/acquired=0 result=-1 bytes=0/;}' 'acquisition or verified readback'
+  reject_frame "$trace" '1p' 'acquisition or verified readback'
+  reject_frame "$trace" '2{p; s/fresh/retained/;}' 'retained event on fresh read'
+  reject_frame "$trace" '6a retained storage navigation=7 durable=1 storage_us=25' 'retained event on fresh read'
+  reject_frame "$trace" '2p' 'invalid fresh layout sequence'
+  reject_frame "$trace" '2{p; s/pass=1/pass=3/;}' 'invalid fresh layout sequence'
+  reject_frame "$trace" '2{p; s/layout_reused=0/layout_reused=1/; s/pass=1/pass=2/;}' 'invalid fresh layout sequence'
+  reject_frame "$trace" '2h; 6{p; g; s/pass=1/pass=2/;}' 'invalid fresh layout sequence'
+  reject_frame "$trace" '3{p; s/navigation=7 source_generation=7/navigation=8 source_generation=8/;}' 'mixed renderer callbacks'
+  reject_frame "$trace" '4p' 'invalid renderer return'
+  reject_frame "$trace" '5{h; s/navigation=7/navigation=8/; p; g;}' 'mixed renderer callbacks'
+  reject_frame "$trace" '5{p; s/retained=0/retained=1/;}' 'invalid fresh presentation'
+  reject_frame "$trace" '5p' 'invalid fresh presentation'
+  reject_frame "$trace" '1i frame committed navigation=7 request_to_commit_us=2200000 tap_up_to_commit_us=-1' 'invalid committed frame sequence'
+  reject_frame "$trace" '6p' 'invalid committed frame sequence'
+  # The same field must not supply two contradictory timings.
+  reject_frame "$trace" '6s/$/ request_to_commit_us=2200000/' 'invalid committed frame sequence'
   # Run the complete post-fetch check under the same strict Grease as ART.
   cp "$trace" "$evidence/ordinary.log"
   cp "$nodes" "$evidence/ordinary.ui"
@@ -274,6 +474,33 @@ if (host) {
     printf '%s\n' "$digest" >> "$file"
     validate "$file" running "$step" "$held"
   }
+  printf '%s\n' 'node class="android.widget.EditText" enabled="true" text="maple4729" bounds="[4,5][100,64]"' > "$evidence/note.ui"
+  check_note "$evidence/note.ui"
+  for fault in 's/maple4729/other/' 'a node resource-id="ib:id/reader_body"' 's/100,64/4,64/' \
+      's/node/node visible-to-user="false"/' 's/enabled="true"/enabled="false"/' 'p' {
+    sed "$fault" "$evidence/note.ui" > "$evidence/covered-note.ui"
+    try { check_note "$evidence/covered-note.ui" }
+    test "$[_error.code]" = 1
+  }
+  printf '%s\n' 'node text="" resource-id="org.isomorphisms.ib.prepaint:id/reader_input" enabled="true"' > "$evidence/blank.ui"
+  empty_source "$evidence/blank.ui"
+  sed 's/text=""/text="URL or search terms"/' "$evidence/blank.ui" > "$evidence/hint.ui"
+  empty_source "$evidence/hint.ui"
+  for fault in 's/text=""/text="maple4729"/' 's/reader_input/reader_status/' 'p' {
+    sed "$fault" "$evidence/blank.ui" > "$evidence/nonblank.ui"
+    try { empty_source "$evidence/nonblank.ui" }
+    test "$[_error.code]" = 1
+  }
+  echo 'PASS visible note and empty Sources field checks reject hidden, ambiguous and changed evidence.'
+  var fixture_digest = $(sha256sum "$bodies/ordinary.html" | cut -d ' ' -f 1)
+  printf 'IBD1\t1\t%048d\t7\t%048d\t%s\t%s' 4 3 "$fixture_digest" "$held" > "$evidence/download.fixture"
+  truncate -s 2496 "$evidence/download.fixture"
+  var frame_hash = $(sha256sum "$evidence/download.fixture" | cut -d ' ' -f 1)
+  printf '%s' "$frame_hash" >> "$evidence/download.fixture"
+  check_download "$evidence/download.fixture" "$evidence/attempt-1" "$fixture_digest"
+  sed '2s/3/9/' "$evidence/attempt-1" > "$evidence/other-download"
+  try { check_download "$evidence/download.fixture" "$evidence/other-download" "$fixture_digest" 2> "$evidence/wrong-download.err" }
+  test "$[_error.code]" = 1
   compare_attempt "$evidence/attempt-1" "$evidence/attempt-1" same
   compare_attempt "$evidence/attempt-1" "$evidence/attempt-2" retry
   sed '4s/2/1/' "$evidence/attempt-2" > "$evidence/reused-attempt"
@@ -282,18 +509,59 @@ if (host) {
   sed '2s/3/9/' "$evidence/attempt-2" > "$evidence/changed-task"
   try { compare_attempt "$evidence/attempt-1" "$evidence/changed-task" retry }
   test "$[_error.code]" = 1
-  printf '%s\n' 'reader timing navigation=8 retained=0 callback_us=9 request_to_return_us=13' > "$evidence/before"
-  # The first switch to Squared must measure the chart again. A cache hit
-  # or a truncated record cannot prove that the new layout was computed.
-  printf '%s\n' 'retained layout navigation=9 pass=1 worker_us=21 layout_reused=0 paint_calls=17 advance_hits=11 paint_us=8' \
+  printf '%s\n' 'reader presented navigation=8 source_generation=8 surface=3' \
+    'reader timing navigation=8 retained=0 callback_us=9 request_to_return_us=13' > "$evidence/before"
+  printf '%s\n' 'reflow requested navigation=9 source_generation=8 surface=3' \
+    'retained layout navigation=9 pass=1 worker_us=21 layout_reused=0 paint_calls=17 advance_hits=11 paint_us=8' \
+    'checked renderer callback begin navigation=9 source_generation=8' \
+    'reader presented navigation=9 source_generation=8 surface=3' \
+    'checked renderer callback returned exception=0' \
     'reader timing navigation=9 retained=1 callback_us=7 request_to_return_us=31' \
-    'retained storage navigation=9 durable=1 storage_us=100' > "$evidence/after"
-  checked_reflow "$evidence/before" "$evidence/after"
-  for change in 's/navigation=9/navigation=8/' '3s/navigation=9/navigation=10/' 's/durable=1/durable=0/' \
-                's/layout_reused=0/layout_reused=1/' 's/paint_calls=17/paint_calls=0/' 's/ layout_reused=.*//' {
-    sed "$change" "$evidence/after" > "$evidence/bad-timing"
-    try { checked_reflow "$evidence/before" "$evidence/bad-timing" }
+    'retained storage navigation=9 durable=1 storage_us=100' \
+    'frame committed navigation=9 request_to_commit_us=50 tap_up_to_commit_us=-1' > "$evidence/after"
+  checked_reflow "$evidence/before" "$evidence/after" 8 > "$evidence/reflow.tsv"
+  printf 'navigation=9\tsource_generation=8\tsurface=3\trequest_to_commit_us=50\n' | cmp - "$evidence/reflow.tsv"
+  # The cursor writer can finish before presentation or after the frame.
+  for order in '4h; 4d; 5H; 5d; 6H; 6d; 7G' '7h; 7d; 8G' '2{p; s/pass=1/pass=2/;}' {
+    sed "$order" "$evidence/after" > "$evidence/ordered"
+    checked_reflow "$evidence/before" "$evidence/ordered" 8 | cmp - "$evidence/reflow.tsv"
+  }
+  # A different complete navigation used to satisfy this check. Interleave
+  # it with the selected frame and also leave it as the only completed read.
+  sed '1d; s/navigation=9/navigation=10/g; s/request_to_commit_us=50/request_to_commit_us=700/' \
+    "$evidence/after" > "$evidence/other"
+  head -1 "$evidence/after" > "$evidence/substituted"
+  cat "$evidence/other" >> "$evidence/substituted"
+  try { checked_reflow "$evidence/before" "$evidence/substituted" 8 }
+  test "$[_error.code]" = 1
+  sed "7r $evidence/other" "$evidence/after" > "$evidence/interleaved"
+  checked_reflow "$evidence/before" "$evidence/interleaved" 8 | cmp - "$evidence/reflow.tsv"
+  cat "$evidence/other" "$evidence/after" > "$evidence/ordered"
+  checked_reflow "$evidence/before" "$evidence/ordered" 8 | cmp - "$evidence/reflow.tsv"
+  # Keep the complete successful trace after each contradictory observation.
+  for early in 'retained storage navigation=9 durable=0 storage_us=100' \
+               'frame committed navigation=9 request_to_commit_us=2200000 tap_up_to_commit_us=-1' \
+               'checked renderer callback begin navigation=9 source_generation=8' {
+    printf '%s\n' "$early" > "$evidence/bad-timing"
+    cat "$evidence/after" >> "$evidence/bad-timing"
+    try { checked_reflow "$evidence/before" "$evidence/bad-timing" 8 > "$evidence/rejection" }
     test "$[_error.code]" = 1
+    rg -qxF 'FAIL reflow evidence precedes request' "$evidence/rejection"
+  }
+  sed '6s/callback_us=7/callback_us=32/' "$evidence/after" > "$evidence/bad-timing"
+  try { checked_reflow "$evidence/before" "$evidence/bad-timing" 8 > "$evidence/rejection" }
+  test "$[_error.code]" = 1
+  rg -qxF 'FAIL reflow callback longer than request' "$evidence/rejection"
+  for change in 's/navigation=9/navigation=8/' '7s/navigation=9/navigation=10/' 's/durable=1/durable=0/' \
+                's/layout_reused=0/layout_reused=1/' 's/paint_calls=17/paint_calls=0/' 's/ layout_reused=.*//' \
+                '6{h; s/retained=1/retained=0/; p; g;}' '7{h; s/durable=1/durable=0/; p; g;}' \
+                '1p' '2p' '3p' '4p' '5p' '6p' '7p' '8p' '1d' '3d' '4d' '5d' '6d' '7d' '8d' \
+                '1s/surface=3/surface=4/' '4s/surface=3/surface=4/' 's/source_generation=8/source_generation=7/' \
+                '5s/exception=0/exception=1/' '8s/navigation=9/navigation=10/' '8s/commit_us=50/commit_us=30/' \
+                '2{p; s/retained/fresh/;}' '2{p; s/pass=1/pass=2/; s/layout_reused=0/layout_reused=1/;}' {
+    sed "$change" "$evidence/after" > "$evidence/bad-timing"
+    try { checked_reflow "$evidence/before" "$evidence/bad-timing" 8 > "$evidence/rejection" }
+    if (_error.code !== 1) { echo "FAIL reflow control $change" >&2; exit 1 }
   }
   echo 'PASS retained reflow rejects stale, mixed, cached, unmeasured, truncated and non-durable observations.'
   echo 'PASS fixture host barrier, original bytes, attempt and changed-task controls. Android NOT_RUN.'
@@ -385,6 +653,10 @@ proc sample_ui(label) {
 proc document(label, body) {
   var title = 'Reader One'
   var text = 'First retained fixture'
+  if (body === 'timetable') {
+    setvar title = 'Timetable'
+    setvar text = 'The afternoon train leaves Maple Street at four.'
+  }
   if (body === 'malformed') {
     setvar title = 'Reader Two'
     setvar text = 'Second retained fixture'
@@ -491,22 +763,24 @@ proc start_read(label, body) {
 
 # A changed button caption alone does not establish that a retained layout
 # was prepared, displayed and saved. Correlate the new navigation across the
-# three independent events, filtering out any other process and prior reads.
+# requested action, renderer and frame, filtering out other processes and prior reads.
 proc reader_timings(label, process) {
   device logcat -d --pid="$(cat "$evidence/$process.pid")" -v raw -s IBReader:I '*:S' |
-    tr -d '\r' | awk '/^(retained layout|reader timing|retained storage|frame committed) navigation=[0-9]+ /' > "$evidence/$label.timing"
+    tr -d '\r' | awk '/^(fresh layout|retained layout|reader timing|retained storage|reader presented|reflow requested|frame committed) navigation=[0-9]+ / || /^checked renderer callback (begin|returned) /' > "$evidence/$label.timing"
 }
 proc await_reflow {
+  var expected_source = $(sed -n '5p' "$evidence/chart.visible.task")
   for attempt in @(seq 1 80) {
     reader_timings reflow chart
-    try { checked_reflow "$evidence/before-reflow.timing" "$evidence/reflow.timing" }
+    try { checked_reflow "$evidence/before-reflow.timing" "$evidence/reflow.timing" "$expected_source" > "$evidence/reflow.tsv" }
     if (_error.code === 0) {
       device shell dumpsys gfxinfo "$app" framestats > "$evidence/frames.txt"
       return 0
     }
     sleep 0.1
   }
-  echo 'FAIL no new retained reflow reached durable storage' >&2
+  cat "$evidence/reflow.tsv" >&2
+  echo 'FAIL requested chart reflow lacks an acknowledged frame or durable cursor' >&2
   exit 1
 }
 # The pinned observer has already killed the target PID with a GET held. Use
@@ -765,7 +1039,265 @@ verify_ordinary "$address" "$size"
 snapshot ordinary
 publication "$baseline" "$evidence/ordinary-arena" "$evidence/ordinary.task" ordinary "$address"
 cp "$evidence/ordinary.frame" "$evidence/ordinary.tsv"
+
+# A held ordinary read finishes while a protected form owns the screen.
+# Keep both origins alive until the second read and the live form have
+# been observed. No reattachment or cancellation may free the first slot.
+var first_url = 'http://10.0.2.2:18496/held-uncommitted'
+var next_url = 'http://10.0.2.2:18497/held-uncommitted'
+var live_url = 'http://127.0.0.1:18495/'
+var live = "$evidence/live"
+mkdir "$live"
+printf '%s\n' '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">' \
+  '<form method="post" action="/ambiguous"><label>Platform note <input autocomplete="off" name="note"></label><button>Submit note</button></form>' \
+  > "$live/admin.html"
+fork { exec "$evidence/protected/server" 18495 "$live" > "$live/server.log" 2> "$live/server.err" }
+setglobal running['live'] = $!
+await_count live 'READY 18495' 1
+device reverse --no-rebind tcp:18495 tcp:18495
+setglobal live_bound = true
+proc same_activity(label) {
+  test "$(device shell pidof "$app" | tr -d '\r')" = "$(cat "$evidence/background.pid")"
+  device shell dumpsys activity activities | tr -d '\r' |
+    awk -v name="$component" '/[Rr]esumedActivity.*ActivityRecord\{/ && index($0,name) {sub(/^.*ActivityRecord\{/,""); if(!seen++)print $1}' \
+    > "$evidence/$label.activity"
+  cmp "$evidence/background.activity" "$evidence/$label.activity"
+}
+proc close_keyboard(label) {
+  device shell dumpsys input_method > "$evidence/$label.keyboard"
+  if rg -q 'mInputShown=true' "$evidence/$label.keyboard" { shell_user input keyevent KEYCODE_BACK }
+}
+proc enter_source(label, url) {
+  sample_ui "$label.reader"
+  tap_history "$label.reader" "resource-id=\"$app:id/sources_button\""
+  sample_ui "$label.sources"
+  tap_history "$label.sources" "resource-id=\"$app:id/reader_input\""
+  if ! rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/$label.sources.ui" | rg -q -F 'text=""' {
+    shell_user input keyevent KEYCODE_MOVE_END
+    for group in 1 2 3 4 5 6 { shell_user input keyevent 67 67 67 67 67 67 67 67 67 67 }
+  }
+  shell_user input text "$url"
+  close_keyboard "$label"
+  sample_ui "$label"
+  rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/$label.ui" | rg -F "text=\"$url\""
+}
+proc live_note(label) {
+  same_activity "$label"
+  sample_ui "$label"
+  check_note "$evidence/$label.ui"
+  var state = "/data/user/0/$app/files/state"
+  device exec-out cat "$state/longview-current" > "$evidence/$label.selector"
+  var task = $(sed -n '2p' "$evidence/$label.selector")
+  printf '%s\n' "$task" | rg -qx '[a-f0-9]{48}'
+  device exec-out cat "$state/tasks/$task/task.txt" > "$evidence/$label.record"
+  rg -qxF "task_id	$task" "$evidence/$label.record"
+  rg -qxF "tab_id	$(sed -n '3p' "$evidence/$label.selector")" "$evidence/$label.record"
+  rg -qxF "origin	$live_url" "$evidence/$label.record"
+  rg -qx 'renderer_id\t[a-f0-9]{48}' "$evidence/$label.record"
+  if (label !== 'note.held') {
+    cmp "$evidence/note.held.selector" "$evidence/$label.selector"
+    cmp "$evidence/note.held.record" "$evidence/$label.record"
+  }
+  curl --noproxy '*' --max-time 5 -fsS "$[live_url]counts" > "$evidence/$label.counts"
+  rg -x 'page_requests\t1' "$evidence/$label.counts"
+  curl --noproxy '*' --max-time 5 -fsS "$[live_url]submission-counts" > "$evidence/$label.submissions"
+  printf '0\t0\n' | cmp - "$evidence/$label.submissions"
+}
+printf '%s\n' '<html><head><title>Timetable</title></head><body><p>The afternoon train leaves Maple Street at four.</p></body></html>' > "$bodies/timetable.html"
+serve background 18496 timetable
+serve following 18497 valid
+launch background --es android.intent.extra.TEXT "$first_url"
+await_count background HELD_REQUEST 1
+checkpoint background.first running 1 "$first_url"
+enter_source note "$live_url"
+tap_history note "resource-id=\"$app:id/protected_open_button\""
+# Wait for the WebView before asking UiAutomation to inspect its edit field.
+var live_pid = $(cat "$evidence/background.pid")
+for attempt in @(seq 1 60) {
+  device logcat -d --pid="$live_pid" -v raw -s IBLongView:I '*:S' > "$live/events"
+  if rg -q "^event=5 host_pid=$live_pid .* code=0 " "$live/events" { break }
+  sleep 0.1
+}
+rg "^event=5 host_pid=$live_pid .* code=0 " "$live/events"
+sample_ui note.field
+tap_history note.field 'class="android.widget.EditText"'
+shell_user input text maple4729
+close_keyboard note.field
+live_note note.held
+device exec-out cat "$arena/investigation" | cmp - "$evidence/background.first.task"
+release background
+checkpoint background.saved available 1 "$first_url"
+compare_attempt "$evidence/background.first.task" "$evidence/background.saved.task" same
+live_note note.saved
+# Nothing is still downloading. Demand the reader's actual refusal message
+# before checking that the same unsent form is still usable. Never tap Search
+# unless the native input was cleared by Open protected page.
+proc idle_action(label, button, message) {
+  var before = "$label.before"
+  sample_ui "$before"
+  if (button !== 'cancel_button') {
+    tap_history "$before" "resource-id=\"$app:id/sources_button\""
+    setvar before = "$label.sources"
+    sample_ui "$before"
+    empty_source "$evidence/$before.ui"
+  }
+  tap_history "$before" "resource-id=\"$app:id/$button\""
+  sample_ui "$label.result"
+  rg -F "resource-id=\"$app:id/reader_status\"" "$evidence/$label.result.ui" | rg -F "text=\"$message\""
+  if (button !== 'cancel_button') {
+    tap_history "$label.result" "resource-id=\"$app:id/sources_button\""
+  }
+  live_note "$label"
+  device exec-out cat "$arena/investigation" | cmp - "$evidence/background.saved.task"
+}
+idle_action note.idle cancel_button 'No acquisition is running.'
+idle_action note.blank search_button 'Search refused: the query is empty.'
+idle_action note.invalid read_button 'Enter an ordinary HTTP or HTTPS URL'
+snapshot background
+var saved = "$evidence/background-arena"
+var saved_id = $(sed -n '3p' "$evidence/background.saved.task")
+var saved_generation = $(sed -n '5p' "$evidence/background.saved.task")
+var original = $(sha256sum "$bodies/timetable.html" | cut -d ' ' -f 1)
+cmp "$saved/investigation" "$evidence/background.saved.task"
+cmp "$evidence/ordinary-arena/last-source" "$saved/last-source"
+cmp "$evidence/ordinary-arena/reader-visits" "$saved/reader-visits"
+test ! -e "$evidence/ordinary-arena/receipts/$saved_id.tsv"
+sh "$aici/ib-source/verify.sh" "$saved" "$saved_id" "$saved_generation" "$first_url" > "$live/readback"
+rg -x -F "sha256	$original" "$saved/receipts/$saved_id.tsv"
+check_download "$saved/reader-downloads" "$evidence/background.saved.task" "$original"
+
+enter_source following.typed "$next_url"
+if rg -x HELD_REQUEST "$evidence/following/server.log" { exit 1 }
+tap_history following.typed "resource-id=\"$app:id/read_button\""
+await_count following HELD_REQUEST 1
+checkpoint following.first running 1 "$next_url"
+release following
+checkpoint following.done presented 1 "$next_url"
+compare_attempt "$evidence/following.first.task" "$evidence/following.done.task" same
+document following.online valid
+same_activity following.online
+snapshot following
+var following = "$evidence/following-arena"
+publication "$saved" "$following" "$evidence/following.done.task" valid "$next_url"
+cmp "$saved/reader-downloads" "$following/reader-downloads"
+if rg -a -F "$saved_id" "$following/reader-visits" { echo 'FAIL the unopened download created a visit' >&2; exit 1 }
+tap_history following.online "resource-id=\"$app:id/sources_button\""
+sample_ui note.resume
+tap_history note.resume "resource-id=\"$app:id/protected_resume_button\""
+live_note note.resumed
+finish background 1
+finish following 1
+device reverse --remove tcp:18495
+setglobal live_bound = false
+stop_fixture live
 authority_off
+
+# A cold restart must restore B. Only choosing the saved download should
+# select A or create a visit to it. The two reader origins are now gone.
+shell_user am force-stop "$app"
+launch download.cold
+test "$(cat "$evidence/download.cold.pid")" != "$live_pid"
+document download.cold valid
+device exec-out cat "$arena/last-source" | cmp - "$following/last-source"
+tap_history download.cold "resource-id=\"$app:id/workbench_button\""
+sample_ui download.history
+tap_history download.history "resource-id=\"$app:id/downloads_button\""
+for attempt in @(seq 1 8) {
+  sample_ui downloads
+  if rg -F "content-desc=\"Open offline $first_url\"" "$evidence/downloads.ui" { break }
+}
+tap_history downloads "content-desc=\"Open offline $first_url\""
+document download.open timetable
+var prefix = "$evidence/download.prefix"
+var pos = int($(sed -n '5p' "$following/last-source")) + 1
+printf 'IBLAST2\n%s\n%s\nIBH1\n%s\n' "$saved_id" "$saved_generation" "$pos" > "$prefix"
+sed '1,5d;$d' "$following/last-source" >> "$prefix"
+printf '%s\t%s\n' "$saved_id" "$saved_generation" >> "$prefix"
+cp "$prefix" "$evidence/download.index"
+sha256sum "$prefix" | cut -d ' ' -f 1 >> "$evidence/download.index"
+await_cursor download.open download
+var prior_visits = int($(wc -c < "$following/reader-visits"))
+# The ordered writer publishes the cursor before appending the visit.
+for attempt in @(seq 1 80) {
+  device exec-out cat "$arena/reader-visits" > "$evidence/download.visits"
+  if test "$(wc -c < "$evidence/download.visits")" = "$[prior_visits + 2048]" { break }
+  sleep 0.1
+}
+test "$(wc -c < "$evidence/download.visits")" = "$[prior_visits + 2048]"
+snapshot download.open
+var opened = "$evidence/download.open-arena"
+cmp "$following/responses.arena" "$opened/responses.arena"
+cmp "$following/responses.arena.used" "$opened/responses.arena.used"
+diff -r "$following/receipts" "$opened/receipts"
+cmp "$saved/reader-downloads" "$opened/reader-downloads"
+cmp -n "$prior_visits" "$following/reader-visits" "$opened/reader-visits"
+test "$(wc -c < "$opened/reader-visits")" = "$[prior_visits + 2048]"
+rg -a -F -o "$saved_id" "$opened/reader-visits" | wc -l | rg -x ' *1'
+sh "$aici/ib-source/verify.sh" "$opened" "$saved_id" "$saved_generation" "$first_url" > "$evidence/download.readback"
+
+# Select a different local source while each ordinary GET is still on
+# the server. Back selects B, then the archived visit for A restores the
+# tail expected by the next independent observer.
+head -n 5 "$following/last-source" > "$evidence/back.prefix"
+sed '1,5d;$d' "$opened/last-source" >> "$evidence/back.prefix"
+cp "$evidence/back.prefix" "$evidence/back.index"
+sha256sum "$evidence/back.prefix" | cut -d ' ' -f 1 >> "$evidence/back.index"
+var prior_downloads = "$opened/reader-downloads"
+proc select_while_held(label, port, body, selected, expected) {
+  var url = "http://10.0.2.2:$port/held-uncommitted"
+  serve "$label" "$port" "$body"
+  enter_source "$label.typed" "$url"
+  tap_history "$label.typed" "resource-id=\"$app:id/read_button\""
+  await_count "$label" HELD_REQUEST 1
+  checkpoint "$label.first" running 1 "$url"
+  sample_ui "$label.busy"
+  if (label === 'held-back') {
+    tap_history "$label.busy" "resource-id=\"$app:id/back_button\""
+  } else {
+    tap_history "$label.busy" "resource-id=\"$app:id/workbench_button\""
+    sample_ui held.archive
+    tap_history held.archive "resource-id=\"$app:id/visits_find\""
+    for attempt in @(seq 1 6) {
+      sample_ui held.matches
+      if rg -F 'Matching visits, newest first' "$evidence/held.matches.ui" { break }
+    }
+    rg -F 'class="android.widget.Button"' "$evidence/held.matches.ui" | rg -F 'Timetable' |
+      rg -F 'http://10.0.2.2:18496/' | rg -F "Generation $saved_generation "
+    tap_history held.matches 'Timetable'
+  }
+  document "$label.selected" "$selected"
+  await_cursor "$label.selected" "$expected"
+  device exec-out cat "$arena/investigation" | cmp - "$evidence/$label.first.task"
+  release "$label"
+  checkpoint "$label.saved" available 1 "$url"
+  compare_attempt "$evidence/$label.first.task" "$evidence/$label.saved.task" same
+  document "$label.completed" "$selected"
+  finish "$label" 1
+  test "$(device shell pidof "$app" | tr -d '\r')" = "$(cat "$evidence/download.cold.pid")"
+  device exec-out cat "$arena/last-source" | cmp - "$evidence/$expected.index"
+  device exec-out cat "$arena/reader-visits" | cmp - "$opened/reader-visits"
+  device exec-out cat "$arena/reader-downloads" > "$evidence/$label.downloads"
+  var length = int($(wc -c < "$prior_downloads"))
+  cmp -n "$length" "$prior_downloads" "$evidence/$label.downloads"
+  test "$(wc -c < "$evidence/$label.downloads")" = "$[length + 2560]"
+  var digest = $(sha256sum "$bodies/$body.html" | cut -d ' ' -f 1)
+  check_download "$evidence/$label.downloads" "$evidence/$label.saved.task" "$digest"
+  setglobal prior_downloads = "$evidence/$label.downloads"
+  printf '%s\n' "$digest" > "$evidence/$label.sha256"
+}
+authority_on selections
+select_while_held held-back 18498 malformed valid back
+select_while_held held-history 18499 chart timetable download
+authority_off
+snapshot selections
+for label in held-back held-history {
+  var task = "$evidence/$label.saved.task"
+  var result = $(sed -n '3p' "$task")
+  sh "$aici/ib-source/verify.sh" "$evidence/selections-arena" "$result" \
+    "$(sed -n '5p' "$task")" "$(sed -n '8p' "$task")" > "$evidence/$label.readback"
+  awk -F '\t' '$1=="sha256" {print $2}' "$evidence/selections-arena/receipts/$result.tsv" | cmp - "$evidence/$label.sha256"
+}
+
 device unroot > "$evidence/unroot.txt" 2>&1
 device wait-for-device
 device shell id -u | tr -d '\r' | rg -x 2000
@@ -778,4 +1310,7 @@ printf 'protected_lost_reply_once\tPASS\noffline_reader_after_protected_loss\tPA
 printf 'chart_reflow_single_GET\tPASS\nchart_cold_offline_original_columns\tPASS\n' >> "$evidence/receipt.tsv"
 printf 'unavailable_draft_preserved\tPASS\nordinary_read_visible\tPASS\nphysical_A1\tNOT_RUN\n' >> "$evidence/receipt.tsv"
 cat "$evidence/ordinary.tsv" >> "$evidence/receipt.tsv"
+printf 'protected_background_download\tPASS\nnext_read_first_tap\tPASS\nlive_note_no_submission\tPASS\noffline_download_visit\tPASS\n' >> "$evidence/receipt.tsv"
+printf 'live_note_idle_cancel\tPASS\nlive_note_blank_search\tPASS\nlive_note_invalid_read\tPASS\n' >> "$evidence/receipt.tsv"
+printf 'held_back_selection\tPASS\nheld_history_selection\tPASS\n' >> "$evidence/receipt.tsv"
 cat "$evidence/receipt.tsv"

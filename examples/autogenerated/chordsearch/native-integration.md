@@ -1,8 +1,54 @@
-# Checked SEARCH integration attempt
+# Tablature search in IB
 
-This extends the maintained native reader, using IB.WebSearch.google_icu_url
-and the same checked navigation, worker, Arena and Prepaint path. It does not
-add a network client, an external browser fallback or a Java application.
+In Tablature, open **Songs → Import / Search** and type the song or artist in
+the title field. **Browse in IB** requests a chart for review. **IB text
+search** uses the ordinary navigation, worker, Arena and Prepaint path. Both
+use the same caller checks and IB.WebSearch.google_icu_url. A successful text
+search does not exercise the return to the editor.
+
+## Interactive chart selection
+
+The explicit extra `org.isomorphisms.ib.pick_chart` with string value `1`
+opts an authenticated caller into an interactive IB surface. It opens the
+same checked Google address in Android System WebView with JavaScript and DOM
+storage enabled. There is no external browser launch. It uses the browser
+profile directly, independently of the text reader's Shizuku transport.
+Search can still require verification. The user navigates to a song and taps
+**Use chart**. Back navigates the page stack and Cancel leaves without a result.
+
+The renderer has no JavaScript interface to the application. File, content and
+mixed-content access are disabled. A fixed script reads selected text first.
+Otherwise it looks for visible preformatted blocks within the main content
+or article, then offers multiline text for review. It rejects Google search
+pages, oversized selections and pages made up solely of navigation links.
+Automatic capture skips preformatted blocks inside forms or navigation.
+It refuses a whole article containing forms or menus. Select the chart
+explicitly on a mixed page. This does not determine whether the text is
+a song. Navigation or destruction invalidates
+a pending capture. The returned `org.isomorphisms.ib.chart_snapshot` is JSON
+from evaluateJavascript and is treated as untrusted editor input. It is outside
+the verified source history and requires explicit review and save. The picker
+has its own Activity instance. It skips reader and protected page restoration.
+Recreation with saved state cancels the picker without repeating the search.
+
+## Checking the return path
+
+1. Start from the matching Tablature application. Type a title with spaces
+   and a non-ASCII character. Leave the chart body empty. Choose **Browse in IB**.
+2. Check for **Back**, **Use chart** and **Cancel**. At the search page, tap
+   **Use chart**. The picker should stay open. A provider challenge leaves
+   the live result check incomplete.
+3. Open a result. Select several lines and tap **Use chart**. Compare the
+   editor's title, spaces and line breaks with the originals. Cancel and
+   confirm that the songbook has not changed.
+4. Repeat without a selection on a page with a preformatted chart. Save,
+   close the app and reopen the song offline. Check the displayed chart.
+5. Cancel a fresh picker. Check that the original query remains available.
+   Separately try **IB text search** and confirm ordinary reader navigation.
+
+The packaged DEX checks cover the two Activity calls, their bridge declarations,
+the page callbacks and the returned value callback. They do not establish that
+a provider returned a usable song or that the installed apps exchanged it.
 
 ## Type and identity boundary
 

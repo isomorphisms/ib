@@ -92,6 +92,31 @@ to frame commit. A separate UI dump must show the exact paragraph with
 nonempty bounds and no covering panel. Polling time and Shizuku setup are
 excluded. The two-second limit applies to this small local page only.
 
+The host controls keep every successful line while adding a failed
+acquisition, an early slow frame or a second timing for the same
+navigation. Earlier checks could still report 250,000 microseconds for
+that trace. The fresh read must progress from one acquisition through
+one to three consecutive layout passes, one successful renderer callback
+and one frame. The callback duration cannot exceed the time from request
+to return. That time cannot exceed the time to frame commit. The main
+Looper serializes renderer calls, so the unnumbered return must belong to
+the matching begin before the timing record. A slow frame for another navigation has no bearing on this measurement.
+
+The reflow button requests a new navigation for the chart already on
+screen. Before dispatch, IB records the new navigation, the displayed
+source generation and the Activity epoch. The observer compares those
+last two fields with the pre-tap chart checkpoint and presentation.
+The worker must read the same source and the renderer must acknowledge
+it on that surface. The observer then requires a successful return and a
+committed frame for the requested navigation. Reflow reads the retained
+document locally. A redirect or an independent navigation cannot replace it.
+
+The cursor writer runs asynchronously during or after presentation.
+One durable write is required, even when it finishes after the frame.
+A trace that presents only a second navigation fails. Interleaving that
+same second navigation with a complete reflow preserves the requested
+frame time. These checks cover the collected log interval only.
+
 Run the integrated reader workflow on API 29 and 34. Inspect
 `investigation/ordinary.ui`, `ordinary.png`, `ordinary.log`, `ordinary.tsv`
 and the origin log with the final receipt. The host fixture check exercises

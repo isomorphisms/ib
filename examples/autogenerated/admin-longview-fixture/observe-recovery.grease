@@ -17,9 +17,24 @@ proc renderer(host) {
     /^[[:space:]]*(client=|\* Client AppBindRecord\{[^ ]+ )ProcessRecord\{/ && index($0, " "parent) {client=1}
     END {finish(); for (p in found) {n++; id=p}; if(n!=1)exit 1; print id}'
 }
+# Android 10 can report a successful start for the launcher before the IB
+# process exists. Only absence in a valid sample permits another observation.
+proc restarted_reader(previous) {
+  awk -v old="$previous" '
+    NR==1 {header=($1=="PID" && $2=="NAME" && NF==2); next}
+    $2=="org.isomorphisms.ib.prepaint" {
+      count++; pid=$1
+      if (NF!=2 || pid!~/^[1-9][0-9]*$/ || pid==old) invalid=1
+    }
+    END {
+      if (!header || NR<2 || invalid || count>1) exit 2
+      if (!count) exit 1
+      print pid
+    }'
+}
 proc target(needle) {
   awk -v key="$needle" '
-    index($0,key) && /enabled="true"/ && /clickable="true"/ {
+    index($0,key) && /enabled="true"/ && /clickable="true"/ && !/visible-to-user="false"/ {
       sub(/^.*bounds="\[/,"");sub(/\]".*$/,"")
       gsub(/\]\[/,","); if(split($0,xy,",")!=4)exit 1
       for(i=1;i<=4;i++) if(xy[i]!~/^[0-9]+$/)exit 1
@@ -79,6 +94,18 @@ proc example_chain() {
   }'
 }
 if (len(ARGV) === 1 and ARGV[0] === '--controls') {
+  var launching = b'PID NAME\n1 init\n72 com.android.launcher3\n81 org.isomorphisms.ib.prepaint:worker\n'
+  var ready = b'412 org.isomorphisms.ib.prepaint\n'
+  try { printf '%s' "$launching" | restarted_reader 211 }
+  test "$[_error.code]" = 1
+  test "$(printf '%s%s' "$launching" "$ready" | restarted_reader 211)" = 412
+  try { printf '%s%s' "$launching" "$ready" | restarted_reader 412 }
+  test "$[_error.code]" = 2
+  try { printf '%s%s%s' "$launching" "$ready" "$ready" | restarted_reader 211 }
+  test "$[_error.code]" = 2
+  try { printf '%s' "$ready" | restarted_reader 211 }
+  test "$[_error.code]" = 2
+  echo 'PASS restart distinguishes absence, a new reader, stale and ambiguous PIDs and malformed output.'
   example_chain | owner_chain
   for mutation in 's/809/808/' 's/808\ta9/807\ta9/' 's/808\ta9/808\ta8/' \
       '/^host_process_id/s/9$/8/' '/^host_generation/s/9$/1/' '/^activity_generation/s/10$/9/' \
@@ -103,6 +130,10 @@ if (len(ARGV) === 1 and ARGV[0] === '--controls') {
   test "$(echo "$node" | target Submit)" = '75 32'
   try { printf '%s\n%s\n' "$node" "$node" | target Submit > /dev/null 2>&1 }
   test "$[_error.code]" = 1
+  for fault in 's/enabled="true"/enabled="false"/' 's/node/node visible-to-user="false"/' 's/108,57/42,57/' {
+    try { echo "$node" | sed "$fault" | target Submit > /dev/null 2>&1 }
+    test "$[_error.code]" = 1
+  }
   echo 'PASS bound renderer, wrong PID and ambiguous renderer or control refusals. Android NOT_RUN.'
   exit 0
 }
@@ -254,6 +285,9 @@ proc owner(label) {
   cat "$evidence/$label.record" >> "$evidence/owners.tsv"
 }
 counts before 0 0
+control workbench_button
+ui history
+rg -F "resource-id=\"$app:id/visits_find\"" "$evidence/history.ui"
 control sources_button
 control reader_input
 actor input keyevent KEYCODE_MOVE_END
@@ -270,6 +304,11 @@ rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/address.ui" | rg -F "tex
 control protected_open_button
 await_visible_page verify 1
 tap verify 'Approve fixture verification'
+if rg -q ':id/(visits_find|visits_query|visits_older|visits_panel|workbench_scroll)"' "$evidence/verify.ui" {
+  echo 'FAIL History controls still cover the protected form' >&2
+  exit 1
+}
+rg -F "resource-id=\"$app:id/workbench_button\"" "$evidence/verify.ui" | rg -F 'content-desc="Open retained source history"'
 barrier ASSET_HELD 4
 counts loaded 0 1
 tap submit 'Submit uncertain fixture operation'
@@ -285,6 +324,37 @@ journal submitted "$task"
 device shell dumpsys activity services | tr -d '\r' > "$evidence/bound-services.txt"
 var sandbox = $(renderer "$host" < "$evidence/bound-services.txt")
 printf '%s\n' "$sandbox" | rg -x '[1-9][0-9]*' > "$evidence/renderer.pid"
+# Neither an idle reader cancellation nor a refused attempt to open another
+# task may displace a change whose reply was lost. Compare the live renderer
+# as well as the on-disk record before deliberately terminating it.
+device exec-out cat "$state/tasks/$task/task.txt" > "$evidence/submitted.record"
+rg -x 'renderer_id\t[a-f0-9]{48}' "$evidence/submitted.record"
+proc still_pending(label) {
+  warning "$label"
+  rg -q -F 'class="android.webkit.WebView"' "$evidence/$label.ui"
+  selector "$label"
+  cmp "$evidence/submitted.selector" "$evidence/$label.selector"
+  device exec-out cat "$state/tasks/$task/task.txt" | cmp - "$evidence/submitted.record"
+  journal "$label" "$task"
+  test "$(device shell pidof "$app" | tr -d '\r')" = "$host"
+  device shell dumpsys activity services | tr -d '\r' | renderer "$host" | cmp - "$evidence/renderer.pid"
+  counts "$label" 1 1
+}
+control cancel_button
+still_pending idle
+rg -F "resource-id=\"$app:id/reader_status\"" "$evidence/idle.ui" | rg -F 'text="No acquisition is running."'
+control sources_button
+control reader_input
+actor input text invalid
+device shell dumpsys input_method > "$evidence/invalid.keyboard"
+if rg -q 'mInputShown=true' "$evidence/invalid.keyboard" { actor input keyevent KEYCODE_BACK }
+ui invalid
+rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/invalid.ui" | rg -F 'text="invalid"'
+control protected_open_button
+ui refused
+rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/refused.ui" | rg -F 'text="invalid"'
+control sources_button
+still_pending refused-open
 device shell ps -A -o PID,NAME | tr -d '\r' > "$evidence/renderer.processes"
 awk -v pid="$sandbox" '$1==pid && /sandboxed_process/{n++} END{exit n!=1}' "$evidence/renderer.processes"
 device shell cat "/proc/$sandbox/status" | tr -d '\r' > "$evidence/renderer.status"
@@ -307,10 +377,18 @@ setglobal bound = false
 actor am force-stop "$app"
 actor am start -W -n "$app/Idric.Generated" > "$evidence/offline.launch"
 tr -d '\r' < "$evidence/offline.launch" | rg -x 'Status: ok'
-var restarted = $(device shell pidof "$app" | tr -d '\r')
-test "$restarted" != "$host"
-printf '%s\n' "$restarted" | rg -x '[1-9][0-9]*' > "$evidence/restarted.pid"
+# Issue the start once. Never retry a launch, a submission or an ADB failure.
+for sample in @(seq 1 50) {
+  device shell ps -A -o PID,NAME | tr -d '\r' > "$evidence/restart.processes"
+  try { restarted_reader "$host" < "$evidence/restart.processes" > "$evidence/restarted.pid" 2> "$evidence/restart.error" }
+  var status = _error.code
+  if (status === 0) { break }
+  if (status !== 1) { echo 'FAIL invalid or ambiguous reader after restart' >&2; exit 1 }
+  sleep 0.1
+}
+if ! test -s "$evidence/restarted.pid" { echo 'FAIL no reader process after offline launch' >&2; exit 1 }
 warning offline
+test "$(device shell pidof "$app" | tr -d '\r')" = "$(cat "$evidence/restarted.pid")"
 selector offline
 cmp "$evidence/submitted.selector" "$evidence/offline.selector"
 journal offline "$task"
@@ -363,4 +441,5 @@ if rg -q ASSET_TIMEOUT "$evidence/server.log" { exit 1 }
 sha256sum "$evidence/server" "$fixture/server.c" "$fixture/admin.html" "$fixture/ready.js" "$fixture/verify.html" > "$evidence/input.sha256"
 printf 'protected_change_attempts\t1\nprotected_change_effects\t1\nrenderer_loss\tPASS\nhost_offline_uncertainty\tPASS\nmanual_origin_reopen\tPASS\nphysical_C67\tNOT_RUN\n' > "$evidence/receipt.tsv"
 printf 'host_eight_same_process_recreation\tPASS\nhost_nine_new_process\tPASS\n' >> "$evidence/receipt.tsv"
+printf 'unresolved_after_idle_cancel\tPASS\nunresolved_after_refused_open\tPASS\n' >> "$evidence/receipt.tsv"
 cat "$evidence/receipt.tsv"
