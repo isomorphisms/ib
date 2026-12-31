@@ -121,6 +121,10 @@ Java_org_isomorphisms_ib_ReaderBridge_workbenchRevision(JNIEnv *e, jclass ignore
 JNIEXPORT void JNICALL
 Java_org_isomorphisms_ib_ReaderBridge_workbenchVisible(JNIEnv *e, jclass ignored, jobject activity, jint visible) {
     (void)ignored;
+    ib_reader_workbench_visible(e, activity, visible);
+}
+
+void ib_reader_workbench_visible(JNIEnv *e, jobject activity, jint visible) {
     jobject workbench ← workbench_view(e, activity, WB_SCROLL);
     jobject reader ← workbench_view(e, activity, READER_SCROLL);
     jobject visits ← workbench_view(e, activity, WB_VISITS);

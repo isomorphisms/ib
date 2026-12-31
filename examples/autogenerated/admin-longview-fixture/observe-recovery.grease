@@ -203,6 +203,9 @@ proc journal(label, identity) {
   device shell ls -1 "$state/admin-action-journal/$identity" | tr -d '\r' | wc -l | rg -x ' *2'
 }
 counts before 0 0
+control workbench_button
+ui history
+rg -F "resource-id=\"$app:id/visits_find\"" "$evidence/history.ui"
 control sources_button
 control reader_input
 actor input keyevent KEYCODE_MOVE_END
@@ -219,6 +222,11 @@ rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/address.ui" | rg -F "tex
 control protected_open_button
 await_visible_page verify 1
 tap verify 'Approve fixture verification'
+if rg -q ':id/(visits_find|visits_query|visits_older|visits_panel|workbench_scroll)"' "$evidence/verify.ui" {
+  echo 'FAIL History controls still cover the protected form' >&2
+  exit 1
+}
+rg -F "resource-id=\"$app:id/workbench_button\"" "$evidence/verify.ui" | rg -F 'content-desc="Open retained source history"'
 barrier ASSET_HELD 4
 counts loaded 0 1
 tap submit 'Submit uncertain fixture operation'
