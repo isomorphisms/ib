@@ -131,6 +131,26 @@ must publish its cursor and append one complete visit while preserving
 all prior visits. The observer polls the byte count separately because
 the cursor can become visible first.
 
+## Returning to an unsent form during a download
+
+Fill in the protected form before starting the timetable request. This keeps
+WebView startup outside the worker's 15-second socket receive timeout.
+With the server holding the response, return to the same form and verify
+the note, task record, renderer and Activity. Release the response and
+repeat the checks. The server must have served the form once and received
+no submissions. An idle Cancel, blank Search and invalid Read must leave
+the note intact. The next Read must start on its first tap.
+
+Android can report a visible WebView before its editor appears. UiAutomator
+can also return success with a null root and no XML. Use a new file for
+each observation. Reject missing or competing editors after the bounded
+wait. Never retry a tap, text entry or submission to obtain a passing result.
+
+After stopping both origins and Shizuku, restart IB and open the timetable
+from History → Downloads. Check the original bytes and receipt, then hold
+separate responses while choosing Back and a saved visit. Each transfer
+must finish without displacing the chosen document or adding a visit.
+
 Run the integrated reader workflow on API 29 and 34. Inspect
 `investigation/ordinary.ui`, `ordinary.png`, `ordinary.log`, `ordinary.tsv`
 and the origin log with the final receipt. The host fixture check exercises

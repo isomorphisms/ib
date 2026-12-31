@@ -84,6 +84,22 @@ proc finish(label, count) {
   test "$(rg -c -x HELD_RELEASED "$log")" = "$count"
   if rg -q -x HELD_TIMEOUT "$log" { exit 1 }
 }
+# A page-visible callback can precede the editable accessibility node.
+# An incomplete tree can be observed again. Never choose between editors.
+proc note_editor(ui) {
+  awk '
+    /class="android.webkit.WebView"/ && !/visible-to-user="false"/ { web++ }
+    /class="android.widget.EditText"/ {
+      fields++
+      if (/enabled="true"/ && /clickable="true"/ && !/visible-to-user="false"/ &&
+          !/:id\/reader_input"/ && !/:id\/visits_query"/) ready++
+    }
+    END {
+      if (fields>1) exit 2
+      if (!web || !ready) exit 1
+    }
+  ' "$ui"
+}
 proc check_note(ui) {
   awk '
     /class="android.widget.EditText"/ && /text="maple4729"/ &&
@@ -499,6 +515,20 @@ if (host) {
   }
   printf '%s\n' 'node class="android.widget.EditText" enabled="true" text="maple4729" bounds="[4,5][100,64]"' > "$evidence/note.ui"
   check_note "$evidence/note.ui"
+  printf '%s\n' 'node class="android.webkit.WebView"' > "$evidence/starting.ui"
+  try { note_editor "$evidence/starting.ui" }
+  test "$[_error.code]" = 1
+  sed 's/node/node clickable="true"/' "$evidence/note.ui" >> "$evidence/starting.ui"
+  note_editor "$evidence/starting.ui"
+  for change in '1d' 's/clickable="true"/clickable="false"/' 's/enabled="true"/enabled="false"/' \
+      '2s/node/node visible-to-user="false"/' '2s/node/node resource-id="test:id\/reader_input"/' {
+    sed "$change" "$evidence/starting.ui" > "$evidence/incomplete.ui"
+    try { note_editor "$evidence/incomplete.ui" }
+    test "$[_error.code]" = 1
+  }
+  sed '2p' "$evidence/starting.ui" > "$evidence/two-editors.ui"
+  try { note_editor "$evidence/two-editors.ui" }
+  test "$[_error.code]" = 2
   for fault in 's/maple4729/other/' 'a node resource-id="ib:id/reader_body"' 's/100,64/4,64/' \
       's/node/node visible-to-user="false"/' 's/enabled="true"/enabled="false"/' 'p' {
     sed "$fault" "$evidence/note.ui" > "$evidence/covered-note.ui"
@@ -691,11 +721,36 @@ proc launch(label, ...args) {
 }
 var observation = 0
 proc sample_ui(label) {
-  setglobal observation = observation + 1
-  var path = "/data/local/tmp/ib-held-$label-$observation.xml"
-  shell_user uiautomator dump "$path" > "$evidence/$label.dump"
-  device exec-out cat "$path" | tr '<' '\n' | tee "$evidence/$label.raw" | sed -E 's/(&#10;|&#13;|[[:space:]])+/ /g' > "$evidence/$label.ui"
-  rg -q -F "resource-id=\"$app:id/cancel_button\"" "$evidence/$label.ui"
+  # UiAutomator can exit successfully with a null root and no XML during
+  # WebView startup. Read a new file on each attempt, never repeat an action.
+  for sample in 1 2 3 {
+    setglobal observation = observation + 1
+    var path = "/data/local/tmp/ib-held-$label-$observation.xml"
+    var report = "$evidence/$label.$observation.dump"
+    shell_user uiautomator dump "$path" > "$report" 2>&1
+    cat "$report" >> "$evidence/$label.dump"
+    if rg -qxF 'ERROR: null root node returned by UiTestAutomationBridge.' "$report" {
+      sleep 0.15
+      continue
+    }
+    device exec-out cat "$path" | tr '<' '\n' | tee "$evidence/$label.raw" | sed -E 's/(&#10;|&#13;|[[:space:]])+/ /g' > "$evidence/$label.ui"
+    rg -q -F "resource-id=\"$app:id/cancel_button\"" "$evidence/$label.ui"
+    return 0
+  }
+  echo "FAIL $label could not observe an IB accessibility root" >&2
+  exit 1
+}
+proc sample_note(label) {
+  for attempt in 1 2 3 {
+    sample_ui "$label"
+    try { note_editor "$evidence/$label.ui" }
+    var status = _error.code
+    if (status === 0) { return 0 }
+    if (status !== 1) { echo "FAIL $label ambiguous note editor" >&2; exit 1 }
+    sleep 0.15
+  }
+  echo "FAIL $label missing enabled note editor" >&2
+  exit 1
 }
 proc document(label, body) {
   var title = 'Reader One'
@@ -1127,7 +1182,7 @@ proc enter_source(label, url) {
 }
 proc live_note(label) {
   same_activity "$label"
-  sample_ui "$label"
+  sample_note "$label"
   check_note "$evidence/$label.ui"
   var state = "/data/user/0/$app/files/state"
   device exec-out cat "$state/longview-current" > "$evidence/$label.selector"
@@ -1138,9 +1193,9 @@ proc live_note(label) {
   rg -qxF "tab_id	$(sed -n '3p' "$evidence/$label.selector")" "$evidence/$label.record"
   rg -qxF "origin	$live_url" "$evidence/$label.record"
   rg -qx 'renderer_id\t[a-f0-9]{48}' "$evidence/$label.record"
-  if (label !== 'note.held') {
-    cmp "$evidence/note.held.selector" "$evidence/$label.selector"
-    cmp "$evidence/note.held.record" "$evidence/$label.record"
+  if (label !== 'note.initial') {
+    cmp "$evidence/note.initial.selector" "$evidence/$label.selector"
+    cmp "$evidence/note.initial.record" "$evidence/$label.record"
   }
   curl --noproxy '*' --max-time 5 -fsS "$[live_url]counts" > "$evidence/$label.counts"
   rg -x 'page_requests\t1' "$evidence/$label.counts"
@@ -1150,9 +1205,11 @@ proc live_note(label) {
 printf '%s\n' '<html><head><title>Timetable</title></head><body><p>The afternoon train leaves Maple Street at four.</p></body></html>' > "$bodies/timetable.html"
 serve background 18496 timetable
 serve following 18497 valid
-launch background --es android.intent.extra.TEXT "$first_url"
-await_count background HELD_REQUEST 1
-checkpoint background.first running 1 "$first_url"
+# The worker times out after 15 seconds without a response. Fill the form
+# before starting the GET so WebView startup and typing do not use that time.
+cp "$evidence/after-protected.pid" "$evidence/background.pid"
+cp "$evidence/after-protected.activity" "$evidence/background.activity"
+same_activity background.ready
 enter_source note "$live_url"
 tap_history note "resource-id=\"$app:id/protected_open_button\""
 # Wait for the WebView before asking UiAutomation to inspect its edit field.
@@ -1163,10 +1220,23 @@ for attempt in @(seq 1 60) {
   sleep 0.1
 }
 rg "^event=5 host_pid=$live_pid .* code=0 " "$live/events"
-sample_ui note.field
+sample_note note.field
 tap_history note.field 'class="android.widget.EditText"'
 shell_user input text maple4729
 close_keyboard note.field
+live_note note.initial
+enter_source background.typed "$first_url"
+empty_source "$evidence/background.typed.sources.ui"
+if rg -x HELD_REQUEST "$evidence/background/server.log" { exit 1 }
+tap_history background.typed "resource-id=\"$app:id/read_button\""
+await_count background HELD_REQUEST 1
+checkpoint background.first running 1 "$first_url"
+# Choose the same form while the request is still held. Resume must keep
+# the renderer and unsent note alive without loading the origin again.
+sample_ui background.loading
+tap_history background.loading "resource-id=\"$app:id/sources_button\""
+sample_ui background.resume
+tap_history background.resume "resource-id=\"$app:id/protected_resume_button\""
 live_note note.held
 device exec-out cat "$arena/investigation" | cmp - "$evidence/background.first.task"
 release background
@@ -1175,7 +1245,7 @@ compare_attempt "$evidence/background.first.task" "$evidence/background.saved.ta
 live_note note.saved
 # Nothing is still downloading. Demand the reader's actual refusal message
 # before checking that the same unsent form is still usable. Never tap Search
-# unless the native input was cleared by Open protected page.
+# unless we have verified the empty native field after removing the GET URL.
 proc idle_action(label, button, message) {
   var before = "$label.before"
   sample_ui "$before"
@@ -1183,6 +1253,13 @@ proc idle_action(label, button, message) {
     tap_history "$before" "resource-id=\"$app:id/sources_button\""
     setvar before = "$label.sources"
     sample_ui "$before"
+    if (button === 'search_button') {
+      tap_history "$before" "resource-id=\"$app:id/reader_input\""
+      clear_source "$evidence/$before.ui"
+      close_keyboard "$before"
+      setvar before = "$label.cleared"
+      sample_ui "$before"
+    }
     empty_source "$evidence/$before.ui"
   }
   tap_history "$before" "resource-id=\"$app:id/$button\""
