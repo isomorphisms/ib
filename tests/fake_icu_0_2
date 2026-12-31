@@ -11,17 +11,23 @@ if test -n "${IB_FAKE_LOG:-}"; then
 fi
 
 case "$url" in
-  https://arxiv.org/abs/2203.11355)
+  https://arxiv.org/abs/2203.11355|https://arxiv.org/abs/2203.11355v1)
     cat "$fixtures/abstract.html"
     ;;
-  https://arxiv.org/html/2203.11355)
+  https://arxiv.org/html/2203.11355|https://arxiv.org/html/2203.11355v1)
     cat "$fixtures/paper.html"
     ;;
   https://arxiv.org/pdf/2203.11355)
+    cat "${IB_FAKE_LATEST:-$fixtures}/paper.pdf"
+    ;;
+  https://arxiv.org/pdf/2203.11355v1)
     cat "$fixtures/paper.pdf"
     ;;
   https://arxiv.org/html/2203.11355v1/figure1.png)
     cat "$fixtures/figure1.png"
+    ;;
+  https://arxiv.org/html/2203.11355v1/figure2.png)
+    cat "$fixtures/figure2.png"
     ;;
   *)
     printf 'fake ICU: unexpected URL: %s\n' "$url" >&2
