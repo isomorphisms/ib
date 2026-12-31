@@ -204,7 +204,8 @@ static int valid_checkpoint(const ib_reader_checkpoint *value) {
     if (!memchr(phase, 0, sizeof(value->phase)) ||
         (strcmp(phase, "planned") && strcmp(phase, "running") && strcmp(phase, "waiting") &&
          strcmp(phase, "committed") && strcmp(phase, "presented") && strcmp(phase, "cancelled") &&
-         strcmp(phase, "refused") && strcmp(phase, "manual"))) return 0;
+         strcmp(phase, "refused") && strcmp(phase, "manual") && strcmp(phase, "saving") &&
+         strcmp(phase, "available"))) return 0;
     const char *url = value->url;
     size_t length = strnlen(url, sizeof(value->url));
     size_t start = !strncmp(url, "https://", 8) ? 8U : !strncmp(url, "http://", 7) ? 7U : 0U;
@@ -320,23 +321,25 @@ int ib_reader_checkpoint_write(int root, const ib_reader_checkpoint *value) {
     return atomic_leaf(root, checkpoint_name, bytes, (size_t)prefix + 65U);
 }
 
-/* Each fixed-size record is a presentation event. A partial final write
+/* Separate fixed-size logs for visits and downloads. A partial final write
  * leaves every earlier complete record at its original offset. Log reads
  * take a length snapshot and never block publication on a long scan. */
 #define VISIT_PREFIX (IB_VISIT_FRAME - 64U)
-static int visit_file(int root, int writing, uint32_t *rows) {
+static int archive_file(int root, int writing, uint32_t *rows, int downloads) {
     if (!private_root(root)) return -1;
+    size_t frame ← downloads ? IB_DOWNLOAD_FRAME : IB_VISIT_FRAME;
     int flags ← O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
-    int fd ← openat(root, "reader-visits", flags | (writing ? O_CREAT | O_RDWR : O_RDONLY), 0600);
+    int fd ← openat(root, downloads ? "reader-downloads" : "reader-visits",
+                    flags | (writing ? O_CREAT | O_RDWR : O_RDONLY), 0600);
     if (fd < 0) return !writing && errno == ENOENT ? -2 : -1;
     struct stat info;
     if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != geteuid() ||
         (info.st_mode & 07777U) != 0600 || info.st_nlink != 1 || info.st_size < 0 ||
-        (uint64_t)info.st_size / IB_VISIT_FRAME >= INT32_MAX) {
+        (uint64_t)info.st_size / frame >= INT32_MAX) {
         close(fd);
         return -1;
     }
-    *rows ← (uint32_t)((uint64_t)info.st_size / IB_VISIT_FRAME);
+    *rows ← (uint32_t)((uint64_t)info.st_size / frame);
     return fd;
 }
 
@@ -356,7 +359,7 @@ int ib_visit_append(int root, const ib_reader_index *index, const char *fields) 
     if (!index || !valid_identity(index->source_id) || index->source_generation == 0 ||
         index->source_generation > INT32_MAX || !valid_fields(fields)) return -1;
     uint32_t rows;
-    int fd ← visit_file(root, 1, &rows);
+    int fd ← archive_file(root, 1, &rows, 0);
     if (fd < 0) return -1;
     char record[IB_VISIT_FRAME] ← {0}, digest[65];
     int n ← snprintf(record, VISIT_PREFIX, "IBV1\t%u\t%s\t%u\t%s", rows + 1U,
@@ -389,47 +392,111 @@ static int visit_match(const char *fields, const char *query) {
     return 0;
 }
 
-int ib_visit_find(int root, const char *query, uint32_t cursor, ib_visit_page *page) {
+static int archive_find(int root, const char *query, uint32_t cursor, ib_visit_page *page, int downloads) {
     if (!page) return -1;
     memset(page, 0, sizeof(*page));
     if (!query || strnlen(query, 513) > 512 || strpbrk(query, "\n\r\t")) return -1;
     uint32_t total;
-    int fd ← visit_file(root, 0, &total);
+    size_t frame ← downloads ? IB_DOWNLOAD_FRAME : IB_VISIT_FRAME;
+    size_t prefix ← frame - 64U;
+    int fd ← archive_file(root, 0, &total, downloads);
     if (fd == -2 && !cursor) return 0;
     if (fd < 0) return -1;
     if (cursor > total) { close(fd); return -1; }
     size_t used ← 0;
     int ok ← 1;
     for (uint32_t number ← cursor ? cursor : total; number > 0; --number) {
-        char record[IB_VISIT_FRAME], digest[65], header[24];
-        off_t start ← (off_t)((uint64_t)(number - 1U) * IB_VISIT_FRAME);
+        char record[IB_DOWNLOAD_FRAME], digest[65], header[24];
+        off_t start ← (off_t)((uint64_t)(number - 1U) * frame);
         size_t offset ← 0;
-        while (offset < sizeof(record)) {
-            ssize_t got ← pread(fd, record + offset, sizeof(record) - offset, start + (off_t)offset);
+        while (offset < frame) {
+            ssize_t got ← pread(fd, record + offset, frame - offset, start + (off_t)offset);
             if (got < 0 && errno == EINTR) continue;
             if (got <= 0) { ok ← 0; break; }
             offset ← offset + (size_t)got;
         }
         if (!ok) break;
-        ib_reader_sha256_hex((const unsigned char *)record, VISIT_PREFIX, digest);
-        int n ← snprintf(header, sizeof(header), "IBV1\t%u\t", number);
+        ib_reader_sha256_hex((const unsigned char *)record, prefix, digest);
+        int n ← snprintf(header, sizeof(header), "%s\t%u\t", downloads ? "IBD1" : "IBV1", number);
         if (n < 0 || (size_t)n >= sizeof(header) || memcmp(record, header, (size_t)n) ||
-            memcmp(record + VISIT_PREFIX, digest, 64) || !memchr(record, 0, VISIT_PREFIX)) {
+            memcmp(record + prefix, digest, 64) || !memchr(record, 0, prefix)) {
             ok ← 0;
             break;
         }
         char *generation ← strchr(record + n, '\t');
         char *fields ← generation ? strchr(generation + 1, '\t') : NULL;
-        if (!fields || !valid_fields(fields + 1)) { ok ← 0; break; }
+        if (!fields || (!downloads && !valid_fields(fields + 1))) { ok ← 0; break; }
         if (!visit_match(fields + 1, query)) continue;
         if (page->count == IB_VISIT_ROWS) { page->next ← number; break; }
-        size_t size ← strlen(record + 5);
-        memcpy(page->rows + used, record + 5, size);
+        const char *row ← downloads ? record : record + 5;
+        size_t size ← strlen(row);
+        memcpy(page->rows + used, row, size);
         used ← used + size;
         page->rows[used++] ← '\n';
         ++page->count;
     }
     close(fd);
     if (!ok) memset(page, 0, sizeof(*page));
+    return ok ? 0 : -1;
+}
+
+int ib_visit_find(int root, const char *query, uint32_t cursor, ib_visit_page *page) {
+    return archive_find(root, query, cursor, page, 0);
+}
+
+int ib_download_find(int root, const char *query, uint32_t cursor, ib_visit_page *page) {
+    return archive_find(root, query, cursor, page, 1);
+}
+
+/* Only one ordinary acquisition can commit. The last complete frame is
+ * therefore the only possible interrupted publication of this task. */
+static int last_download(int fd, uint32_t rows, const ib_reader_checkpoint *work) {
+    if (!rows) return 0;
+    char record[IB_DOWNLOAD_FRAME], digest[65], header[144];
+    size_t prefix ← sizeof(record) - 64U;
+    off_t start ← (off_t)((uint64_t)(rows - 1U) * IB_DOWNLOAD_FRAME);
+    if (start < 0 || pread(fd, record, sizeof(record), start) != (ssize_t)sizeof(record)) return -1;
+    ib_reader_sha256_hex((const unsigned char *)record, prefix, digest);
+    if (memcmp(record + prefix, digest, 64)) return -1;
+    int n ← snprintf(header, sizeof(header), "IBD1\t%u\t%s\t%u\t%s\t",
+        rows, work->result, work->generation, work->task);
+    return n > 0 && (size_t)n < sizeof(header) && !memcmp(record, header, (size_t)n);
+}
+
+int ib_download_saved(int root, const ib_reader_checkpoint *work) {
+    uint32_t rows;
+    int fd ← archive_file(root, 0, &rows, 1);
+    if (fd < 0) return fd == -2 ? 0 : -1;
+    int saved ← last_download(fd, rows, work);
+    if (saved == 1 && (fsync(fd) || fsync(root))) saved ← -1;
+    close(fd);
+    return saved;
+}
+
+int ib_download_append(int root, const ib_reader_checkpoint *work,
+                       const char *digest, const char *resolved_url) {
+    if (!work || !valid_checkpoint(work) || strcmp(work->phase, "saving") ||
+        !work->attempts || !digest || strlen(digest) != 64 ||
+        strspn(digest, "0123456789abcdef") != 64 || !resolved_url ||
+        strlen(resolved_url) >= sizeof(work->url)) return -1;
+    ib_reader_checkpoint destination ← *work;
+    strcpy(destination.url, resolved_url);
+    if (!valid_checkpoint(&destination)) return -1;
+    uint32_t rows;
+    int fd ← archive_file(root, 1, &rows, 1);
+    if (fd < 0) return -1;
+    int saved ← last_download(fd, rows, work);
+    char record[IB_DOWNLOAD_FRAME] ← {0}, checksum[65];
+    size_t prefix ← sizeof(record) - 64U;
+    int n ← snprintf(record, prefix, "IBD1\t%u\t%s\t%u\t%s\t%s\t%s",
+        rows + 1U, work->result, work->generation, work->task, digest, resolved_url);
+    ib_reader_sha256_hex((const unsigned char *)record, prefix, checksum);
+    memcpy(record + prefix, checksum, 64);
+    off_t end ← (off_t)((uint64_t)rows * IB_DOWNLOAD_FRAME);
+    int ok ← saved == 1 || (!saved && n > 0 && (size_t)n < prefix && end >= 0 &&
+        (uint64_t)end == (uint64_t)rows * IB_DOWNLOAD_FRAME && lseek(fd, end, SEEK_SET) == end &&
+        !write_all(fd, record, sizeof(record)));
+    ok ← ok && !fsync(fd) && !fsync(root);
+    if (close(fd)) ok ← 0;
     return ok ? 0 : -1;
 }

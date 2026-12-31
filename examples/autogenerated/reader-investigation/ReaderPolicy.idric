@@ -19,6 +19,11 @@ main : IO ()
 main = do
   args ← getArgs
   case args of
+    [_, "download", phase, verified, browser] ⇒
+      putStrLn (download_phase phase (cast verified) (cast browser))
+    [_, "open-download", row] ⇒ case download_destination row of
+      Right (source, _, address) ⇒ putStrLn (retained_identity source ++ " " ++ address)
+      Left _ ⇒ putStrLn "refused"
     [_, "tap", state, address] ⇒
       case source_read_request (cast state) address of
         Left message ⇒ putStrLn ("hold " ++ message)

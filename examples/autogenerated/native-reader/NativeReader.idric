@@ -481,6 +481,8 @@ reader_investigation_status activity state = do
                 else if state ≟ 5 then "Read paused. Automatic retries stopped. Cancel to start another read."
                 else if state ≟ 6 then "Waiting for the cancelled request to finish closing…"
                 else if state ≟ 7 then "The saved read could not be verified."
+                else if state ≟ 8 then "Saved offline. Open History and choose Downloads."
+                else if state ≟ 9 then "Could not finish saving the download. Free space and reopen IB to retry."
                 else ""
   write_view_text activity 2130903063 message
   primIO (set_reader_view_visibility view (if message ≟ "" then 8 else 0))
@@ -488,6 +490,10 @@ reader_investigation_status activity state = do
 %export "dex:reader_accept_receipt"
 reader_accept_receipt : Text → Text → Text → Text → Text → Text → Int32 → Int32
 reader_accept_receipt = accept_reader_receipt
+
+%export "dex:reader_download_phase"
+reader_download_phase : Text → Int32 → Int32 → Text
+reader_download_phase = download_phase
 
 %export "dex:reader_acquisition_progress"
 reader_acquisition_progress : ActivityReference → Text → IO ()
@@ -1036,6 +1042,44 @@ open_workbench activity = do
       present_workbench_sources activity 0 (history_sources history)
       primIO (show_workbench_projection activity 1)
 
+-- An empty path before the first visit must remain distinct from the
+-- empty token returned by Android for a detached row.
+download_revision : Text → Text
+download_revision wire = "Downloads\n" ++ wire
+
+present_downloads : ActivityReference → Int32 → List Text → IO ()
+present_downloads _ _ [] = pure ()
+present_downloads _ _ [""] = pure ()
+present_downloads activity position (row :: rest) = case download_destination row of
+  Left reason ⇒ write_view_text activity 2130903068 reason
+  Right (_, _, address) ⇒ do
+    primIO (present_workbench_source activity position ("Open offline\n" ++ address) row)
+    present_downloads activity (position + 1) rest
+
+%export "dex:reader_download_results"
+reader_download_results : ActivityReference → Text → Text → IO ()
+reader_download_results activity expected rows = do
+  current ← primIO retained_history_text
+  if expected /= current then write_view_text activity 2130903068 "History changed. Search again."
+    else do
+      primIO (begin_workbench_projection activity (download_revision current))
+      write_view_text activity 2130903068 (if rows ≟ "" then "No matching downloads."
+        else if rows ≟ "!" then "Downloads are unavailable."
+        else "Downloads, newest first")
+      if rows ≟ "!" then pure ()
+        else present_downloads activity 0 (forget (split (≟ '\n') rows))
+
+open_download : ActivityReference → Text → Text → IO ()
+open_download activity current binding =
+  case (existing_history current, download_destination binding) of
+    (Right history, Right (source, digest, address)) ⇒ do
+      let selected = history_arrive source history
+      accepted ← primIO (open_verified_source (retained_identity source)
+        (cast (retained_generation source)) (history_text selected) digest address)
+      if accepted ≟ 0 then primIO (show_workbench_projection activity 0)
+        else reader_acquisition_failed activity "This download is busy or unavailable."
+    _ ⇒ reader_acquisition_failed activity "This download could not be verified."
+
 present_archived_visits : ActivityReference → Int32 → List Text → IO ()
 present_archived_visits _ _ [] = pure ()
 present_archived_visits _ _ [""] = pure ()
@@ -1073,16 +1117,17 @@ open_workbench_source activity clicked position = do
   if expected ≟ "" then pure () else do
     current ← primIO retained_history_text
     binding ← primIO (workbench_binding clicked)
-    case (if binding ≟ "" then select_projected_source expected current position
-          else select_archived_source expected current binding) of
-      Left reason ⇒ reader_acquisition_failed activity reason
-      Right selected ⇒ case history_current selected of
-        Nothing ⇒ reader_acquisition_failed activity "That retained occurrence has no source."
-        Just source ⇒ do
-          accepted ← primIO (open_history_source (retained_identity source)
-            (cast (retained_generation source)) (history_text selected))
-          if accepted ≟ 0 then primIO (show_workbench_projection activity 0)
-            else reader_acquisition_failed activity "Retained source is busy or unavailable."
+    if expected ≟ download_revision current then open_download activity current binding
+      else case (if binding ≟ "" then select_projected_source expected current position
+            else select_archived_source expected current binding) of
+        Left reason ⇒ reader_acquisition_failed activity reason
+        Right selected ⇒ case history_current selected of
+          Nothing ⇒ reader_acquisition_failed activity "That retained occurrence has no source."
+          Just source ⇒ do
+            accepted ← primIO (open_history_source (retained_identity source)
+              (cast (retained_generation source)) (history_text selected))
+            if accepted ≟ 0 then primIO (show_workbench_projection activity 0)
+              else reader_acquisition_failed activity "Retained source is busy or unavailable."
 
 %export "dex:receive_reader_action"
 receive_reader_action : ActivityReference → ViewReference → IO ()
@@ -1092,6 +1137,7 @@ receive_reader_action activity clicked = do
     then open_workbench_source activity clicked (identity - 15794176)
     else if identity ≟ 2130903066 then search_visits activity 0
     else if identity ≟ 2130903067 then search_visits activity 1
+    else if identity ≟ 2130903078 then search_visits activity 2
     else if identity ≟ 2130903055
       then do
         label ← read_view_text activity 2130903055

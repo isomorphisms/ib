@@ -72,7 +72,7 @@ Java_org_isomorphisms_ib_ReaderBridge_workbenchBegin(JNIEnv *e, jclass ignored,
     (*e)->CallVoidMethod(e, entries, m3_method(e, entries, "setTag", "(Ljava/lang/Object;)V"), revision);
     M3Theme theme ← m3_theme(e, activity);
     jobject label ← m3_new(e, activity, "android/widget/TextView");
-    jstring title ← (*e)->NewStringUTF(e, "Retained visits\nRead a verified source, then return to this history. This view does not restore a live site session.");
+    jstring title ← (*e)->NewStringUTF(e, "Saved sources\nOpen an offline copy. Live site sessions stay separate.");
     m3_text(e, label, title, theme, 16.0f);
     m3_add(e, entries, label, -1, -2, 0.0f);
     (*e)->PopLocalFrame(e, NULL);

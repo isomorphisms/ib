@@ -24,6 +24,7 @@ if cmp -s "$bodies/chart.html" "$bodies/changed.html" { exit 1 }
 var server = "$evidence/fixture-server"
 var running = {}
 var rooted = false
+var live_bound = false
 proc stop_fixture(label) {
   var pid = running[label]
   kill -KILL "$pid"
@@ -32,6 +33,7 @@ proc stop_fixture(label) {
   setglobal running[label] = ''
 }
 trap --add EXIT {
+  if (live_bound) { try { device reverse --remove tcp:18495 } }
   for label in (running) {
     var child = running[label]
     if (len(child) > 0) { try { kill -KILL "$child" } }
@@ -81,6 +83,29 @@ proc finish(label, count) {
   test "$(rg -c -x HELD_REQUEST "$log")" = "$count"
   test "$(rg -c -x HELD_RELEASED "$log")" = "$count"
   if rg -q -x HELD_TIMEOUT "$log" { exit 1 }
+}
+proc check_note(ui) {
+  awk '
+    /class="android.widget.EditText"/ && /text="maple4729"/ &&
+      /enabled="true"/ && !/visible-to-user="false"/ { notes++ }
+    /:id\/(reader_body|sources_panel|visits_panel|workbench_scroll)"/ { covered++ }
+    END { exit !(notes==1 && !covered) }
+  ' "$ui"
+}
+proc check_download(file, task, digest) {
+  # The download must identify this task and receipt, not just its URL.
+  var result = $(sed -n '3p' "$task")
+  var generation = $(sed -n '5p' "$task")
+  var task_id = $(sed -n '2p' "$task")
+  var url = $(sed -n '8p' "$task")
+  var checksum = $(tail -c 2560 "$file" | head -c 2496 | sha256sum | cut -d ' ' -f 1)
+  test "$checksum" = "$(tail -c 64 "$file")"
+  tail -c 2560 "$file" | head -c 2496 | tr -d '\000' |
+    awk -F '\t' -v id="$result" -v n="$generation" -v task="$task_id" -v digest="$digest" -v url="$url" '
+      $1=="IBD1" && $2~/^[1-9][0-9]*$/ && "x"$3=="x"id && $4==n &&
+        "x"$5=="x"task && "x"$6=="x"digest && $7==url && NF==7 { ok=1 }
+      END { exit !(NR==1 && ok) }
+    '
 }
 proc validate(record, phase, attempts, address) {
   test "$(wc -l < "$record")" = 9
@@ -274,6 +299,22 @@ if (host) {
     printf '%s\n' "$digest" >> "$file"
     validate "$file" running "$step" "$held"
   }
+  printf '%s\n' 'node class="android.widget.EditText" enabled="true" text="maple4729"' > "$evidence/note.ui"
+  check_note "$evidence/note.ui"
+  for fault in 's/maple4729/other/' 'a node resource-id="ib:id/reader_body"' {
+    sed "$fault" "$evidence/note.ui" > "$evidence/covered-note.ui"
+    try { check_note "$evidence/covered-note.ui" }
+    test "$[_error.code]" = 1
+  }
+  var fixture_digest = $(sha256sum "$bodies/ordinary.html" | cut -d ' ' -f 1)
+  printf 'IBD1\t1\t%048d\t7\t%048d\t%s\t%s' 4 3 "$fixture_digest" "$held" > "$evidence/download.fixture"
+  truncate -s 2496 "$evidence/download.fixture"
+  var frame_hash = $(sha256sum "$evidence/download.fixture" | cut -d ' ' -f 1)
+  printf '%s' "$frame_hash" >> "$evidence/download.fixture"
+  check_download "$evidence/download.fixture" "$evidence/attempt-1" "$fixture_digest"
+  sed '2s/3/9/' "$evidence/attempt-1" > "$evidence/other-download"
+  try { check_download "$evidence/download.fixture" "$evidence/other-download" "$fixture_digest" 2> "$evidence/wrong-download.err" }
+  test "$[_error.code]" = 1
   compare_attempt "$evidence/attempt-1" "$evidence/attempt-1" same
   compare_attempt "$evidence/attempt-1" "$evidence/attempt-2" retry
   sed '4s/2/1/' "$evidence/attempt-2" > "$evidence/reused-attempt"
@@ -385,6 +426,10 @@ proc sample_ui(label) {
 proc document(label, body) {
   var title = 'Reader One'
   var text = 'First retained fixture'
+  if (body === 'timetable') {
+    setvar title = 'Timetable'
+    setvar text = 'The afternoon train leaves Maple Street at four.'
+  }
   if (body === 'malformed') {
     setvar title = 'Reader Two'
     setvar text = 'Second retained fixture'
@@ -765,7 +810,228 @@ verify_ordinary "$address" "$size"
 snapshot ordinary
 publication "$baseline" "$evidence/ordinary-arena" "$evidence/ordinary.task" ordinary "$address"
 cp "$evidence/ordinary.frame" "$evidence/ordinary.tsv"
+
+# A held ordinary read finishes while a protected form owns the screen.
+# Keep both origins alive until the second read and the live form have
+# been observed. No reattachment or cancellation may free the first slot.
+var first_url = 'http://10.0.2.2:18496/held-uncommitted'
+var next_url = 'http://10.0.2.2:18497/held-uncommitted'
+var live_url = 'http://127.0.0.1:18495/'
+var live = "$evidence/live"
+mkdir "$live"
+printf '%s\n' '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">' \
+  '<form method="post" action="/ambiguous"><label>Platform note <input autocomplete="off" name="note"></label><button>Submit note</button></form>' \
+  > "$live/admin.html"
+fork { exec "$evidence/protected/server" 18495 "$live" > "$live/server.log" 2> "$live/server.err" }
+setglobal running['live'] = $!
+await_count live 'READY 18495' 1
+device reverse --no-rebind tcp:18495 tcp:18495
+setglobal live_bound = true
+proc same_activity(label) {
+  test "$(device shell pidof "$app" | tr -d '\r')" = "$(cat "$evidence/background.pid")"
+  device shell dumpsys activity activities | tr -d '\r' |
+    awk -v name="$component" '/[Rr]esumedActivity.*ActivityRecord\{/ && index($0,name) {sub(/^.*ActivityRecord\{/,""); if(!seen++)print $1}' \
+    > "$evidence/$label.activity"
+  cmp "$evidence/background.activity" "$evidence/$label.activity"
+}
+proc close_keyboard(label) {
+  device shell dumpsys input_method > "$evidence/$label.keyboard"
+  if rg -q 'mInputShown=true' "$evidence/$label.keyboard" { shell_user input keyevent KEYCODE_BACK }
+}
+proc enter_source(label, url) {
+  sample_ui "$label.reader"
+  tap_history "$label.reader" "resource-id=\"$app:id/sources_button\""
+  sample_ui "$label.sources"
+  tap_history "$label.sources" "resource-id=\"$app:id/reader_input\""
+  if ! rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/$label.sources.ui" | rg -q -F 'text=""' {
+    shell_user input keyevent KEYCODE_MOVE_END
+    for group in 1 2 3 4 5 6 { shell_user input keyevent 67 67 67 67 67 67 67 67 67 67 }
+  }
+  shell_user input text "$url"
+  close_keyboard "$label"
+  sample_ui "$label"
+  rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/$label.ui" | rg -F "text=\"$url\""
+}
+proc live_note(label) {
+  same_activity "$label"
+  sample_ui "$label"
+  check_note "$evidence/$label.ui"
+  curl --noproxy '*' --max-time 5 -fsS "$[live_url]counts" > "$evidence/$label.counts"
+  rg -x 'page_requests\t1' "$evidence/$label.counts"
+  curl --noproxy '*' --max-time 5 -fsS "$[live_url]submission-counts" > "$evidence/$label.submissions"
+  printf '0\t0\n' | cmp - "$evidence/$label.submissions"
+}
+printf '%s\n' '<html><head><title>Timetable</title></head><body><p>The afternoon train leaves Maple Street at four.</p></body></html>' > "$bodies/timetable.html"
+serve background 18496 timetable
+serve following 18497 valid
+launch background --es android.intent.extra.TEXT "$first_url"
+await_count background HELD_REQUEST 1
+checkpoint background.first running 1 "$first_url"
+enter_source note "$live_url"
+tap_history note "resource-id=\"$app:id/protected_open_button\""
+# Wait for the WebView before asking UiAutomation to inspect its edit field.
+var live_pid = $(cat "$evidence/background.pid")
+for attempt in @(seq 1 60) {
+  device logcat -d --pid="$live_pid" -v raw -s IBLongView:I '*:S' > "$live/events"
+  if rg -q "^event=5 host_pid=$live_pid .* code=0 " "$live/events" { break }
+  sleep 0.1
+}
+rg "^event=5 host_pid=$live_pid .* code=0 " "$live/events"
+sample_ui note.field
+tap_history note.field 'class="android.widget.EditText"'
+shell_user input text maple4729
+close_keyboard note.field
+live_note note.held
+device exec-out cat "$arena/investigation" | cmp - "$evidence/background.first.task"
+release background
+checkpoint background.saved available 1 "$first_url"
+compare_attempt "$evidence/background.first.task" "$evidence/background.saved.task" same
+live_note note.saved
+snapshot background
+var saved = "$evidence/background-arena"
+var saved_id = $(sed -n '3p' "$evidence/background.saved.task")
+var saved_generation = $(sed -n '5p' "$evidence/background.saved.task")
+var original = $(sha256sum "$bodies/timetable.html" | cut -d ' ' -f 1)
+cmp "$saved/investigation" "$evidence/background.saved.task"
+cmp "$evidence/ordinary-arena/last-source" "$saved/last-source"
+cmp "$evidence/ordinary-arena/reader-visits" "$saved/reader-visits"
+test ! -e "$evidence/ordinary-arena/receipts/$saved_id.tsv"
+sh "$aici/ib-source/verify.sh" "$saved" "$saved_id" "$saved_generation" "$first_url" > "$live/readback"
+rg -x -F "sha256	$original" "$saved/receipts/$saved_id.tsv"
+check_download "$saved/reader-downloads" "$evidence/background.saved.task" "$original"
+
+enter_source following.typed "$next_url"
+if rg -x HELD_REQUEST "$evidence/following/server.log" { exit 1 }
+tap_history following.typed "resource-id=\"$app:id/read_button\""
+await_count following HELD_REQUEST 1
+checkpoint following.first running 1 "$next_url"
+release following
+checkpoint following.done presented 1 "$next_url"
+compare_attempt "$evidence/following.first.task" "$evidence/following.done.task" same
+document following.online valid
+same_activity following.online
+snapshot following
+var following = "$evidence/following-arena"
+publication "$saved" "$following" "$evidence/following.done.task" valid "$next_url"
+cmp "$saved/reader-downloads" "$following/reader-downloads"
+if rg -a -F "$saved_id" "$following/reader-visits" { echo 'FAIL the unopened download created a visit' >&2; exit 1 }
+tap_history following.online "resource-id=\"$app:id/sources_button\""
+sample_ui note.resume
+tap_history note.resume "resource-id=\"$app:id/protected_resume_button\""
+live_note note.resumed
+finish background 1
+finish following 1
+device reverse --remove tcp:18495
+setglobal live_bound = false
+stop_fixture live
 authority_off
+
+# A cold restart must restore B. Only choosing the saved download should
+# select A or create a visit to it. The two reader origins are now gone.
+shell_user am force-stop "$app"
+launch download.cold
+test "$(cat "$evidence/download.cold.pid")" != "$live_pid"
+document download.cold valid
+device exec-out cat "$arena/last-source" | cmp - "$following/last-source"
+tap_history download.cold "resource-id=\"$app:id/workbench_button\""
+sample_ui download.history
+tap_history download.history "resource-id=\"$app:id/downloads_button\""
+for attempt in @(seq 1 8) {
+  sample_ui downloads
+  if rg -F "content-desc=\"Open offline $first_url\"" "$evidence/downloads.ui" { break }
+}
+tap_history downloads "content-desc=\"Open offline $first_url\""
+document download.open timetable
+var prefix = "$evidence/download.prefix"
+var pos = int($(sed -n '5p' "$following/last-source")) + 1
+printf 'IBLAST2\n%s\n%s\nIBH1\n%s\n' "$saved_id" "$saved_generation" "$pos" > "$prefix"
+sed '1,5d;$d' "$following/last-source" >> "$prefix"
+printf '%s\t%s\n' "$saved_id" "$saved_generation" >> "$prefix"
+cp "$prefix" "$evidence/download.index"
+sha256sum "$prefix" | cut -d ' ' -f 1 >> "$evidence/download.index"
+await_cursor download.open download
+var prior_visits = int($(wc -c < "$following/reader-visits"))
+# The ordered writer publishes the cursor before appending the visit.
+for attempt in @(seq 1 80) {
+  device exec-out cat "$arena/reader-visits" > "$evidence/download.visits"
+  if test "$(wc -c < "$evidence/download.visits")" = "$[prior_visits + 2048]" { break }
+  sleep 0.1
+}
+test "$(wc -c < "$evidence/download.visits")" = "$[prior_visits + 2048]"
+snapshot download.open
+var opened = "$evidence/download.open-arena"
+cmp "$following/responses.arena" "$opened/responses.arena"
+cmp "$following/responses.arena.used" "$opened/responses.arena.used"
+diff -r "$following/receipts" "$opened/receipts"
+cmp "$saved/reader-downloads" "$opened/reader-downloads"
+cmp -n "$prior_visits" "$following/reader-visits" "$opened/reader-visits"
+test "$(wc -c < "$opened/reader-visits")" = "$[prior_visits + 2048]"
+rg -a -F -o "$saved_id" "$opened/reader-visits" | wc -l | rg -x ' *1'
+sh "$aici/ib-source/verify.sh" "$opened" "$saved_id" "$saved_generation" "$first_url" > "$evidence/download.readback"
+
+# Select a different local source while each ordinary GET is still on
+# the server. Back selects B, then the archived visit for A restores the
+# tail expected by the next independent observer.
+head -n 5 "$following/last-source" > "$evidence/back.prefix"
+sed '1,5d;$d' "$opened/last-source" >> "$evidence/back.prefix"
+cp "$evidence/back.prefix" "$evidence/back.index"
+sha256sum "$evidence/back.prefix" | cut -d ' ' -f 1 >> "$evidence/back.index"
+var prior_downloads = "$opened/reader-downloads"
+proc select_while_held(label, port, body, selected, expected) {
+  var url = "http://10.0.2.2:$port/held-uncommitted"
+  serve "$label" "$port" "$body"
+  enter_source "$label.typed" "$url"
+  tap_history "$label.typed" "resource-id=\"$app:id/read_button\""
+  await_count "$label" HELD_REQUEST 1
+  checkpoint "$label.first" running 1 "$url"
+  sample_ui "$label.busy"
+  if (label === 'held-back') {
+    tap_history "$label.busy" "resource-id=\"$app:id/back_button\""
+  } else {
+    tap_history "$label.busy" "resource-id=\"$app:id/workbench_button\""
+    sample_ui held.archive
+    tap_history held.archive "resource-id=\"$app:id/visits_find\""
+    for attempt in @(seq 1 6) {
+      sample_ui held.matches
+      if rg -F 'Matching visits, newest first' "$evidence/held.matches.ui" { break }
+    }
+    rg -F 'class="android.widget.Button"' "$evidence/held.matches.ui" | rg -F 'Timetable' |
+      rg -F 'http://10.0.2.2:18496/' | rg -F "Generation $saved_generation "
+    tap_history held.matches 'Timetable'
+  }
+  document "$label.selected" "$selected"
+  await_cursor "$label.selected" "$expected"
+  device exec-out cat "$arena/investigation" | cmp - "$evidence/$label.first.task"
+  release "$label"
+  checkpoint "$label.saved" available 1 "$url"
+  compare_attempt "$evidence/$label.first.task" "$evidence/$label.saved.task" same
+  document "$label.completed" "$selected"
+  finish "$label" 1
+  test "$(device shell pidof "$app" | tr -d '\r')" = "$(cat "$evidence/download.cold.pid")"
+  device exec-out cat "$arena/last-source" | cmp - "$evidence/$expected.index"
+  device exec-out cat "$arena/reader-visits" | cmp - "$opened/reader-visits"
+  device exec-out cat "$arena/reader-downloads" > "$evidence/$label.downloads"
+  var length = int($(wc -c < "$prior_downloads"))
+  cmp -n "$length" "$prior_downloads" "$evidence/$label.downloads"
+  test "$(wc -c < "$evidence/$label.downloads")" = "$[length + 2560]"
+  var digest = $(sha256sum "$bodies/$body.html" | cut -d ' ' -f 1)
+  check_download "$evidence/$label.downloads" "$evidence/$label.saved.task" "$digest"
+  setglobal prior_downloads = "$evidence/$label.downloads"
+  printf '%s\n' "$digest" > "$evidence/$label.sha256"
+}
+authority_on selections
+select_while_held held-back 18498 malformed valid back
+select_while_held held-history 18499 chart timetable download
+authority_off
+snapshot selections
+for label in held-back held-history {
+  var task = "$evidence/$label.saved.task"
+  var result = $(sed -n '3p' "$task")
+  sh "$aici/ib-source/verify.sh" "$evidence/selections-arena" "$result" \
+    "$(sed -n '5p' "$task")" "$(sed -n '8p' "$task")" > "$evidence/$label.readback"
+  awk -F '\t' '$1=="sha256" {print $2}' "$evidence/selections-arena/receipts/$result.tsv" | cmp - "$evidence/$label.sha256"
+}
+
 device unroot > "$evidence/unroot.txt" 2>&1
 device wait-for-device
 device shell id -u | tr -d '\r' | rg -x 2000
@@ -778,4 +1044,6 @@ printf 'protected_lost_reply_once\tPASS\noffline_reader_after_protected_loss\tPA
 printf 'chart_reflow_single_GET\tPASS\nchart_cold_offline_original_columns\tPASS\n' >> "$evidence/receipt.tsv"
 printf 'unavailable_draft_preserved\tPASS\nordinary_read_visible\tPASS\nphysical_A1\tNOT_RUN\n' >> "$evidence/receipt.tsv"
 cat "$evidence/ordinary.tsv" >> "$evidence/receipt.tsv"
+printf 'protected_background_download\tPASS\nnext_read_first_tap\tPASS\nlive_note_no_submission\tPASS\noffline_download_visit\tPASS\n' >> "$evidence/receipt.tsv"
+printf 'held_back_selection\tPASS\nheld_history_selection\tPASS\n' >> "$evidence/receipt.tsv"
 cat "$evidence/receipt.tsv"

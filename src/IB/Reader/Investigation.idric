@@ -1,9 +1,35 @@
 module IB.Reader.Investigation
 
 import Data.Text
+import Data.List1
 import IB.LongViewTask
 import IB.WorkerLifecycle
 import IB.Reader.Navigation
+
+-- Only the ordinary, checked HTTP result can be reopened without running
+-- a live browser. The adapter calls this after receipt acceptance.
+export
+download_phase : Text → Int32 → Int32 → Text
+download_phase "committed" 1 0 = "available"
+download_phase "saving" 1 0 = "available"
+download_phase phase _ _ = phase
+
+-- A download is a destination, never evidence of exposure. The verified
+-- open still requires independent receipt, URL and byte checks.
+export
+download_destination : Text → Either Text (RetainedSource, Text, Text)
+download_destination row = case forget (split (≟ '\t') row) of
+  ["IBD1", ordinal, identity, generation, task, digest, address] ⇒ do
+    source ← retained_source identity generation
+    request ← navigation_request address
+    case (durable_identity identity, durable_identity task) of
+      (Just _, Just _) ⇒
+        if identity /= task && ordinal /= "" && all isDigit (unpack ordinal) &&
+           length (unpack digest) ≟ 64 && navigation_address request ≟ address
+          then Right (source, digest, address)
+          else Left "Invalid download metadata."
+      _ ⇒ Left "Invalid download identity."
+  _ ⇒ Left "Malformed download."
 
 -- This boundary is entered only after the old callback has lost its sole
 -- private ingress, or on a new host. A live attempt must never be recovered

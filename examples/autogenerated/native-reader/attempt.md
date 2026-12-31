@@ -1,5 +1,15 @@
 # Native reader application boundary
 
+## Downloads completed behind another surface
+
+`download_phase : Text → Int32 → Int32 → Text` distinguishes a checked
+ordinary receipt that may be offered offline from one still waiting for
+verification or browser work. A hidden completion has no presentation
+authority. Persist task, source, generation, digest and final URL before
+releasing its slot. Use the existing History worker for a separate Downloads
+list and the verified destination path for the user's explicit open.
+Only the resulting presentation can create a visit.
+
 ## Showing Shizuku availability
 
 `reader_permission_changed : ActivityReference → Int32 → IO ()` updates

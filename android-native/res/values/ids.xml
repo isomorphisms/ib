@@ -22,6 +22,7 @@
     <item type="id" name="visits_query" />
     <item type="id" name="visits_find" />
     <item type="id" name="visits_older" />
+    <item type="id" name="downloads_button" />
     <item type="id" name="visits_status" />
     <item type="id" name="investigation_status" />
     <item type="id" name="protected_open_button" />

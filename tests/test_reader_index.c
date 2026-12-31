@@ -108,6 +108,29 @@ static void checkpoint_cases(int root) {
     assert(ib_reader_checkpoint_write(root, &running) == -1);
     fault = NONE;
     checkpoint_matches(root, &running);
+    ib_reader_checkpoint download = running;
+    strcpy(download.phase, "saving");
+    char content[65];
+    ib_reader_sha256_hex((const unsigned char *)"page", 4, content);
+    ib_visit_page downloads;
+    fault = PARTIAL_FULL;
+    writes = 0;
+    assert(ib_download_append(root, &download, content, download.url) == -1);
+    fault = NONE;
+    assert(!ib_download_find(root, "", 0, &downloads) && !downloads.count);
+    fault = FILE_SYNC;
+    assert(ib_download_append(root, &download, content, download.url) == -1);
+    fault = NONE;
+    assert(!ib_download_append(root, &download, content, download.url));
+    assert(!ib_download_find(root, "", 0, &downloads) && downloads.count == 1);
+    for (unsigned i = 1; i <= IB_VISIT_ROWS; ++i) {
+        download.generation++;
+        download.task[0] = (char)('0' + i);
+        assert(!ib_download_append(root, &download, content, download.url));
+    }
+    assert(!ib_download_find(root, "", 0, &downloads) && downloads.count == IB_VISIT_ROWS && downloads.next == 1);
+    assert(!ib_download_find(root, "", 1, &downloads) && downloads.count == 1 && !downloads.next);
+    assert(!unlinkat(root, "reader-downloads", 0));
     ib_reader_checkpoint maximum = running;
     maximum.attempts = maximum.generation = INT32_MAX;
     strcpy(maximum.phase, "cancelled");
