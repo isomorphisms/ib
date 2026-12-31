@@ -73,6 +73,16 @@ renderer and host death, and a read-only manual resume. The output is refused
 if the renderer cannot be attributed to this Activity or the server receives
 a second submission. This is synthetic verification only.
 
+The installed recovery check then uses the protected Resume button on the
+same task after successive force-stops. IB advances the saved host generation
+on open. The observer only reads the private task files. At host 8 it starts
+another Activity in the same process, then force-stops and reopens IB at host
+9. Android must report a new foreground Activity token for each replacement.
+Only the Activity change at host 8 may retain the PID and persisted host
+identity. The task, tab, navigation, two journal events and single server
+effect must survive. The fixture counts every page request separately.
+The observer's `--controls` mode tests the evidence checks without Android.
+
 From any directory, supply absolute paths:
 
 `grease verify-server.grease IB QUALIFIED_ICK NEW_EVIDENCE`

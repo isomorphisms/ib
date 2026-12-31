@@ -56,6 +56,12 @@ find_reader_view : ActivityReference → Int32 → PrimIO ViewReference
 incoming_intent : ActivityReference → PrimIO IntentReference
 %foreign "dex:virtual:Landroid/content/Intent;:getStringExtra:(Ljava/lang/String;)Ljava/lang/String;"
 incoming_text : IntentReference → Text → PrimIO Text
+%foreign "dex:virtual:Landroid/content/Intent;:hasExtra:(Ljava/lang/String;)Z"
+has_request_extra : IntentReference → Text → PrimIO Int32
+%foreign "dex:virtual:Landroid/app/Activity;:finish:()V"
+finish_chart_request : ActivityReference → PrimIO ()
+%foreign "dex:virtual:Landroid/app/Activity;:setResult:(I)V"
+chart_result_code : ActivityReference → Int32 → PrimIO ()
 %foreign "dex:static:Landroid/text/TextUtils;:isEmpty:(Ljava/lang/CharSequence;)Z"
 raw_text_is_empty : Text → PrimIO Int32
 %foreign "dex:virtual:Landroid/content/Intent;:getAction:()Ljava/lang/String;"
@@ -113,6 +119,10 @@ current_acquisition_capability : PrimIO Int32
 request_acquisition_permission : PrimIO Int32
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:attach:(Landroid/app/Activity;)I"
 attach_reader_host : ActivityReference → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:pickSong:(Landroid/app/Activity;Ljava/lang/String;)I"
+open_song_picker : ActivityReference → Text → PrimIO Int32
+%foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:chartAction:(Landroid/app/Activity;I)V"
+chart_action : ActivityReference → Int32 → PrimIO ()
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:resume:(Landroid/app/Activity;)I"
 resume_reader_host : ActivityReference → PrimIO Int32
 %foreign "dex:static:Lorg/isomorphisms/ib/ReaderBridge;:detach:(Landroid/app/Activity;)V"
@@ -481,6 +491,8 @@ reader_investigation_status activity state = do
                 else if state ≟ 5 then "Read paused. Automatic retries stopped. Cancel to start another read."
                 else if state ≟ 6 then "Waiting for the cancelled request to finish closing…"
                 else if state ≟ 7 then "The saved read could not be verified."
+                else if state ≟ 8 then "Saved offline. Open History and choose Downloads."
+                else if state ≟ 9 then "Could not finish saving the download. Free space and reopen IB to retry."
                 else ""
   write_view_text activity 2130903063 message
   primIO (set_reader_view_visibility view (if message ≟ "" then 8 else 0))
@@ -488,6 +500,10 @@ reader_investigation_status activity state = do
 %export "dex:reader_accept_receipt"
 reader_accept_receipt : Text → Text → Text → Text → Text → Text → Int32 → Int32
 reader_accept_receipt = accept_reader_receipt
+
+%export "dex:reader_download_phase"
+reader_download_phase : Text → Int32 → Int32 → Text
+reader_download_phase = download_phase
 
 %export "dex:reader_acquisition_progress"
 reader_acquisition_progress : ActivityReference → Text → IO ()
@@ -969,26 +985,62 @@ process_fresh_reader_request activity intent = do
       if empty ≟ 0 then navigate_to activity raw_text
         else present_source_text activity "Open Sources, enter an HTTP(S) URL, and select Read. Retained documents reopen after layout."
 
-%export "dex:create_reader"
-create_reader : ActivityReference → SavedStateReference → IO ()
-create_reader activity saved_state = do
+-- Keep the mode on this Activity until Android returns it to the caller.
+-- A flag only selects the route. The fresh caller and query must still pass
+-- the same checks as an ordinary text search before a WebView can be opened.
+chart_request : IntentReference → IO Bool
+chart_request intent = do
+  search ← is_search_request intent
+  if not search then pure False else do
+    present ← primIO (has_request_extra intent "org.isomorphisms.ib.pick_chart")
+    pure (present /= 0)
+
+refuse_chart : ActivityReference → IO ()
+refuse_chart activity = do
+  primIO (chart_result_code activity 1)
+  primIO (finish_chart_request activity)
+
+start_chart : ActivityReference → IntentReference → IO ()
+start_chart activity intent = do
+  requested ← search_address_from_intent activity intent
+  primIO (remove_request_extra intent "query")
+  case requested of
+    Left _ ⇒ refuse_chart activity
+    Right address ⇒ do
+      picker ← primIO (incoming_text intent "org.isomorphisms.ib.pick_chart")
+      empty ← primIO (raw_text_is_empty picker)
+      if empty /= 0 then refuse_chart activity
+        else if picker /= "1" then refuse_chart activity
+        else do
+          opened ← primIO (open_song_picker activity address)
+          if opened ≟ 0 then pure () else refuse_chart activity
+
+create_document_reader : ActivityReference → IntentReference → Int32 → IO ()
+create_document_reader activity intent fresh = do
   primIO (apply_reader_layout activity reader_layout)
   primIO (apply_native_theme activity)
   attached ← primIO (attach_reader_host activity)
   if attached ≟ 0 then refresh_acquisition_capability activity
     else reader_acquisition_failed activity "Private source storage or the native reader adapter is unavailable."
-  intent ← primIO (incoming_intent activity)
-  state_object ← primIO (saved_state_object saved_state)
-  fresh ← primIO (saved_state_is_absent state_object)
   if fresh ≟ 0
     then do
       consume_initial_request activity intent
       present_source_text activity "Reopening the last committed readable document…"
     else process_fresh_reader_request activity intent
 
-%export "dex:resume_reader"
-resume_reader : ActivityReference → IO ()
-resume_reader activity = do
+%export "dex:create_reader"
+create_reader : ActivityReference → SavedStateReference → IO ()
+create_reader activity saved_state = do
+  intent ← primIO (incoming_intent activity)
+  state_object ← primIO (saved_state_object saved_state)
+  fresh ← primIO (saved_state_is_absent state_object)
+  picker ← chart_request intent
+  if not picker then create_document_reader activity intent fresh
+    else if fresh ≟ 0 then primIO (finish_chart_request activity)
+      else start_chart activity intent
+
+resume_document_reader : ActivityReference → IO ()
+resume_document_reader activity = do
   primIO (apply_native_theme activity)
   capability ← primIO current_acquisition_capability
   reader_permission_changed activity capability
@@ -1003,6 +1055,13 @@ resume_reader activity = do
   _ ← primIO (resume_protected_page activity)
   pure ()
 
+%export "dex:resume_reader"
+resume_reader : ActivityReference → IO ()
+resume_reader activity = do
+  intent ← primIO (incoming_intent activity)
+  picker ← chart_request intent
+  if picker then pure () else resume_document_reader activity
+
 %export "dex:destroy_reader"
 destroy_reader : ActivityReference → IO ()
 destroy_reader activity = do
@@ -1013,10 +1072,12 @@ destroy_reader activity = do
 receive_reader_new_intent : ActivityReference → IntentReference → IO ()
 receive_reader_new_intent activity delivered = do
   current ← primIO (incoming_intent activity)
-  consume_initial_request activity current
   -- API 29/34 does not authenticate a new warm sender through the original
   -- Activity.getCallingPackage. Require the maintained fresh caller route.
-  write_view_text activity reader_status "Search refused: start a fresh ChordReader handoff or enter a URL in Sources."
+  picker ← chart_request current
+  if picker then pure () else do
+    consume_initial_request activity current
+    write_view_text activity reader_status "Search refused: start a fresh ChordReader handoff or enter a URL in Sources."
 
 present_workbench_sources : ActivityReference → Int32 → List RetainedSource → IO ()
 present_workbench_sources _ _ [] = pure ()
@@ -1035,6 +1096,44 @@ open_workbench activity = do
       write_view_text activity 2130903068 "Current path. Leave the search empty to browse all visits."
       present_workbench_sources activity 0 (history_sources history)
       primIO (show_workbench_projection activity 1)
+
+-- An empty path before the first visit must remain distinct from the
+-- empty token returned by Android for a detached row.
+download_revision : Text → Text
+download_revision wire = "Downloads\n" ++ wire
+
+present_downloads : ActivityReference → Int32 → List Text → IO ()
+present_downloads _ _ [] = pure ()
+present_downloads _ _ [""] = pure ()
+present_downloads activity position (row :: rest) = case download_destination row of
+  Left reason ⇒ write_view_text activity 2130903068 reason
+  Right (_, _, address) ⇒ do
+    primIO (present_workbench_source activity position ("Open offline\n" ++ address) row)
+    present_downloads activity (position + 1) rest
+
+%export "dex:reader_download_results"
+reader_download_results : ActivityReference → Text → Text → IO ()
+reader_download_results activity expected rows = do
+  current ← primIO retained_history_text
+  if expected /= current then write_view_text activity 2130903068 "History changed. Search again."
+    else do
+      primIO (begin_workbench_projection activity (download_revision current))
+      write_view_text activity 2130903068 (if rows ≟ "" then "No matching downloads."
+        else if rows ≟ "!" then "Downloads are unavailable."
+        else "Downloads, newest first")
+      if rows ≟ "!" then pure ()
+        else present_downloads activity 0 (forget (split (≟ '\n') rows))
+
+open_download : ActivityReference → Text → Text → IO ()
+open_download activity current binding =
+  case (existing_history current, download_destination binding) of
+    (Right history, Right (source, digest, address)) ⇒ do
+      let selected = history_arrive source history
+      accepted ← primIO (open_verified_source (retained_identity source)
+        (cast (retained_generation source)) (history_text selected) digest address)
+      if accepted ≟ 0 then primIO (show_workbench_projection activity 0)
+        else reader_acquisition_failed activity "This download is busy or unavailable."
+    _ ⇒ reader_acquisition_failed activity "This download could not be verified."
 
 present_archived_visits : ActivityReference → Int32 → List Text → IO ()
 present_archived_visits _ _ [] = pure ()
@@ -1073,25 +1172,29 @@ open_workbench_source activity clicked position = do
   if expected ≟ "" then pure () else do
     current ← primIO retained_history_text
     binding ← primIO (workbench_binding clicked)
-    case (if binding ≟ "" then select_projected_source expected current position
-          else select_archived_source expected current binding) of
-      Left reason ⇒ reader_acquisition_failed activity reason
-      Right selected ⇒ case history_current selected of
-        Nothing ⇒ reader_acquisition_failed activity "That retained occurrence has no source."
-        Just source ⇒ do
-          accepted ← primIO (open_history_source (retained_identity source)
-            (cast (retained_generation source)) (history_text selected))
-          if accepted ≟ 0 then primIO (show_workbench_projection activity 0)
-            else reader_acquisition_failed activity "Retained source is busy or unavailable."
+    if expected ≟ download_revision current then open_download activity current binding
+      else case (if binding ≟ "" then select_projected_source expected current position
+            else select_archived_source expected current binding) of
+        Left reason ⇒ reader_acquisition_failed activity reason
+        Right selected ⇒ case history_current selected of
+          Nothing ⇒ reader_acquisition_failed activity "That retained occurrence has no source."
+          Just source ⇒ do
+            accepted ← primIO (open_history_source (retained_identity source)
+              (cast (retained_generation source)) (history_text selected))
+            if accepted ≟ 0 then primIO (show_workbench_projection activity 0)
+              else reader_acquisition_failed activity "Retained source is busy or unavailable."
 
 %export "dex:receive_reader_action"
 receive_reader_action : ActivityReference → ViewReference → IO ()
 receive_reader_action activity clicked = do
   identity ← primIO (clicked_view_identity clicked)
-  if identity >= 15794176 && identity < 15794304
+  if identity >= 15794401 && identity <= 15794403
+    then primIO (chart_action activity identity)
+    else if identity >= 15794176 && identity < 15794304
     then open_workbench_source activity clicked (identity - 15794176)
     else if identity ≟ 2130903066 then search_visits activity 0
     else if identity ≟ 2130903067 then search_visits activity 1
+    else if identity ≟ 2130903078 then search_visits activity 2
     else if identity ≟ 2130903055
       then do
         label ← read_view_text activity 2130903055

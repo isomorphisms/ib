@@ -11,11 +11,14 @@
 
 /* A launch or resume can still be preparing the old page when the user
  * presses Read, Back or Forward. A saved attempt may run when idle but
- * must never preempt a selection. No choice replaces a live acquisition. */
+ * must never preempt a selection. An explicit local destination may take
+ * the screen while the earlier acquisition retains its own checkpoint. */
 uint32_t ib_reader_next_navigation(uint32_t selected, int active, int requested) {
     if (selected >= INT32_MAX || requested < IB_READER_ACQUIRE || requested > IB_READER_RECOVER) return 0;
     int explicit_selection ← requested == IB_READER_ACQUIRE || requested == IB_READER_DESTINATION;
-    if (active != IB_READER_IDLE && !(explicit_selection && active == IB_READER_RESTORE)) return 0;
+    int local_during_read ← active == IB_READER_ACQUIRE && requested == IB_READER_DESTINATION;
+    if (active != IB_READER_IDLE && !(explicit_selection && active == IB_READER_RESTORE) &&
+        !local_during_read) return 0;
     return selected + 1U;
 }
 
@@ -38,7 +41,7 @@ int ib_reader_may_present(uint64_t original_epoch, uint64_t attached_epoch,
 
 int ib_reader_pending(const ib_reader_checkpoint *work) {
     return strcmp(work->phase, "cancelled") && strcmp(work->phase, "presented") &&
-        strcmp(work->phase, "refused");
+        strcmp(work->phase, "refused") && strcmp(work->phase, "available");
 }
 
 int ib_reader_matches(const ib_reader_checkpoint *a, const ib_reader_checkpoint *b) {
@@ -58,6 +61,17 @@ int ib_reader_set_phase(int root, ib_reader_checkpoint *work, const char *phase)
     if (ib_reader_checkpoint_write(root, &current) != 0) return -1;
     *work = current;
     return 0;
+}
+
+int ib_reader_save_download(int root, ib_reader_checkpoint *work, const char *digest,
+                            const char *url, const char *phase) {
+    ib_reader_checkpoint current;
+    if (strcmp(phase, "available") || ib_reader_checkpoint_read(root, &current) ||
+        !ib_reader_matches(&current, work) ||
+        (strcmp(work->phase, "committed") && strcmp(work->phase, "saving")) ||
+        ib_reader_set_phase(root, work, "saving") || ib_download_append(root, work, digest, url))
+        return -1;
+    return ib_reader_set_phase(root, work, phase);
 }
 
 int ib_reader_plan(int root, const ib_reader_checkpoint *work) {
@@ -101,8 +115,10 @@ static int advance(const ib_reader_driver *driver, ib_reader_checkpoint *work, i
     snprintf(name, sizeof(name), "%s.tsv", current.result);
     int receipt = presence(root, "receipts", name, 0);
     if (receipt == 1 && driver->accept(driver->context, &current, work) == 1) {
+        if (!strcmp(current.phase, "saving")) return IB_WORK_READY;
         return ib_reader_set_phase(root, work, "committed") ? IB_WORK_ERROR : IB_WORK_READY;
     }
+    if (!strcmp(current.phase, "saving")) return IB_WORK_ERROR;
     /* An interrupted Arena append may already have allocated bytes. Do not
      * create a second source identity to get around its permanent claim. */
     if (receipt != 0 || !strcmp(work->phase, "committed") ||

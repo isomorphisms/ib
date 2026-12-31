@@ -7,6 +7,7 @@
 /* Main Looper only. A surviving view or a queued gesture is not evidence
  * that the originating Activity still owns the reader presentation. */
 int ib_reader_activity_current(JNIEnv *e, jobject activity);
+void ib_chart_detach(JNIEnv *e, jobject activity);
 void ib_reader_workbench_visible(JNIEnv *e, jobject activity, jint visible);
 
 /* Sources can temporarily consume the space allocated to the ScrollView.

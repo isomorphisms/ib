@@ -34,7 +34,7 @@ proc restarted_reader(previous) {
 }
 proc target(needle) {
   awk -v key="$needle" '
-    index($0,key) && /enabled="true"/ && /clickable="true"/ {
+    index($0,key) && /enabled="true"/ && /clickable="true"/ && !/visible-to-user="false"/ {
       sub(/^.*bounds="\[/,"");sub(/\]".*$/,"")
       gsub(/\]\[/,","); if(split($0,xy,",")!=4)exit 1
       for(i=1;i<=4;i++) if(xy[i]!~/^[0-9]+$/)exit 1
@@ -42,6 +42,56 @@ proc target(needle) {
       print int((xy[1]+xy[3])/2), int((xy[2]+xy[4])/2); n++
     }
     END {if(n!=1)exit 1}'
+}
+# Join the Android process and resumed Activity to the task read from disk.
+# A relaunched process does not own the task until Resume opens it.
+proc owner_chain() {
+  awk -F '\t' '
+    function identity(s) {return length(s)==48 && s~/^[a-f0-9]+$/}
+    $1=="android" {
+      if (NF!=3 || NR!=19*n+1 || $2!~/^[1-9][0-9]*$/ || $3!~/^[a-f0-9]+$/) exit 1
+      n++; pid=$2; activity=$3; delete field
+      next
+    }
+    NF!=2 || !n || ($1 in field) {exit 1}
+    {field[$1]=$2}
+    NR==19*n {
+      recreate=(n==9)
+      generation=n-(n>=9)
+      cause=n==1 ? "renderer-replacement" : (recreate ? "activity-recreation" : "host-process-restart")
+      host=field["host_process_id"]; renderer=field["renderer_id"]
+      if (field["schema"]!="ib-long-view-task-v1" || !identity(host) ||
+          field["session_result"]!="not-proven" || field["heap_result"]!="not-available" ||
+          field["origin"]!="http://127.0.0.1:18493/" || field["neutral_url"]!=field["origin"] ||
+          field["continuity"]!=cause || field["form_result"]!="repeat-required" ||
+          field["host_generation"]!=generation || field["activity_generation"]!=n ||
+          field["renderer_generation"]!=generation) exit 1
+      if (n==1 || recreate) {
+        if (!("renderer_id" in field) || renderer!="") exit 1
+      } else if (!identity(renderer) || renderers[renderer]++) exit 1
+      if (!identity(field["task_id"]) || !identity(field["tab_id"]) || !identity(field["navigation_id"])) exit 1
+      ids=field["task_id"] ":" field["tab_id"] ":" field["navigation_id"]
+      if (n>1 && (ids!=previous || "a"activity=="a"old_activity ||
+          (pid==old_pid)!=recreate || ("h"host=="h"old_host)!=recreate)) exit 1
+      if (!recreate && hosts[host]++) exit 1
+      previous=ids; old_activity=activity; old_pid=pid; old_host=host
+    }
+    END {if (n!=10 || NR!=190) exit 1}'
+}
+proc example_chain() {
+  awk 'BEGIN {
+    for(i=1;i<=10;i++) {
+      h=i<=8 ? i : i-1
+      printf "android\t%d\ta%d\n", 800+h,i
+      print "schema\tib-long-view-task-v1"
+      printf "task_id\t%048d\ntab_id\t%048d\nnavigation_id\t%048d\n",31,32,33
+      print "neutral_url\thttp://127.0.0.1:18493/\norigin\thttp://127.0.0.1:18493/\naddress_reconstruction\tpath-query-or-fragment-redacted"
+      print "continuity\t" (i==1 ? "renderer-replacement" : (i==9 ? "activity-recreation" : "host-process-restart"))
+      print "session_result\tnot-proven\nform_result\trepeat-required\nheap_result\tnot-available\nreconstruction_result\tpending"
+      printf "renderer_id\t%s\nhost_process_id\t%048d\n", (i==1 || i==9 ? "" : sprintf("%048d",100+i)), h
+      printf "host_generation\t%d\nactivity_generation\t%d\nrenderer_generation\t%d\nauthorization_adapter\tnone\n",h,i,h
+    }
+  }'
 }
 if (len(ARGV) === 1 and ARGV[0] === '--controls') {
   var launching = b'PID NAME\n1 init\n72 com.android.launcher3\n81 org.isomorphisms.ib.prepaint:worker\n'
@@ -56,6 +106,14 @@ if (len(ARGV) === 1 and ARGV[0] === '--controls') {
   try { printf '%s' "$ready" | restarted_reader 211 }
   test "$[_error.code]" = 2
   echo 'PASS restart distinguishes absence, a new reader, stale and ambiguous PIDs and malformed output.'
+  example_chain | owner_chain
+  for mutation in 's/809/808/' 's/808\ta9/807\ta9/' 's/808\ta9/808\ta8/' \
+      '/^host_process_id/s/9$/8/' '/^host_generation/s/9$/1/' '/^activity_generation/s/10$/9/' \
+      '176s/3$/4/' '190d' {
+    try { example_chain | sed "$mutation" | owner_chain 2> /dev/null }
+    if (_error.code !== 1) { echo "FAIL owner check: $mutation" >&2; exit 1 }
+  }
+  echo 'PASS process and Activity changes, host identities, generations and navigation controls'
   var service = b'  * ServiceRecord{a}\n app=ProcessRecord{b 902:webview:sandboxed_process0/u0i1}\n client=ProcessRecord{c 211:org.isomorphisms.ib.prepaint/u0a12}\n'
   test "$(printf '%s' "$service" | renderer 211)" = 902
   var binding = b'  * ServiceRecord{a}\n app=ProcessRecord{b 902:webview:sandboxed_process0:service/u0a12i0}\n      * Client AppBindRecord{d ProcessRecord{c 211:org.isomorphisms.ib.prepaint/u0a12}}\n'
@@ -72,6 +130,10 @@ if (len(ARGV) === 1 and ARGV[0] === '--controls') {
   test "$(echo "$node" | target Submit)" = '75 32'
   try { printf '%s\n%s\n' "$node" "$node" | target Submit > /dev/null 2>&1 }
   test "$[_error.code]" = 1
+  for fault in 's/enabled="true"/enabled="false"/' 's/node/node visible-to-user="false"/' 's/108,57/42,57/' {
+    try { echo "$node" | sed "$fault" | target Submit > /dev/null 2>&1 }
+    test "$[_error.code]" = 1
+  }
   echo 'PASS bound renderer, wrong PID and ambiguous renderer or control refusals. Android NOT_RUN.'
   exit 0
 }
@@ -130,6 +192,10 @@ proc counts(label, expected, pages) {
   printf '%s\t%s\n' "$expected" "$expected" | cmp - "$evidence/$label.submissions"
   curl --noproxy '*' -fsS --max-time 5 "$origin/counts" > "$evidence/$label.counts"
   rg -x -F "page_requests	$pages" "$evidence/$label.counts"
+  if (pages !== '0') {
+    rg -x 'verification_actions\t1' "$evidence/$label.counts"
+    rg -x -c '(usable_actions|value_attempts|value_deliveries)\t0' "$evidence/$label.counts" | rg -x 3
+  }
 }
 var number = 0
 proc ui(label) {
@@ -202,6 +268,22 @@ proc journal(label, identity) {
   }
   device shell ls -1 "$state/admin-action-journal/$identity" | tr -d '\r' | wc -l | rg -x ' *2'
 }
+proc owner(label) {
+  var current = $(device shell pidof "$app" | tr -d '\r')
+  var activity = $(device shell dumpsys activity activities | tr -d '\r' |
+    awk -v name="$app/Idric.Generated" '
+      /[Rr]esumedActivity.*ActivityRecord\{/ && index($0,name) {
+        sub(/^.*ActivityRecord\{/,""); found[$1]=1
+      }
+      END {for (id in found) {n++; token=id}; if(n!=1)exit 1; print token}')
+  device exec-out cat "$state/tasks/$task/task.txt" > "$evidence/$label.record"
+  test "$(wc -l < "$evidence/$label.record")" = 18
+  rg -x -F "task_id	$task" "$evidence/$label.record"
+  rg -x -F "tab_id	$(sed -n '3p' "$evidence/submitted.selector")" "$evidence/$label.record"
+  test "$(device shell pidof "$app" | tr -d '\r')" = "$current"
+  printf 'android\t%s\t%s\n' "$current" "$activity" >> "$evidence/owners.tsv"
+  cat "$evidence/$label.record" >> "$evidence/owners.tsv"
+}
 counts before 0 0
 control workbench_button
 ui history
@@ -242,6 +324,37 @@ journal submitted "$task"
 device shell dumpsys activity services | tr -d '\r' > "$evidence/bound-services.txt"
 var sandbox = $(renderer "$host" < "$evidence/bound-services.txt")
 printf '%s\n' "$sandbox" | rg -x '[1-9][0-9]*' > "$evidence/renderer.pid"
+# Neither an idle reader cancellation nor a refused attempt to open another
+# task may displace a change whose reply was lost. Compare the live renderer
+# as well as the on-disk record before deliberately terminating it.
+device exec-out cat "$state/tasks/$task/task.txt" > "$evidence/submitted.record"
+rg -x 'renderer_id\t[a-f0-9]{48}' "$evidence/submitted.record"
+proc still_pending(label) {
+  warning "$label"
+  rg -q -F 'class="android.webkit.WebView"' "$evidence/$label.ui"
+  selector "$label"
+  cmp "$evidence/submitted.selector" "$evidence/$label.selector"
+  device exec-out cat "$state/tasks/$task/task.txt" | cmp - "$evidence/submitted.record"
+  journal "$label" "$task"
+  test "$(device shell pidof "$app" | tr -d '\r')" = "$host"
+  device shell dumpsys activity services | tr -d '\r' | renderer "$host" | cmp - "$evidence/renderer.pid"
+  counts "$label" 1 1
+}
+control cancel_button
+still_pending idle
+rg -F "resource-id=\"$app:id/reader_status\"" "$evidence/idle.ui" | rg -F 'text="No acquisition is running."'
+control sources_button
+control reader_input
+actor input text invalid
+device shell dumpsys input_method > "$evidence/invalid.keyboard"
+if rg -q 'mInputShown=true' "$evidence/invalid.keyboard" { actor input keyevent KEYCODE_BACK }
+ui invalid
+rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/invalid.ui" | rg -F 'text="invalid"'
+control protected_open_button
+ui refused
+rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/refused.ui" | rg -F 'text="invalid"'
+control sources_button
+still_pending refused-open
 device shell ps -A -o PID,NAME | tr -d '\r' > "$evidence/renderer.processes"
 awk -v pid="$sandbox" '$1==pid && /sandboxed_process/{n++} END{exit n!=1}' "$evidence/renderer.processes"
 device shell cat "/proc/$sandbox/status" | tr -d '\r' > "$evidence/renderer.status"
@@ -258,6 +371,7 @@ rg -x 'form_result\trepeat-required' "$evidence/renderer-loss.task"
 test "$(device shell pidof "$app" | tr -d '\r')" = "$host"
 warning renderer-loss
 counts renderer-loss 1 1
+owner renderer-loss
 device reverse --remove tcp:18493
 setglobal bound = false
 actor am force-stop "$app"
@@ -289,7 +403,43 @@ counts resumed 1 2
 journal resumed "$task"
 selector resumed
 cmp "$evidence/submitted.selector" "$evidence/resumed.selector"
+owner resumed
+
+# Advance the real installed task to host eight without writing any private
+# files from the observer. Each manual Resume loads only the fixture origin.
+for generation in 3 4 5 6 7 8 9 {
+  if (generation === '9') {
+    # NEW_TASK | MULTIPLE_TASK replaces the foreground Activity. Require
+    # its new Android token in the same process before replacing the host.
+    actor am start -W -f 0x18000000 -n "$app/Idric.Generated" > "$evidence/recreated.launch"
+    tr -d '\r' < "$evidence/recreated.launch" | rg -x 'Status: ok'
+    warning recreated
+    selector recreated
+    cmp "$evidence/submitted.selector" "$evidence/recreated.selector"
+    owner recreated
+    journal recreated "$task"
+    counts recreated 1 8
+  }
+  var label = "host-$generation"
+  actor am force-stop "$app"
+  actor am start -W -n "$app/Idric.Generated" > "$evidence/$label.launch"
+  tr -d '\r' < "$evidence/$label.launch" | rg -x 'Status: ok'
+  warning "$label-pending"
+  counts "$label-pending" 1 "$[int(generation) - 1]"
+  control sources_button
+  control protected_resume_button
+  barrier ASSET_HELD "$[int(generation) * 4]"
+  warning "$label"
+  selector "$label"
+  cmp "$evidence/submitted.selector" "$evidence/$label.selector"
+  journal "$label" "$task"
+  owner "$label"
+  counts "$label" 1 "$generation"
+}
+owner_chain < "$evidence/owners.tsv"
 if rg -q ASSET_TIMEOUT "$evidence/server.log" { exit 1 }
 sha256sum "$evidence/server" "$fixture/server.c" "$fixture/admin.html" "$fixture/ready.js" "$fixture/verify.html" > "$evidence/input.sha256"
 printf 'protected_change_attempts\t1\nprotected_change_effects\t1\nrenderer_loss\tPASS\nhost_offline_uncertainty\tPASS\nmanual_origin_reopen\tPASS\nphysical_C67\tNOT_RUN\n' > "$evidence/receipt.tsv"
+printf 'host_eight_same_process_recreation\tPASS\nhost_nine_new_process\tPASS\n' >> "$evidence/receipt.tsv"
+printf 'unresolved_after_idle_cancel\tPASS\nunresolved_after_refused_open\tPASS\n' >> "$evidence/receipt.tsv"
 cat "$evidence/receipt.tsv"

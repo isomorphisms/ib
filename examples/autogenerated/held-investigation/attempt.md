@@ -106,6 +106,13 @@ The reflow button requests a new navigation for the chart already on
 screen. Before dispatch, IB records the new navigation, the displayed
 source generation and the Activity epoch. The observer compares those
 last two fields with the pre-tap chart checkpoint and presentation.
+After a restart, the navigation number can differ from the source
+generation. For example, the Android 14 trace showed generation 2
+on retained navigations 1 and 3, then a fresh chart on navigation 4.
+Match the fresh presentation to its timing record by navigation, check
+the checkpoint generation and require that chart to be the last
+presentation before the tap. The reflow on navigation 5 must retain
+that chart's surface and generation.
 The worker must read the same source and the renderer must acknowledge
 it on that surface. The observer then requires a successful return and a
 committed frame for the requested navigation. Reflow reads the retained
@@ -116,6 +123,33 @@ One durable write is required, even when it finishes after the frame.
 A trace that presents only a second navigation fails. Interleaving that
 same second navigation with a complete reflow preserves the requested
 frame time. These checks cover the collected log interval only.
+
+Before editing Sources, check exactly one enabled input. Accept an empty
+field or the Android hint. Only clear populated text. Verify the complete
+new URL on the screen before tapping a control. Opening an offline download
+must publish its cursor and append one complete visit while preserving
+all prior visits. The observer polls the byte count separately because
+the cursor can become visible first.
+
+## Returning to an unsent form during a download
+
+Fill in the protected form before starting the timetable request. This keeps
+WebView startup outside the worker's 15-second socket receive timeout.
+With the server holding the response, return to the same form and verify
+the note, task record, renderer and Activity. Release the response and
+repeat the checks. The server must have served the form once and received
+no submissions. An idle Cancel, blank Search and invalid Read must leave
+the note intact. The next Read must start on its first tap.
+
+Android can report a visible WebView before its editor appears. UiAutomator
+can also return success with a null root and no XML. Use a new file for
+each observation. Reject missing or competing editors after the bounded
+wait. Never retry a tap, text entry or submission to obtain a passing result.
+
+After stopping both origins and Shizuku, restart IB and open the timetable
+from History → Downloads. Check the original bytes and receipt, then hold
+separate responses while choosing Back and a saved visit. Each transfer
+must finish without displacing the chosen document or adding a visit.
 
 Run the integrated reader workflow on API 29 and 34. Inspect
 `investigation/ordinary.ui`, `ordinary.png`, `ordinary.log`, `ordinary.tsv`

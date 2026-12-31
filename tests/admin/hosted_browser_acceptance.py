@@ -11,7 +11,8 @@ import time
 import psutil
 from playwright.sync_api import sync_playwright
 from fixture_server import (FixtureServer, FixtureState, ASSET_BYTES,
-                            private_disk_usage, SYNTHETIC_USER, call_journal)
+                            private_disk_usage, SYNTHETIC_USER, call_journal,
+                            ambiguous_counts, check_reconciliation)
 
 def login(page, url, state):
     page.goto(url + "/admin", wait_until="domcontentloaded")
@@ -111,22 +112,29 @@ def run(driver, evidence, fault, diagnostic):
                 login(page2, base, state)
                 page2.locator("#label").fill("OrdinaryTwo")
                 call_journal(driver, private, "taskAmbiguous", "mark-may-have-applied")
+                assert ambiguous_counts(private, state, "DPS") == {
+                    "journal_dispatch_count": 1, "post_count": 0,
+                    "effect_count": 0, "status_count": 0}
                 page2.locator("#create").evaluate("(button) => button.dataset.operation = 'opAmbiguous'")
                 # Count renderer submissions separately from physical POSTs.
                 # Chromium may retry a reused socket before it receives headers.
                 page2.evaluate("""() => {
                     const original = window.fetch;
-                    window.submissions = 0;
+                    window.submissions = [];
                     window.fetch = function (url, options) {
-                        if (url === '/api/create' && options.method === 'POST') window.submissions++;
+                        if (url === '/api/create' && options.method === 'POST')
+                            window.submissions.push(JSON.parse(options.body).operation);
                         return original.apply(this, arguments);
                     };
                 }""")
                 page2.locator("#create").click()
                 page2.get_by_text("Unknown outcome; do not retry").wait_for(timeout=10000)
-                submitted = page2.evaluate("() => window.submissions")
-                attempts = state.attempts("opAmbiguous")
-                effects = state.effects("opAmbiguous")
+                operations = page2.evaluate("() => window.submissions")
+                assert operations == ["opAmbiguous"]
+                submitted = len(operations)
+                lost = ambiguous_counts(private, state, "DPS")
+                attempts = lost["post_count"]
+                effects = lost["effect_count"]
                 assert submitted == 1 and attempts >= 1 and effects == 1 and state.fault_count == 1
                 print(f"{fault} fetches={submitted} POSTs={attempts} effects={effects}")
                 if attempts != 1:
@@ -147,13 +155,13 @@ def run(driver, evidence, fault, diagnostic):
                 status = page3.evaluate("async (u) => (await (await fetch(u)).json())",
                     base + "/api/status?operation=opAmbiguous")
                 assert status == {"applied": True, "operation": "opAmbiguous"}
+                assert ambiguous_counts(private, state, "DPS") == dict(lost, status_count=1)
                 # Only the authenticated, ID-bound read-after-write observer
                 # is allowed to mark ordinary completion. Not a second POST.
                 call_journal(driver, private, "taskAmbiguous", "observe-applied", status["operation"])
                 browser3.close()
                 assert "OBSERVED_APPLIED" in call_journal(driver, private, "taskAmbiguous", "inspect")
-                assert state.attempts("opAmbiguous") == attempts
-                assert state.effects("opAmbiguous") == effects
+                reconciliation = check_reconciliation(private, state, lost)
                 assert state.attempts("opSuccess") == state.effects("opSuccess") == 1
                 measurements["version"] = browser.version
 
@@ -194,7 +202,7 @@ def run(driver, evidence, fault, diagnostic):
                 f"ambiguous_post_count\t{attempts}",
                 f"ambiguous_effect_count\t{effects}",
                 "single_post_observation\t" + ("FAIL_DUPLICATE_POST" if attempts > 1 else "ONE_OBSERVED"),
-                "additional_post_after_reopen\t0",
+                *(f"{key}\t{value}" for key, value in reconciliation.items()),
                 "retained_ordinary_status\tread-after-write-and-reopen",
                 "one_time_secret\tnot-retained",
                 "authenticated_google_or_youtube\tNOT_RUN",

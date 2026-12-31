@@ -6,6 +6,7 @@ import Data.List1
 import IB.LongViewTask
 import IB.LongViewNative
 import System
+import System.File
 
 check : Text → Bool → IO ()
 check label True = putStrLn ("PASS " ++ label)
@@ -62,8 +63,30 @@ observe_first : Text → Int32 → Text
 observe_first encoded kind = observe_record encoded kind "task-1" "tab-1" "navigation-1"
   "host-1" "renderer-1" 1 1 1
 
-main : IO ()
-main = do
+eighth_checkpoint : Text → Text
+eighth_checkpoint initial =
+  let eighth_host = foldl open_record initial
+        ["host-2", "host-3", "host-4", "host-5", "host-6", "host-7", "host-8", "host-8", "host-8"]
+  in attach_record eighth_host "renderer-10"
+
+earlier : Text → Text
+earlier record_text = observe_record record_text 1 "task-1" "tab-1" "navigation-1"
+  "host-8" "renderer-11" 8 11 2
+
+valid_recreation : Text → Bool
+valid_recreation again =
+  same_task again && counter again 0 ≟ 8 && counter again 1 ≟ 11 && counter again 2 ≟ 2 &&
+  field again 6 ≟ "activity-recreation" && field (earlier again) 9 ≟ "page-not-confirmed"
+
+valid_restart : Text → Bool
+valid_restart ninth =
+  same_task ninth && field ninth 4 ≟ "host-9" && field ninth 6 ≟ "host-process-restart" &&
+  counter ninth 0 ≟ 9 && counter ninth 1 ≟ 12 && counter ninth 2 ≟ 3 &&
+  earlier ninth ≟ "" && field (observe_record ninth 1 "task-1" "tab-1" "navigation-1"
+    "host-9" "renderer-12" 9 12 3) 9 ≟ "page-not-confirmed"
+
+check_semantics : IO ()
+check_semantics = do
   check "ordinary identity survives the renderer"
     (case persistence_for ordinary_tab of
        durable_browser_task ⇒ True
@@ -175,9 +198,41 @@ main = do
     (same_task host_renderer && field host_renderer 6 ≟ "host-process-restart" &&
      field host_renderer 7 ≟ "not-proven" && field host_renderer 9 ≟ "pending")
   check "old host observations cannot complete reopened task" (observe_first host_renderer 1 ≟ "")
+  let eighth_record = eighth_checkpoint initial
+  check "saved task already at host eight and Activity ten"
+    (same_task eighth_record && counter eighth_record 0 ≟ 8 && counter eighth_record 1 ≟ 10)
+  let again = attach_record (open_record eighth_record "host-8") "renderer-11"
+  check "same host preserves eight and admits its renderer" (valid_recreation again)
+  let ninth = attach_record (open_record again "host-9") "renderer-12"
+  check "host nine admits only the new renderer" (valid_restart ninth)
   let exhausted = change_field "host_generation" "2147483647"
         (change_field "activity_generation" "2147483647" reopened_host)
   check "generation exhaustion refuses without wrapping" (open_record exhausted "host-3" ≟ "")
   let renderer_exhausted = change_field "renderer_generation" "2147483647" lost
   check "renderer exhaustion refuses without wrapping" (attach_record renderer_exhausted "renderer-3" ≟ "")
   check "invalid projection selectors fail closed" (field initial 99 ≟ "" && counter initial 99 ≟ -1)
+
+-- Each command is a separate host process. After seed, the only input is
+-- the byte stream selected by ib_longview_store_read in a fresh process.
+covering
+main : IO ()
+main = do
+  arguments ← getArgs
+  case arguments of
+    [_] ⇒ check_semantics
+    [_, "seed"] ⇒ putStr (eighth_checkpoint (start_record "task-1" "tab-1" "navigation-1"
+      "host-1" "https://admin.example/credentials?code=SYNTHETIC_ONLY#one-time"))
+    [_, action, path] ⇒ do
+      Right saved ← readFile path | Left _ ⇒ exitFailure
+      case action of
+        "recreate" ⇒ do
+          let again = attach_record (open_record saved "host-8") "renderer-11"
+          if same_task saved && field saved 4 ≟ "host-8" && field saved 5 ≟ "renderer-10" &&
+             counter saved 0 ≟ 8 && counter saved 1 ≟ 10 && counter saved 2 ≟ 1 && valid_recreation again
+            then putStr again else exitFailure
+        "restart" ⇒ do
+          let ninth = attach_record (open_record saved "host-9") "renderer-12"
+          if valid_recreation saved && valid_restart ninth then putStr ninth else exitFailure
+        "verify" ⇒ check "disk host nine rejects stale renderer and admits current one" (valid_restart saved)
+        _ ⇒ exitFailure
+    _ ⇒ exitFailure

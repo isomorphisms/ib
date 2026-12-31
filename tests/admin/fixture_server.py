@@ -36,6 +36,7 @@ class FixtureState:
         self.created = {}
         self.post_attempts = {}
         self.effect_counts = {}
+        self.status_reads = {}
         self.body_bytes = 0
         self.responses = 0
         self.lock = threading.Lock()
@@ -173,6 +174,7 @@ class FixtureHandler(http.server.BaseHTTPRequestHandler):
             operation = urllib.parse.parse_qs(route.query).get("operation", [""])[0]
             with self.state.lock:
                 applied = operation in self.state.created
+                self.state.status_reads[operation] = self.state.status_reads.get(operation, 0) + 1
             payload = json.dumps({"applied": applied, "operation": operation})
             self.send_bytes(200, payload, "application/json")
         else:
@@ -260,3 +262,45 @@ def call_journal(driver, root, task, action, parameter=None, expected=0):
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert invocation.returncode == expected, (action, invocation.returncode)
     return invocation.stdout.strip()
+
+
+def ambiguous_counts(root, state, phase):
+    """Read the fixture's durable events independently of the driver's phase.
+
+    S records permission consumed before sending, not proof of network delivery.
+    Only the authenticated status GET can justify the O record in this case.
+    """
+    directory = pathlib.Path(root) / "admin-action-journal" / "taskAmbiguous"
+    events = sorted(directory.glob("*.event"))
+    assert len(events) == len(phase), "Unexpected journal length"
+    dispatches = 0
+    for revision, (path, expected) in enumerate(zip(events, phase), 1):
+        assert path.name == f"{revision:08d}.event"
+        operation = "-" if expected == "D" else "opAmbiguous"
+        record = f"IBADMIN1\t{revision}\t{expected}\tOrdinaryTwo\t{operation}\n"
+        observed = path.read_bytes()
+        assert observed == record.encode(), "Unexpected event or operation"
+        dispatches += observed.split(b"\t")[2] == b"S"
+    with state.lock:
+        return {
+            "journal_dispatch_count": dispatches,
+            "post_count": state.post_attempts.get("opAmbiguous", 0),
+            "effect_count": state.effect_counts.get("opAmbiguous", 0),
+            "status_count": state.status_reads.get("opAmbiguous", 0),
+        }
+
+
+def check_reconciliation(root, state, lost):
+    """Keep the initial transport retry count visible across the fresh login."""
+    final = ambiguous_counts(root, state, "DPSO")
+    assert lost["journal_dispatch_count"] == lost["effect_count"] == 1
+    assert lost["post_count"] >= 1 and lost["status_count"] == 0
+    assert final == dict(lost, status_count=1), "Expected one status read and no replay"
+    return {
+        "ambiguous_operation": "opAmbiguous",
+        "ambiguous_journal_dispatch_count": final["journal_dispatch_count"],
+        "ambiguous_status_count": final["status_count"],
+        "additional_post_after_reopen": final["post_count"] - lost["post_count"],
+        "additional_effect_after_reopen": final["effect_count"] - lost["effect_count"],
+        "additional_dispatch_after_reopen": final["journal_dispatch_count"] - lost["journal_dispatch_count"],
+    }

@@ -55,6 +55,16 @@ shizuku-platform	!implements	Lorg/isomorphisms/ib/ShizukuApplicationCallback;	*	
 shizuku-platform	class	Lorg/isomorphisms/ib/ShizukuClient;	Ljava/lang/Object;	*
 shizuku-platform	!implements	Lorg/isomorphisms/ib/ShizukuClient;	*	*
 shizuku-platform	implements	Lorg/isomorphisms/ib/ShizukuDeathRecipient;	Landroid/os/IBinder$DeathRecipient;	*
+shizuku-platform	method	Lorg/isomorphisms/ib/ReaderBridge;	pickSong(Landroid/app/Activity;Ljava/lang/String;)I	109
+shizuku-platform	method	Lorg/isomorphisms/ib/ReaderBridge;	chartAction(Landroid/app/Activity;I)V	109
+shizuku-platform	class	Lorg/isomorphisms/ib/ChartPageClient;	Landroid/webkit/WebViewClient;	*
+shizuku-platform	method	Lorg/isomorphisms/ib/ChartPageClient;	onPageStarted(Landroid/webkit/WebView;Ljava/lang/String;Landroid/graphics/Bitmap;)V	101
+shizuku-platform	method	Lorg/isomorphisms/ib/ChartPageClient;	shouldOverrideUrlLoading(Landroid/webkit/WebView;Landroid/webkit/WebResourceRequest;)Z	101
+shizuku-platform	method	Lorg/isomorphisms/ib/ChartPageClient;	onRenderProcessGone(Landroid/webkit/WebView;Landroid/webkit/RenderProcessGoneDetail;)Z	101
+shizuku-platform	implements	Lorg/isomorphisms/ib/ChartSnapshot;	Landroid/webkit/ValueCallback;	*
+shizuku-platform	method	Lorg/isomorphisms/ib/ChartSnapshot;	onReceiveValue(Ljava/lang/Object;)V	101
+shizuku-client	invoke	LIdric/Generated;	*	Lorg/isomorphisms/ib/ReaderBridge;->pickSong(Landroid/app/Activity;Ljava/lang/String;)I
+shizuku-client	invoke	LIdric/Generated;	*	Lorg/isomorphisms/ib/ReaderBridge;->chartAction(Landroid/app/Activity;I)V
 shizuku-client	invoke	LIdric/Generated;	*	Lorg/isomorphisms/ib/ShizukuClient;->state()I
 shizuku-client	invoke	LIdric/Generated;	*	Lorg/isomorphisms/ib/ReaderBridge;->navigate(Ljava/lang/String;)I
 shizuku-client	invoke	LIdric/Generated;	*	Lorg/isomorphisms/ib/ReaderBridge;->resume(Landroid/app/Activity;)I

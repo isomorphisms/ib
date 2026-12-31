@@ -67,9 +67,10 @@ The host compiles the two original `receive_reader_action` bodies and
 worker decisions with instrumented view and permission bindings. Each
 `navigate` event sends the handler's URL to the existing C driver and gets
 the real checkpoint planner's result. The adapter uses a synthetic response,
-never a live URL. Both native input sets must match. The old process exits
-with a waiting task, zero dispatches and a refused second tap. The parent
-reopens the same directory. It checks that a different draft cannot displace
+never a live URL. Each driver uses its own checkout's native headers and
+implementation. The old process exits with a waiting task, zero dispatches
+and a refused second tap. The candidate driver reopens the same directory.
+It checks that a different draft cannot displace
 the saved task, resumes the original exactly once, then tries a fresh pair
 of blocked taps followed by one authorized tap. Previous source bytes and
 the history head are checked throughout. The test exercises both complete
@@ -81,6 +82,6 @@ control removes the actual return to Reader. Dispatch and byte checks must
 still pass while the missing view selection fails. The unchanged older
 handler must separately fail the new permission gate.
 
-This is a host test. The parent explicitly invokes recovery. Android
+This is a host test. The candidate driver explicitly invokes recovery. Android
 installation, callback scheduling, Binder, network activity, real visit
 creation, layout, frame timing and visible pixels require separate evidence.

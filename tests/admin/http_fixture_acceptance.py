@@ -17,8 +17,8 @@ import urllib.parse
 import urllib.request
 
 from fixture_server import (FixtureServer, FixtureState, ASSET_COUNT,
-                                       ASSET_BYTES, private_disk_usage, SYNTHETIC_USER,
-                                       call_journal)
+                            ASSET_BYTES, private_disk_usage, SYNTHETIC_USER,
+                            call_journal, ambiguous_counts, check_reconciliation)
 
 
 def visit(opener, url, data=None, headers=None):
@@ -89,23 +89,28 @@ def run(driver, evidence):
             call_journal(driver, root, 'taskAmbiguous', 'checkpoint', 'OrdinaryTwo')
             call_journal(driver, root, 'taskAmbiguous', 'prepare', 'opAmbiguous')
             call_journal(driver, root, 'taskAmbiguous', 'mark-may-have-applied')
+            assert ambiguous_counts(root, fixture, 'DPS') == {
+                'journal_dispatch_count': 1, 'post_count': 0,
+                'effect_count': 0, 'status_count': 0}
             try:
                 submit(opener, base, 'OrdinaryTwo', 'opAmbiguous')
                 raise AssertionError('Ambiguous POST unexpectedly returned')
             except (http.client.RemoteDisconnected, ConnectionResetError,
                     urllib.error.URLError, OSError):
                 pass
-            assert fixture.attempts('opAmbiguous') == 1
+            lost = ambiguous_counts(root, fixture, 'DPS')
+            assert lost['post_count'] == 1
             assert 'MAY_HAVE_APPLIED' in call_journal(driver, root, 'taskAmbiguous', 'inspect')
             assert call_journal(driver, root, 'taskAmbiguous', 'mark-may-have-applied', expected=5) == ''
             assert call_journal(driver, root, 'taskAmbiguous', 'can-dispatch', expected=4) == ''
             fresh = auth(base, fixture)
             remote = json.loads(visit(fresh, base + '/api/status?operation=opAmbiguous'))
             assert remote == {'applied': True, 'operation': 'opAmbiguous'}
+            assert ambiguous_counts(root, fixture, 'DPS') == dict(lost, status_count=1)
             call_journal(driver, root, 'taskAmbiguous', 'observe-applied', remote['operation'])
             assert 'OBSERVED_APPLIED' in call_journal(driver, root, 'taskAmbiguous', 'inspect')
             assert fixture.fault_count == 1
-            assert fixture.attempts('opAmbiguous') == fixture.effects('opAmbiguous') == 1
+            reconciliation = check_reconciliation(root, fixture, lost)
             assert fixture.attempts('opSuccess') == fixture.effects('opSuccess') == 1
             disk_growth = private_disk_usage(root) - disk_before
             records = b''.join(x.read_bytes() for x in pathlib.Path(root).rglob('*.event'))
@@ -124,8 +129,9 @@ def run(driver, evidence):
                       'fixture_host_peak_rss_kib': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                       'success_post_count': fixture.attempts('opSuccess'),
                       'success_effect_count': fixture.effects('opSuccess'),
-                      'ambiguous_effect_count': fixture.effects('opAmbiguous'),
-                      'ambiguous_post_count': fixture.attempts('opAmbiguous')}
+                      'ambiguous_effect_count': lost['effect_count'],
+                      'ambiguous_post_count': lost['post_count'],
+                      **reconciliation}
         if evidence:
             out = pathlib.Path(evidence)
             out.parent.mkdir(parents=True, exist_ok=True)

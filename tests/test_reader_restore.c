@@ -22,7 +22,8 @@ int main(int argc, char **argv) {
     assert(!ib_reader_next_navigation(restoring, IB_READER_RESTORE, IB_READER_RECOVER));
     assert(ib_reader_next_navigation(restoring, IB_READER_IDLE, IB_READER_RECOVER) == 2);
     for (int kind ← IB_READER_ACQUIRE; kind <= IB_READER_RECOVER; ++kind) {
-        assert(!ib_reader_next_navigation(restoring, IB_READER_ACQUIRE, kind));
+        assert(ib_reader_next_navigation(restoring, IB_READER_ACQUIRE, kind) ==
+            (kind == IB_READER_DESTINATION ? 2U : 0U));
         assert(!ib_reader_next_navigation(restoring, IB_READER_DESTINATION, kind));
         assert(!ib_reader_next_navigation(INT32_MAX, IB_READER_IDLE, kind));
     }
@@ -85,6 +86,41 @@ int main(int argc, char **argv) {
     work.generation ← requested + 1;
     assert(ib_reader_plan(root, &work) != 0);
     assert(!ib_reader_checkpoint_read(root, &work) && ib_reader_matches(&prior, &work));
+    ib_reader_checkpoint next ← work;
+    memset(next.task, 'd', 48);
+    memset(next.result, 'e', 48);
+    strcpy(next.phase, "planned");
+    strcpy(next.url, "https://example.com/next");
+    next.generation ← back + 1;
+    assert(ib_reader_save_download(root, &work, ticket.sha256_hex, work.url, "available"));
+    assert(ib_reader_plan(root, &next));
+    memset(work.attempt, 'c', 48);
+    work.attempts ← 1;
+    strcpy(work.phase, "committed");
+    assert(!ib_reader_checkpoint_write(root, &work));
+    assert(ib_reader_plan(root, &next));
+    assert(ib_reader_save_download(root, &work, ticket.sha256_hex, work.url, "presented"));
+    assert(!mkdirat(root, "reader-downloads", 0700));
+    assert(ib_reader_save_download(root, &work, ticket.sha256_hex, work.url, "available"));
+    assert(!strcmp(work.phase, "saving"));
+    assert(ib_reader_plan(root, &next));
+    assert(!unlinkat(root, "reader-downloads", AT_REMOVEDIR));
+    /* Simulate a stop between download publication and checkpoint release. */
+    assert(!ib_download_append(root, &work, ticket.sha256_hex, work.url));
+    assert(ib_download_saved(root, &work) == 1 && !ib_download_saved(root, &next));
+    assert(!ib_reader_save_download(root, &work, ticket.sha256_hex, work.url, "available"));
+    assert(!ib_reader_pending(&work) && !strcmp(work.phase, "available"));
+    assert(!ib_reader_plan(root, &next));
+    assert(ib_reader_save_download(root, &work, ticket.sha256_hex, work.url, "available"));
+    ib_visit_page page;
+    assert(!ib_visit_find(root, "", 0, &page) && !page.count);
+    assert(!ib_download_find(root, "ARTICLE", 0, &page) && page.count == 1 && !page.next);
+    assert(strstr(page.rows, work.task) && strstr(page.rows, work.result) &&
+        strstr(page.rows, work.url) && strstr(page.rows, ticket.sha256_hex));
+    assert(!ib_reader_set_phase(root, &next, "cancelled"));
+    assert(ib_reader_save_download(root, &next, ticket.sha256_hex, next.url, "available"));
+    assert(!ib_download_find(root, "", 0, &page) && page.count == 1);
+    puts("PASS hidden receipt frees Read without a visit, waiting and cancelled work fenced");
     assert(!close(root));
     puts("PASS explicit Read during restore, late PFD and presentation refused, waiting read protected");
     return 0;
