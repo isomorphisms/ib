@@ -43,6 +43,31 @@ proc target(needle) {
     }
     END {if(n!=1)exit 1}'
 }
+# B's own status must not adopt A's warning. Require the separate, actionable
+# route to the specific outstanding task even when the origins are identical.
+proc review_target(prefix) {
+  awk -v id="$prefix" '
+    index($0,"resource-id=\"org.isomorphisms.ib.prepaint:id/protected_status\"") && /unresolved/ {exit 1}
+    index($0,"resource-id=\"org.isomorphisms.ib.prepaint:id/protected_pending_button\"") {
+      if (!index(tolower($0), "text=\"review task " id " ") || !index(tolower($0), "needs verification")) exit 1
+      print
+    }' | target 'protected_pending_button'
+}
+# Five triples from the selected task records, in order A B B A A. B must
+# share none of the three IDs with A, even across a cold start.
+proc switch_chain() {
+  awk -F '\t' '
+    BEGIN {key[0]="task_id";key[1]="tab_id";key[2]="navigation_id"}
+    {
+      k=(NR-1)%3
+      if (NF!=2 || $1!=key[k] || length($2)!=48 || $2!~/^[0-9a-f]+$/) exit 1
+      if (NR<=6) {
+        if (seen[$2]++) exit 1
+        original[NR]=$2
+      } else if ("id"$2 != "id"original[k+(NR<=9 ? 4 : 1)]) exit 1
+    }
+    END {if (NR!=15) exit 1}'
+}
 # Join the Android process and resumed Activity to the task read from disk.
 # A relaunched process does not own the task until Resume opens it.
 proc owner_chain() {
@@ -114,6 +139,24 @@ if (len(ARGV) === 1 and ARGV[0] === '--controls') {
     if (_error.code !== 1) { echo "FAIL owner check: $mutation" >&2; exit 1 }
   }
   echo 'PASS process and Activity changes, host identities, generations and navigation controls'
+  var review = 'node text="Review task abc12345 · needs verification&#10;http://127.0.0.1:18493/" resource-id="org.isomorphisms.ib.prepaint:id/protected_pending_button" enabled="true" clickable="true" bounds="[42,7][108,57]"'
+  test "$(echo "$review" | review_target abc12345)" = '75 32'
+  try { echo "$review" | review_target abc12346 > /dev/null 2>&1 }
+  test "$[_error.code]" = 1
+  try {
+    printf '%s\n%s\n' "$review" 'node text="Protected change #2 unresolved." resource-id="org.isomorphisms.ib.prepaint:id/protected_status"' |
+      review_target abc12345 > /dev/null 2>&1
+  }
+  test "$[_error.code]" = 1
+  var rows = $(for id in 1 4 4 1 1 {
+    printf 'task_id\t%048d\ntab_id\t%048d\nnavigation_id\t%048d\n' "$id" "$[int(id)+1]" "$[int(id)+2]"
+  })
+  echo "$rows" | switch_chain
+  for mutation in '4s/4$/1/' '5s/5$/2/' '6s/6$/3/' '7s/4$/1/' '11s/2$/5/' '15s/3$/6/' '15d' {
+    try { echo "$rows" | sed "$mutation" | switch_chain 2> /dev/null }
+    test "$[_error.code]" = 1
+  }
+  echo 'PASS separate review route, independent tasks, offline selection and return identity controls'
   var service = b'  * ServiceRecord{a}\n app=ProcessRecord{b 902:webview:sandboxed_process0/u0i1}\n client=ProcessRecord{c 211:org.isomorphisms.ib.prepaint/u0a12}\n'
   test "$(printf '%s' "$service" | renderer 211)" = 902
   var binding = b'  * ServiceRecord{a}\n app=ProcessRecord{b 902:webview:sandboxed_process0:service/u0a12i0}\n      * Client AppBindRecord{d ProcessRecord{c 211:org.isomorphisms.ib.prepaint/u0a12}}\n'
@@ -284,24 +327,30 @@ proc owner(label) {
   printf 'android\t%s\t%s\n' "$current" "$activity" >> "$evidence/owners.tsv"
   cat "$evidence/$label.record" >> "$evidence/owners.tsv"
 }
+proc open_fixture(label, url) {
+  control sources_button
+  control reader_input
+  actor input keyevent KEYCODE_MOVE_END
+  # The retained reader address is a short public ICU fixture. Require the
+  # newly typed address to match exactly before tapping Open protected page.
+  for group in 1 2 3 4 5 6 {
+    actor input keyevent 67 67 67 67 67 67 67 67 67 67
+  }
+  actor input text "$url"
+  device shell dumpsys input_method > "$evidence/$label.keyboard"
+  if rg -q 'mInputShown=true' "$evidence/$label.keyboard" { actor input keyevent KEYCODE_BACK }
+  ui "$label"
+  rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/$label.ui" | rg -F "text=\"$url\""
+  control protected_open_button
+}
 counts before 0 0
+var visits = "/data/user/0/$app/files/arena/reader-visits"
+device exec-out cat "$visits" > "$evidence/before.visits"
+test -s "$evidence/before.visits"
 control workbench_button
 ui history
 rg -F "resource-id=\"$app:id/visits_find\"" "$evidence/history.ui"
-control sources_button
-control reader_input
-actor input keyevent KEYCODE_MOVE_END
-# The retained reader address is a short public ICU fixture. Require the
-# newly typed address to match exactly before tapping Open protected page.
-for group in 1 2 3 4 5 6 {
-  actor input keyevent 67 67 67 67 67 67 67 67 67 67
-}
-actor input text "$origin/verify"
-device shell dumpsys input_method > "$evidence/address.keyboard"
-if rg -q 'mInputShown=true' "$evidence/address.keyboard" { actor input keyevent KEYCODE_BACK }
-ui address
-rg -F "resource-id=\"$app:id/reader_input\"" "$evidence/address.ui" | rg -F "text=\"$origin/verify\""
-control protected_open_button
+open_fixture address "$origin/verify"
 await_visible_page verify 1
 tap verify 'Approve fixture verification'
 if rg -q ':id/(visits_find|visits_query|visits_older|visits_panel|workbench_scroll)"' "$evidence/verify.ui" {
@@ -372,23 +421,26 @@ test "$(device shell pidof "$app" | tr -d '\r')" = "$host"
 warning renderer-loss
 counts renderer-loss 1 1
 owner renderer-loss
-device reverse --remove tcp:18493
-setglobal bound = false
-actor am force-stop "$app"
-actor am start -W -n "$app/Idric.Generated" > "$evidence/offline.launch"
-tr -d '\r' < "$evidence/offline.launch" | rg -x 'Status: ok'
-# Issue the start once. Never retry a launch, a submission or an ADB failure.
-for sample in @(seq 1 50) {
-  device shell ps -A -o PID,NAME | tr -d '\r' > "$evidence/restart.processes"
-  try { restarted_reader "$host" < "$evidence/restart.processes" > "$evidence/restarted.pid" 2> "$evidence/restart.error" }
-  var status = _error.code
-  if (status === 0) { break }
-  if (status !== 1) { echo 'FAIL invalid or ambiguous reader after restart' >&2; exit 1 }
-  sleep 0.1
+proc offline_restart(label, previous) {
+  device reverse --remove tcp:18493
+  setglobal bound = false
+  actor am force-stop "$app"
+  actor am start -W -n "$app/Idric.Generated" > "$evidence/$label.launch"
+  tr -d '\r' < "$evidence/$label.launch" | rg -x 'Status: ok'
+  # Issue the start once. Never retry a launch, a submission or an ADB failure.
+  for sample in @(seq 1 50) {
+    device shell ps -A -o PID,NAME | tr -d '\r' > "$evidence/$label.processes"
+    try { restarted_reader "$previous" < "$evidence/$label.processes" > "$evidence/$label.pid" 2> "$evidence/$label.error" }
+    var status = _error.code
+    if (status === 0) { break }
+    if (status !== 1) { echo 'FAIL invalid or ambiguous reader after restart' >&2; exit 1 }
+    sleep 0.1
+  }
+  if ! test -s "$evidence/$label.pid" { echo 'FAIL no reader process after offline launch' >&2; exit 1 }
 }
-if ! test -s "$evidence/restarted.pid" { echo 'FAIL no reader process after offline launch' >&2; exit 1 }
+offline_restart offline "$host"
 warning offline
-test "$(device shell pidof "$app" | tr -d '\r')" = "$(cat "$evidence/restarted.pid")"
+test "$(device shell pidof "$app" | tr -d '\r')" = "$(cat "$evidence/offline.pid")"
 selector offline
 cmp "$evidence/submitted.selector" "$evidence/offline.selector"
 journal offline "$task"
@@ -437,9 +489,87 @@ for generation in 3 4 5 6 7 8 9 {
   counts "$label" 1 "$generation"
 }
 owner_chain < "$evidence/owners.tsv"
+
+# Switch to a second protected task on the very same origin. The main HTML
+# is a 200. Only its stylesheet has a 404. No action is taken on B.
+proc selected_task(label) {
+  selector "$label"
+  var selected = $(sed -n '2p' "$evidence/$label.selector")
+  var tab = $(sed -n '3p' "$evidence/$label.selector")
+  var record = "$evidence/$label.record"
+  device exec-out cat "$state/tasks/$selected/task.txt" > "$record"
+  rg -xF "task_id	$selected" "$record"
+  rg -xF "tab_id	$tab" "$record"
+  rg -xF "neutral_url	$origin/" "$record"
+  var nav = $(awk -F '\t' '$1=="navigation_id"{print $2}' "$record")
+  printf '%s\n' "$nav" | rg -x '[a-f0-9]{48}'
+  printf 'IBLT1\n%s\n%s\n%s\n' "$selected" "$tab" "$nav" > "$evidence/$label.tab"
+  device exec-out cat "$state/tabs/$tab/tab.txt" | cmp - "$evidence/$label.tab"
+  printf 'IBLH1\nnavigation\t%s\n' "$nav" > "$evidence/$label.history"
+  device exec-out cat "$state/tabs/$tab/history.log" | cmp - "$evidence/$label.history"
+  device exec-out cat "$visits" | cmp - "$evidence/before.visits"
+  sed -n '2,4p' "$record" >> "$evidence/switch.tsv"
+  journal "$label" "$task"
+}
+var prefix = $(printf '%s' "$task" | cut -c1-8)
+proc pending_on_b(label) {
+  for attempt in @(seq 1 5) {
+    ui "$label"
+    try { review_target "$prefix" < "$evidence/$label.ui" > "$evidence/$label.xy" }
+    if (_error.code === 0) {
+      if (label === 'lookup') {
+        if ! rg -qF 'Main page HTTP 200' "$evidence/$label.ui" { continue }
+      } else {
+        if rg -qF 'class="android.webkit.WebView"' "$evidence/$label.ui" { exit 1 }
+      }
+      selected_task "$label"
+      var other = $(sed -n '2p' "$evidence/$label.selector")
+      device shell ls -1 "$state/admin-action-journal/$other" | wc -l | rg -x ' *0'
+      counts "$label" 1 9
+      return 0
+    }
+  }
+  echo "FAIL $label missing separate review route for task $prefix" >&2
+  exit 1
+}
+sed -n '2,4p' "$evidence/submitted.record" > "$evidence/switch.tsv"
+var last_host = $(device shell pidof "$app" | tr -d '\r')
+open_fixture lookup-address "$origin/subresource-404"
+pending_on_b lookup
+test "$(device shell pidof "$app" | tr -d '\r')" = "$last_host"
+offline_restart lookup-cold "$last_host"
+pending_on_b lookup-cold
+test "$(device shell pidof "$app" | tr -d '\r')" = "$(cat "$evidence/lookup-cold.pid")"
+cmp "$evidence/lookup.selector" "$evidence/lookup-cold.selector"
+
+# Check the current button bounds again after the reader finishes layout.
+# Offline review must not launch a WebView or claim confirmation.
+ui review
+review_target "$prefix" < "$evidence/review.ui" > "$evidence/review.xy"
+actor input tap "$(cut -d ' ' -f 1 "$evidence/review.xy")" "$(cut -d ' ' -f 2 "$evidence/review.xy")"
+warning reviewed
+if rg -qF 'class="android.webkit.WebView"' "$evidence/reviewed.ui" { exit 1 }
+selected_task reviewed
+cmp "$evidence/submitted.selector" "$evidence/reviewed.selector"
+rg -x 'renderer_id\t' "$evidence/reviewed.record"
+device reverse --no-rebind tcp:18493 tcp:18493
+setglobal bound = true
+counts reconnected 1 9
+control sources_button
+control protected_resume_button
+barrier ASSET_HELD 40
+warning returned
+selected_task returned
+cmp "$evidence/submitted.selector" "$evidence/returned.selector"
+rg -x 'renderer_id\t[a-f0-9]{48}' "$evidence/returned.record"
+switch_chain < "$evidence/switch.tsv"
+curl --noproxy '*' -fsS --max-time 5 "$origin/http-error-counts" > "$evidence/lookup.http"
+rg -x 'subresource_page\t1' "$evidence/lookup.http"
+counts returned 1 10
 if rg -q ASSET_TIMEOUT "$evidence/server.log" { exit 1 }
 sha256sum "$evidence/server" "$fixture/server.c" "$fixture/admin.html" "$fixture/ready.js" "$fixture/verify.html" > "$evidence/input.sha256"
 printf 'protected_change_attempts\t1\nprotected_change_effects\t1\nrenderer_loss\tPASS\nhost_offline_uncertainty\tPASS\nmanual_origin_reopen\tPASS\nphysical_C67\tNOT_RUN\n' > "$evidence/receipt.tsv"
 printf 'host_eight_same_process_recreation\tPASS\nhost_nine_new_process\tPASS\n' >> "$evidence/receipt.tsv"
 printf 'unresolved_after_idle_cancel\tPASS\nunresolved_after_refused_open\tPASS\n' >> "$evidence/receipt.tsv"
+printf 'independent_protected_tasks\tPASS\noffline_review_from_other_task\tPASS\nunchanged_reader_visits\tPASS\n' >> "$evidence/receipt.tsv"
 cat "$evidence/receipt.tsv"

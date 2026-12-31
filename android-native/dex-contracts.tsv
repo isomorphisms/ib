@@ -10,6 +10,9 @@ admin-native	method	LIdric/Generated;	longview_open(Ljava/lang/String;Ljava/lang
 admin-native	method	LIdric/Generated;	longview_attach(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;	9
 admin-native	method	LIdric/Generated;	longview_observe(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;III)Ljava/lang/String;	9
 admin-native	method	LIdric/Generated;	longview_field(Ljava/lang/String;I)Ljava/lang/String;	9
+admin-native	method	LIdric/Generated;	longview_review_label(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;	9
+admin-native	invoke	LIdric/Generated;	*	Lorg/isomorphisms/ib/LongViewBridge;->review(Landroid/app/Activity;Landroid/view/View;)V
+admin-platform	method	Lorg/isomorphisms/ib/LongViewBridge;	review(Landroid/app/Activity;Landroid/view/View;)V	109
 admin-native	method	LIdric/Generated;	longview_counter(Ljava/lang/String;I)I	9
 admin-native	method	LIdric/Generated;	longview_read_method(Ljava/lang/String;)I	9
 admin-native	invoke	LIdric/Generated;	*	Lorg/isomorphisms/ib/LongViewBridge;->open(Landroid/app/Activity;Ljava/lang/String;)I

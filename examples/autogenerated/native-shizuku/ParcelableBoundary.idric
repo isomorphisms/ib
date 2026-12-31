@@ -231,6 +231,7 @@ longview_bridge_plan = do
   Right ({ methods := base.methods ++
     [ native "open" [object "Landroid/app/Activity;", ExistingValue TextValue] (ExistingValue IntegerValue)
     , native "reopen" [object "Landroid/app/Activity;"] (ExistingValue IntegerValue)
+    , native "review" [object "Landroid/app/Activity;", object "Landroid/view/View;"] VoidValue
     , native "resume" [object "Landroid/app/Activity;"] (ExistingValue IntegerValue)
     , native "hide" [object "Landroid/app/Activity;"] VoidValue
     , native "detach" [object "Landroid/app/Activity;"] VoidValue

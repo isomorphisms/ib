@@ -45,6 +45,16 @@ int ib_admin_open(ib_admin_transaction *transaction, const char *app_files_direc
  * renderer may append observations. A reopened unresolved journal is read-only. */
 int ib_admin_open_at(ib_admin_transaction *transaction, int state_directory,
                      const char *task_id);
+/* Recovery never creates a missing journal. Inspect existing journals with
+ * the same replay rules as the active renderer, without changing its handle. */
+int ib_admin_recover_at(ib_admin_transaction *transaction, int state_directory,
+                        const char *task_id);
+/* A constant-space projection of other unresolved tasks. Empty cursor starts
+ * at the first ID. Advance in byte order with wraparound, excluding selected.
+ * 0 complete, 1 partial (some journals unavailable), -1 scan unavailable.
+ * A partial scan can still return a valid task. Empty output means none read. */
+int ib_admin_next_unresolved_at(int state_directory, const char *selected,
+    const char *after, char task[IB_ADMIN_TASK_CAP + 1], unsigned *count);
 int ib_admin_before_web_write(ib_admin_transaction *transaction, const char *destination_sha256);
 int ib_admin_unresolved(const ib_admin_transaction *transaction);
 void ib_admin_close(ib_admin_transaction *transaction);

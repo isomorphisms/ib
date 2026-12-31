@@ -83,6 +83,16 @@ identity. The task, tab, navigation, two journal events and single server
 effect must survive. The fixture counts every page request separately.
 The observer's `--controls` mode tests the evidence checks without Android.
 
+With that change still unresolved, the installed observer opens a second
+protected page on the same origin. It requires the 200 main page from
+`/subresource-404`, a fresh tab, task, navigation and empty action journal,
+and a separate review button identifying the original task. It disconnects
+the fixture and restarts IB with the second task selected. Tapping Review
+must restore the original warning offline without a WebView. After reconnect,
+only an explicit Resume may reload the origin. The observer checks the tab
+histories and unchanged reader visits against disk, and requires the server
+to count one submission attempt and one effect throughout.
+
 From any directory, supply absolute paths:
 
 `grease verify-server.grease IB QUALIFIED_ICK NEW_EVIDENCE`
@@ -94,10 +104,14 @@ host server test is fixture evidence only. The separate independent Android
 observer must exercise the installed IB controls and WebView and bind its
 receipt to source, APK, signer, version, SDK, ABI, and WebView identity.
 For the lost reply, the host test opens the production browser journal before
-dispatch, sends a synthetic POST with curl and checks two independent cold
-reopens. Both must refuse the original endpoint and any different write, and
-the server must report exactly one effect. This covers the kernel journal
-and HTTP failure mechanism. It cannot prove that WebView intercepts the POST.
+dispatch, sends a synthetic POST with curl and checks independent cold
+reopens. The journal must refuse the original endpoint and any different
+write. The store driver checks a failed publication, a successful switch to
+B, and rediscovery of A from disk in a new process with B selected. It
+rejects mismatched bytes and a wrong tab before selecting A. It compares
+both history files and requires one submission attempt and one effect after
+return and reload. These host checks use opaque records. The checked codec
+and the disconnected Android application have separate tests.
 
 The independent observer is maintained in `isomorphisms/ai-ci/android-admin`.
 It drives actual pointer events, injects the actual synthetic result into the
