@@ -148,7 +148,7 @@ ib_fetch_to_file() {
   rm -f "$part"
   if "$(ib_icu)" get "$url" > "$part"; then
     if test -s "$part"; then
-      mv "$part" "$output"
+      mv "$part" "$output" || return 1
       return 0
     fi
   fi
@@ -162,12 +162,13 @@ ib_try_fetch_to_file() {
 }
 
 ib_pdf_looks_like_pdf() {
-  prefix=$(dd if="$1" bs=5 count=1 2>/dev/null || true)
-  test "$prefix" = '%PDF-'
+  dd if="$1" bs=8 count=1 2>/dev/null | LC_ALL=C grep -Eq '^%PDF-[12]\.[0-9]'
 }
 
 ib_html_looks_like_paper() {
-  grep -Eiq 'ltx_document|<(article|main)([[:space:]>])' "$1"
+  grep -Eiq '<[^>]+class=[^>]*ltx_document' "$1" ||
+    { grep -Eiq '<(article|main)([[:space:]>])' "$1" &&
+      grep -Eiq '<h1([[:space:]>])' "$1" && grep -Eiq '<p([[:space:]>])' "$1"; }
 }
 
 ib_html_normalized_stream() {
@@ -294,11 +295,11 @@ ib_fetch_arxiv_figures() {
   manifest=$4
 
   mkdir -p "$output_directory"
-  sources="$output_directory/.sources.$$"
+  sources="$incoming/sources"
   ib_html_image_sources "$html" |
     awk 'NF && !seen[$0]++' > "$sources"
 
-  : > "$manifest"
+  : > "$incoming/figures.tsv"
   ordinal=0
   while IFS= read -r source; do
     test -n "$source" || continue
@@ -306,94 +307,180 @@ ib_fetch_arxiv_figures() {
     resolved=$(ib_resolve_url "$document_url" "$source")
     extension=$(ib_image_extension "$resolved")
     relative=$(printf 'figures/%04d.%s' "$ordinal" "$extension")
-    output="$(dirname "$output_directory")/$relative"
-    status=failed
-
-    case "$resolved" in
-      data:image/*)
-        if ib_write_data_image "$resolved" "$output"; then
-          status=ok
-        fi
-        ;;
-      *)
-        if ib_try_fetch_to_file "$resolved" "$output"; then
-          status=ok
-        fi
-        ;;
-    esac
-
-    printf '%04d\t%s\t%s\t%s\t%s\n' \
-      "$ordinal" "$source" "$resolved" "$relative" "$status" >> "$manifest"
+    figure_path="$(dirname "$output_directory")/$relative"
+    row=$(printf '%04d\t%s\t%s\t%s\t' "$ordinal" "$source" "$resolved" "$relative")
+    # A failed legacy data-image decode can leave a nonempty partial file.
+    # Require both the exact successful manifest row and the retained bytes.
+    if test -s "$figure_path" && test -f "$manifest" &&
+        printf '%sok\n' "$row" | grep -Fxq -f - "$manifest"; then
+      status=ok
+    else
+      status=failed
+      case "$resolved" in
+        data:image/*)
+          if ib_write_data_image "$resolved" "$incoming/image" && test -s "$incoming/image"; then
+            status=ok
+          fi
+          ;;
+        *)
+          if ib_try_fetch_to_file "$resolved" "$incoming/image" &&
+              ! LC_ALL=C grep -Eiq '<(!doctype html|html)([[:space:]>])' "$incoming/image"; then
+            status=ok
+          fi
+          ;;
+      esac
+      if test "$status" = ok; then
+        mv "$incoming/image" "$figure_path"
+      else
+        printf 'ib: %s missing figure %s (%s)\n' "$identifier" "$relative" "$resolved" >&2
+      fi
+    fi
+    printf '%s%s\n' "$row" "$status" >> "$incoming/figures.tsv"
   done < "$sources"
-  rm -f "$sources"
 }
 
-ib_fetch_arxiv() {
+ib_arxiv_abstract_matches() {
+  grep -Ei '<title|citation_arxiv_id' "$1" |
+    sed -E 's/([0-9])v[1-9][0-9]*/\1/g' | grep -Fqw "$paper_id"
+}
+
+ib_arxiv_abstract_revision() {
+  # The current submission is last on an unversioned abstract page.
+  sed -n '/class="submission-history"/,/<\/div>/p' "$1" |
+    grep -Eo '\[v[1-9][0-9]*\]' | tail -n 1 | tr -d '[]'
+}
+
+ib_arxiv_html_revision() {
+  # Some older imports lack submission history. Use only this paper's own
+  # versioned image paths, never citations or arbitrary body text.
+  ib_html_image_sources "$1" | awk -v id="$paper_id" '
+    {
+      sub(/^(https?:\/\/arxiv[.]org)?\/html\//, "")
+      if (index($0, id "v") != 1) next
+      v = substr($0, length(id)+1)
+      sub(/\/.*/, "", v)
+      if (v ~ /^v[1-9][0-9]*$/) {
+        if (version && version != v) exit 1
+        version = v
+      }
+    }
+    END { print version }
+  '
+}
+
+ib_arxiv_html_matches() {
+  ib_html_looks_like_paper "$1" || return 1
+  html_version=$(ib_arxiv_html_revision "$1") || return 1
+  test -z "$html_version" || test -z "$version" || test "$version" = "$html_version"
+}
+
+# Called in ib_fetch_arxiv's subshell. Publish each validated response
+# independently, keeping both the bytes and actual URL of every good part.
+ib_arxiv_part() {
+  name=$1
+  filename=$2
+  target=$3
+  validate=$4
+  status=failed
+  if test -s "$cauldron/$filename" && "$validate" "$cauldron/$filename"; then
+    status=ok
+    if test -s "$cauldron/$name.url"; then
+      target=$(cat "$cauldron/$name.url")
+    fi
+  else
+    if test -f "$cauldron/$filename"; then
+      mv "$cauldron/$filename" "$cauldron/$name-response"
+    fi
+    if test "$resuming" = yes && test -z "$version"; then
+      printf 'ib: %s has no saved revision for %s recovery\n' "$identifier" "$name" >&2
+    elif ib_try_fetch_to_file "$target" "$incoming/$filename"; then
+      if "$validate" "$incoming/$filename"; then
+        mv "$incoming/$filename" "$cauldron/$filename"
+        status=ok
+      else
+        mv "$incoming/$filename" "$cauldron/$name-response"
+      fi
+    fi
+  fi
+  printf '%s\n' "$target" > "$incoming/$name.url"
+  if ! cmp -s "$incoming/$name.url" "$cauldron/$name.url"; then
+    mv "$incoming/$name.url" "$cauldron/$name.url"
+  fi
+  if test "$status" = failed; then
+    printf 'ib: %s missing %s (%s)\n' "$identifier" "$name" "$target" >&2
+  fi
+  printf '%s\t%s\t%s\n' "$name" "$status" "$target" >> "$incoming/parts.tsv"
+}
+
+ib_fetch_arxiv() (
   input=$1
   identifier=$(arxiv_identifier_from_input "$input") || return 1
   cauldron=$(ib_arxiv_item_path "$(ib_cauldron)/arxiv" "$identifier") || return 1
-
-  if test -f "$cauldron/complete"; then
-    printf '%s\n' "$cauldron"
-    return 0
-  fi
-
-  ib_require_icu || return 1
-
-  parent=$(dirname "$cauldron")
-  leaf=$(basename "$cauldron")
-  mkdir -p "$parent"
-  incoming="$parent/.${leaf}.incoming.$$"
-  rm -rf "$incoming"
-  mkdir -p "$incoming"
-
-  printf '%s\n' "$input" > "$incoming/requested_url"
-  date -u '+%Y-%m-%dT%H:%M:%SZ' > "$incoming/fetched_at"
-
-  abs_url=$(arxiv_abs_url "$identifier")
-  html_url=$(arxiv_html_url "$identifier")
-  pdf_url=$(arxiv_pdf_url "$identifier")
-  printf '%s\n' "$abs_url" > "$incoming/abstract.url"
-  printf '%s\n' "$html_url" > "$incoming/html.url"
-  printf '%s\n' "$pdf_url" > "$incoming/pdf.url"
-
-  if ! ib_fetch_to_file "$abs_url" "$incoming/abstract.html"; then
-    rm -rf "$incoming"
-    ib_fail "could not fetch arXiv abstract page for $identifier"
+  if test -L "$cauldron/figures"; then
+    ib_fail "refusing symlink figure directory for $identifier"
     return 1
   fi
+  if test ! -d "$cauldron"; then
+    ib_require_icu || return 1
+    mkdir -p "$cauldron"
+  fi
+  incoming=$(mktemp -d "$cauldron/.incoming.XXXXXX")
+  trap 'rm -rf "$incoming"' EXIT
+  if test ! -f "$cauldron/requested_url"; then
+    printf '%s\n' "$input" > "$cauldron/requested_url"
+    date -u '+%Y-%m-%dT%H:%M:%SZ' > "$cauldron/fetched_at"
+  fi
 
-  if ib_try_fetch_to_file "$html_url" "$incoming/paper.html"; then
-    if ! ib_html_looks_like_paper "$incoming/paper.html"; then
-      mv "$incoming/paper.html" "$incoming/html-response"
+  # Keep the original storage key. Bind retries to the same revision,
+  # including pre-parts.tsv imports where complete did not cover figures.
+  paper_id=$(printf '%s\n' "$identifier" | sed -E 's/v[0-9]+$//')
+  version=${identifier#"$paper_id"}
+  resuming=no
+  if test -s "$cauldron/abstract.html" || test -s "$cauldron/paper.html" || test -s "$cauldron/paper.pdf"; then
+    resuming=yes
+    if test -z "$version" && test -s "$cauldron/revision"; then
+      version=$(cat "$cauldron/revision")
+      if test -n "$version" && ! printf '%s\n' "$version" | grep -Eq '^v[1-9][0-9]*$'; then
+        ib_fail "invalid saved revision for $identifier"
+        return 1
+      fi
+    fi
+    if test -z "$version" && test -s "$cauldron/paper.html"; then
+      version=$(ib_arxiv_html_revision "$cauldron/paper.html") || version=
     fi
   fi
 
-  if ! ib_fetch_to_file "$pdf_url" "$incoming/paper.pdf"; then
-    rm -rf "$incoming"
-    ib_fail "could not fetch arXiv PDF for $identifier"
-    return 1
+  ib_arxiv_part abstract abstract.html "$(arxiv_abs_url "$paper_id$version")" ib_arxiv_abstract_matches
+  if test -z "$version" && test -s "$cauldron/abstract.html"; then
+    version=$(ib_arxiv_abstract_revision "$cauldron/abstract.html")
   fi
-  if ! ib_pdf_looks_like_pdf "$incoming/paper.pdf"; then
-    mv "$incoming/paper.pdf" "$incoming/pdf-response"
-    rm -rf "$incoming"
-    ib_fail "arXiv PDF response was not a PDF for $identifier"
-    return 1
+  ib_arxiv_part html paper.html "$(arxiv_html_url "$paper_id$version")" ib_arxiv_html_matches
+  if test -z "$version" && test -s "$cauldron/paper.html"; then
+    version=$(ib_arxiv_html_revision "$cauldron/paper.html")
   fi
+  ib_arxiv_part pdf paper.pdf "$(arxiv_pdf_url "$paper_id$version")" ib_pdf_looks_like_pdf
 
-  if test -f "$incoming/paper.html"; then
+  if test -f "$cauldron/paper.html"; then
     ib_fetch_arxiv_figures \
-      "$incoming/paper.html" "$html_url" "$incoming/figures" "$incoming/figures.tsv"
+      "$cauldron/paper.html" "$(cat "$cauldron/html.url")" "$cauldron/figures" "$cauldron/figures.tsv"
   else
-    mkdir -p "$incoming/figures"
     : > "$incoming/figures.tsv"
   fi
 
-  : > "$incoming/complete"
-  rm -rf "$cauldron"
-  mv "$incoming" "$cauldron"
+  printf '%s\n' "$version" > "$incoming/revision"
+  mv "$incoming/revision" "$incoming/parts.tsv" "$incoming/figures.tsv" "$cauldron/"
+  if grep -q "$(printf '\tfailed\t')" "$cauldron/parts.tsv" ||
+      grep -q "$(printf '\tfailed$')" "$cauldron/figures.tsv"; then
+    rm -f "$cauldron/complete"
+  else
+    : > "$cauldron/complete"
+  fi
+  if test ! -s "$cauldron/paper.html" && test ! -s "$cauldron/paper.pdf"; then
+    ib_fail "no usable arXiv paper for $identifier"
+    return 1
+  fi
   printf '%s\n' "$cauldron"
-}
+)
 
 ib_distill_arxiv() {
   input=$1
@@ -401,10 +488,14 @@ ib_distill_arxiv() {
   cauldron=$(ib_arxiv_item_path "$(ib_cauldron)/arxiv" "$identifier") || return 1
   pensieve=$(ib_arxiv_item_path "$(ib_pensieve)/arxiv" "$identifier") || return 1
 
-  test -f "$cauldron/complete" || {
-    ib_fail "nothing complete in the Cauldron for $identifier"
+  if test ! -f "$cauldron/complete" && test ! -f "$cauldron/parts.tsv"; then
+    ib_fail "nothing acquired in the Cauldron for $identifier"
     return 1
-  }
+  fi
+  if test ! -s "$cauldron/paper.html" && test ! -s "$cauldron/paper.pdf"; then
+    ib_fail "no usable arXiv paper for $identifier"
+    return 1
+  fi
 
   parent=$(dirname "$pensieve")
   leaf=$(basename "$pensieve")
@@ -424,16 +515,21 @@ ib_distill_arxiv() {
   if test -f "$cauldron/paper.html"; then
     ib_html_to_text "$cauldron/paper.html" > "$distilled/text/from-html.txt" || :
     ib_html_links "$cauldron/paper.html" > "$distilled/links.tsv" || :
-  else
+  elif test -f "$cauldron/abstract.html"; then
     ib_html_links "$cauldron/abstract.html" > "$distilled/links.tsv" || :
+  else
+    : > "$distilled/links.tsv"
   fi
 
-  if command -v pdftotext >/dev/null 2>&1; then
+  if test -s "$cauldron/paper.pdf" && command -v pdftotext >/dev/null 2>&1; then
     pdftotext -layout "$cauldron/paper.pdf" "$distilled/text/from-pdf.txt" 2>/dev/null ||
       rm -f "$distilled/text/from-pdf.txt"
   fi
 
   cp "$cauldron/figures.tsv" "$distilled/figures.tsv"
+  if test -f "$cauldron/parts.tsv"; then
+    cp "$cauldron/parts.tsv" "$cauldron/revision" "$distilled/"
+  fi
 
   rm -rf "$pensieve"
   mv "$distilled" "$pensieve"

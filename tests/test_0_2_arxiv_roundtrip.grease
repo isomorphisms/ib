@@ -76,4 +76,132 @@ second_fetch_count=$(wc -l < "$IB_FAKE_LOG" | tr -d ' ')
 test "$second_fetch_count" = "$first_fetch_count" ||
   fail 'adding an already complete Cauldron item fetched it again'
 
+ib="$repository_root/bin/ib"
+originals="$IB_FAKE_FIXTURES"
+fresh_case() {
+  IB_HOME="$work/$1"
+  cauldron="$IB_HOME/cauldron/arxiv/2203.11355"
+  pensieve="$IB_HOME/pensieve/arxiv/2203.11355"
+  IB_FAKE_FIXTURES="$work/$1-fixtures"
+  cp -R "$originals" "$IB_FAKE_FIXTURES"
+  : > "$IB_FAKE_LOG"
+}
+
+check_repair() {
+  : > "$IB_FAKE_LOG"
+  "$ib" add 2203.11355 >/dev/null
+  test "$(cat "$IB_FAKE_LOG")" = "$1" || fail "expected only $1 on retry"
+  test -f "$cauldron/complete" || fail 'repair did not complete the item'
+  cmp "$cauldron/figures.tsv" "$pensieve/figures.tsv"
+  cmp "$cauldron/parts.tsv" "$pensieve/parts.tsv"
+  cmp "$cauldron/revision" "$pensieve/revision"
+  if grep -q failed "$cauldron/figures.tsv" "$cauldron/parts.tsv"; then
+    fail 'repair left the manifest incomplete'
+  fi
+  : > "$IB_FAKE_LOG"
+  "$ib" add 2203.11355 >/dev/null
+  test ! -s "$IB_FAKE_LOG" || fail 'complete item still requested a part'
+}
+
+for mode in missing-figure legacy-marker; do
+  fresh_case "$mode"
+  sed '/<figure>/a\  <img src="2203.11355v1/figure2.png" alt="missing">' \
+    "$originals/paper.html" > "$IB_FAKE_FIXTURES/paper.html"
+  "$ib" add 2203.11355 >/dev/null 2>"$work/warnings"
+  grep -q 'figure2.png' "$work/warnings" || fail 'missing figure not reported'
+  test ! -e "$cauldron/complete" || fail 'failed figure marked complete'
+  grep -q '0001.png.*failed' "$cauldron/figures.tsv" || fail 'missing failed row'
+  cmp "$cauldron/figures.tsv" "$pensieve/figures.tsv"
+  if test "$mode" = legacy-marker; then
+    rm -f "$cauldron/parts.tsv" "$cauldron/revision"
+    : > "$cauldron/complete"
+    printf 'partial' > "$cauldron/figures/0001.png"
+  fi
+  printf 'second image\n' > "$IB_FAKE_FIXTURES/figure2.png"
+  check_repair https://arxiv.org/html/2203.11355v1/figure2.png
+  for file in abstract.html paper.html paper.pdf; do
+    cmp "$cauldron/$file" "$IB_FAKE_FIXTURES/$file"
+  done
+  cmp "$cauldron/figures/0002.png" "$originals/figure1.png"
+  cmp "$cauldron/figures/0001.png" "$IB_FAKE_FIXTURES/figure2.png"
+  grep -q '0001.png.*ok' "$pensieve/figures.tsv" || fail 'figure still missing'
+done
+
+for mode in missing-pdf invalid-pdf; do
+  fresh_case "$mode"
+  if test "$mode" = missing-pdf; then
+    rm "$IB_FAKE_FIXTURES/paper.pdf"
+  else
+    printf '<html>service error</html>\n' > "$IB_FAKE_FIXTURES/paper.pdf"
+  fi
+  "$ib" add 2203.11355 >/dev/null 2>"$work/warnings"
+  grep -qi 'pdf' "$work/warnings" || fail 'missing PDF not reported'
+  grep -q '^pdf.*failed' "$cauldron/parts.tsv" || fail 'missing PDF status'
+  test ! -e "$cauldron/paper.pdf" || fail 'invalid PDF retained as paper'
+  test ! -e "$cauldron/complete" || fail 'absent PDF marked complete'
+  test ! -e "$pensieve/text/from-pdf.txt" || fail 'invalid PDF was distilled'
+  cmp "$cauldron/parts.tsv" "$pensieve/parts.tsv"
+  cmp "$cauldron/paper.html" "$originals/paper.html"
+  IB_ICU=unavailable "$ib" distill 2203.11355 >/dev/null
+  before=$(IB_ICU=unavailable "$ib" search 'searchable discussion')
+  printf '%s\n' "$before" | grep -q 'from-html.txt' || fail 'offline HTML missing'
+
+  # The unversioned endpoint has advanced while this paper was offline.
+  export IB_FAKE_LATEST="$work/$mode-latest"
+  mkdir "$IB_FAKE_LATEST"
+  printf '%%PDF-1.4\nnew revision\n' > "$IB_FAKE_LATEST/paper.pdf"
+  cp "$originals/paper.pdf" "$IB_FAKE_FIXTURES/paper.pdf"
+  check_repair https://arxiv.org/pdf/2203.11355v1
+  cmp "$cauldron/paper.pdf" "$originals/paper.pdf"
+  cmp "$cauldron/paper.html" "$originals/paper.html"
+  cmp "$cauldron/figures/0001.png" "$originals/figure1.png"
+  test "$before" = "$("$ib" search 'searchable discussion')" || fail 'search changed on retry'
+  unset IB_FAKE_LATEST
+done
+
+fresh_case missing-html
+printf '<div class="submission-history"><strong>[v1]</strong></div>\n' >> "$IB_FAKE_FIXTURES/abstract.html"
+printf '<main>service error</main>\n' > "$IB_FAKE_FIXTURES/paper.html"
+"$ib" add 2203.11355 >/dev/null 2>"$work/warnings"
+test ! -e "$cauldron/paper.html" || fail 'error response accepted as HTML paper'
+cmp "$cauldron/paper.pdf" "$originals/paper.pdf"
+cp "$originals/paper.html" "$IB_FAKE_FIXTURES/paper.html"
+check_repair 'https://arxiv.org/html/2203.11355v1
+https://arxiv.org/html/2203.11355v1/figure1.png'
+"$ib" search 'searchable discussion' | grep -q 'from-html.txt' || fail 'repaired HTML not indexed'
+
+fresh_case missing-abstract
+rm "$IB_FAKE_FIXTURES/abstract.html"
+"$ib" add 2203.11355 >/dev/null 2>"$work/warnings"
+grep -q '^abstract.*failed' "$cauldron/parts.tsv" || fail 'missing abstract status'
+cp "$originals/abstract.html" "$IB_FAKE_FIXTURES/abstract.html"
+check_repair https://arxiv.org/abs/2203.11355v1
+
+fresh_case unknown-revision
+sed '/<img /d' "$originals/paper.html" > "$IB_FAKE_FIXTURES/paper.html"
+rm "$IB_FAKE_FIXTURES/paper.pdf"
+"$ib" add 2203.11355 >/dev/null 2>"$work/warnings"
+cp "$originals/paper.pdf" "$IB_FAKE_FIXTURES/paper.pdf"
+: > "$IB_FAKE_LOG"
+"$ib" add 2203.11355 >/dev/null 2>"$work/warnings"
+grep -q 'no saved revision' "$work/warnings" || fail 'ambiguous retry not explained'
+test ! -s "$IB_FAKE_LOG" || fail 'unversioned retry could mix revisions'
+test ! -e "$cauldron/paper.pdf" || fail 'unknown revision mixed into saved paper'
+
+fresh_case wrong-revision
+sed 's/2203.11355v1/2203.11355v2/g' "$originals/paper.html" > "$IB_FAKE_FIXTURES/paper.html"
+rm "$IB_FAKE_FIXTURES/paper.pdf"
+if "$ib" add 2203.11355v1 >/dev/null 2>"$work/warnings"; then
+  fail 'an HTML response for another revision counted as a usable paper'
+fi
+test ! -e "$pensieve"v1 || fail 'a wrong revision reached Pensieve'
+test ! -e "$cauldron"v1/paper.html || fail 'a wrong revision reached Cauldron as HTML'
+
+fresh_case inline-figure
+sed 's|2203.11355v1/figure1.png|data:image/png;base64,aW1hZ2U=|' \
+  "$originals/paper.html" > "$IB_FAKE_FIXTURES/paper.html"
+"$ib" add 2203.11355 >/dev/null
+test "$(cat "$cauldron/figures/0001.png")" = image || fail 'inline figure lost'
+check_repair ''
+
 printf 'ib 0.2 arXiv round trip: PASS\n'
